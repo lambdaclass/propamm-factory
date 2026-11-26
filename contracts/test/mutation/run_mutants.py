@@ -175,6 +175,11 @@ MUTANTS = [
         ),
     ),
     ("pause: isActive stays true", PROPAMM, drop(f"{I8}if (paused()) return false;\n")),
+    (
+        "pause: setPauser to the pauser it already has",
+        PROPAMM,
+        drop(f"{I8}require(newPauser != pauser, PauserUnchanged(newPauser));\n"),
+    ),
     # isActive, which makes quote's checks by hand so that it never reverts.
     ("isActive: answers for an unlisted pair", PROPAMM, drop(f"{I8}if (vault == address(0)) return false;\n")),
     (

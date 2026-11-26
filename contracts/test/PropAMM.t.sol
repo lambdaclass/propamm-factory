@@ -12,6 +12,7 @@ import {
     NoVault,
     NotAToken,
     OracleUnchanged,
+    PauserUnchanged,
     PairAlreadyExists,
     UnsupportedDecimals,
     UnsupportedPair,
@@ -691,6 +692,22 @@ contract PropAMMTest is Test {
         assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(5)))))), pauser);
         assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(4)))))), ORACLE);
         assertEq(address(propAmm.oracle()), ORACLE);
+    }
+
+    /// Naming the pauser already set changes nothing, so it is refused, like `setOracle` to the
+    /// registry the instance already reads: `PauserChanged` reports a handover. Zero with no
+    /// pauser set is the same no-op.
+    function test_setPauser_refusesThePauserItAlreadyHas() public {
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(PauserUnchanged.selector, address(0)));
+        propAmm.setPauser(address(0));
+
+        address pauser = makeAddr("pauser");
+        propAmm.setPauser(pauser);
+        vm.expectRevert(abi.encodeWithSelector(PauserUnchanged.selector, pauser));
+        propAmm.setPauser(pauser);
+        vm.stopPrank();
+        assertEq(propAmm.pauser(), pauser);
     }
 
     /// While paused is when the owner most needs to swap a pauser out, so the setter must not

@@ -78,7 +78,8 @@ Then, from the pauser, whenever something looks wrong:
 cast send $PROPAMM "pause()" --rpc-url $RPC_URL --private-key $PAUSER_KEY
 ```
 
-`setPauser` with the zero address removes the pauser, and naming another one replaces it. If
+`setPauser` with the zero address removes the pauser, and naming another one replaces it;
+naming the current pauser again, or zero when there is none, reverts with `PauserUnchanged`. If
 the pauser's key leaks, have the owner replace or remove the pauser before unpausing, or that
 key can pause again right away. The pauser stays when ownership changes hands, so a new owner
 should replace it if it is not theirs, and an owner about to renounce ownership should remove it

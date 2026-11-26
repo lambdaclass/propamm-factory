@@ -56,9 +56,9 @@ exception is an instance created by an earlier implementation and upgraded to th
 never logged its oracle or its first updaters; for it the registry's own log is the record.
 `setOracle` moves no updaters, which is why each updater event names the registry it was made
 on. The factory's `PropAMMCreated` names the instance, its creator, its owner, the oracle and the
-updaters. `setPairVault` to the vault a pair already has reverts, and so does `setOracle` to
-the registry the instance already reads, like `removePair` of a pair that is not listed: no event
-reports a change that did not happen.
+updaters. `setPairVault` to the vault a pair already has reverts, and so do `setOracle` to
+the registry the instance already reads and `setPauser` to the current pauser, like `removePair`
+of a pair that is not listed: no event reports a change that did not happen.
 
 Instances also implement `IPropAMMFillable`, advertised through ERC-165, which
 `PropAMMRouter`'s split routing (`swapSplitV1`) prices a venue with in one call:

@@ -62,6 +62,9 @@ error InvalidRecipient(address recipient);
 error OracleUnchanged(address oracle);
 /// `pause` called by an account that is neither the owner nor the pauser.
 error UnauthorizedPauser(address account);
+/// `setPauser` naming the account that is already the pauser, or zero when there is none: nothing
+/// would change, and the event would report a handover that did not happen.
+error PauserUnchanged(address pauser);
 
 /// @notice Push payment (see `IPropAMM`) is atomic only inside the caller's transaction: tokens
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
@@ -572,8 +575,10 @@ contract PropAMM is
     }
 
     /// @notice Names the account that can pause alongside the owner, replacing any previous one.
-    /// @param newPauser The new pauser, or zero for none.
+    /// @param newPauser The new pauser, or zero for none. Reverts with `PauserUnchanged` for the
+    /// current pauser, zero included when there is none.
     function setPauser(address newPauser) external onlyOwner {
+        require(newPauser != pauser, PauserUnchanged(newPauser));
         emit PauserChanged(pauser, newPauser);
         pauser = newPauser;
     }
