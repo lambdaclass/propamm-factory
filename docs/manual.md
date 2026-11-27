@@ -441,51 +441,65 @@ and `volatile` kinds can make it, retail pays that `delta`. Size charges, or the
 fixed impact, apply to retail fills as to any other, and a block's retail and other fills
 continue one count.
 
-A swap is retail when it carries an attestation signed by one of the PropAMM's retail
-signers: the keys of the venues you trust to say which flow is retail. The owner lists them:
+A swap is retail when it comes through a Facilitator with an attestation behind it, signed by
+one of the PropAMM's retail signers: the keys of the venues you trust to say which flow is
+retail. The Facilitator is the contract the user calls. It checks that the attestation is for
+that user and that order, and the PropAMM asks it who signed. The owner lists both:
 
 ```bash
+cast send $PROPAMM "addFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "removeRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "removeFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
 Removing a signer stops every attestation it has signed at once. Whether a swap really is
 retail is the venue's word; the contract cannot check it. Each retail fill logs
-`RetailFill(signer, account, nonce)` next to its `Swapped`, so a venue's flow can be measured
-and the venue removed.
+`RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be
+measured and the venue removed. A Facilitator is trusted to report truthfully who signed and
+for which account, so list only one you would trust as you trust a signer.
 
-The venue signs one attestation per swap, as EIP-712 typed data under the domain
-`(name "PropAMM", version "1", chainId, verifyingContract)` of the instance:
+The venue signs one attestation per order, as EIP-712 typed data under the domain
+`(name "Facilitator", version "1", chainId, verifyingContract)` of the Facilitator:
 
 ```
-RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAmountIn,uint256 expiry,uint256 nonce)
+RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAmountIn,uint256 expiry,uint256 nonce,bytes32 label)
 ```
 
-- `tokenIn`, `tokenOut`: the pair and direction of the swap.
-- `maxAmountIn`: the most the swap may sell. A router splitting the order may send less.
+- `account`: who the attestation is for, as the caller of the Facilitator or the recipient of
+  the output. It is what makes an attestation copied out of the mempool useless to anyone
+  else. It must never be a contract anyone can call: every swap made through that contract
+  would pass as the account.
+- `tokenIn`, `tokenOut`: the pair and direction of the order.
+- `maxAmountIn`: the most the order may sell.
 - `expiry`: a timestamp a few seconds ahead. Short, since the price it buys is good for one
   block at a time.
-- `nonce`: any number the signer has not used on this instance. An attestation is good for
-  one swap: the swap that uses it spends the nonce, whatever part of `maxAmountIn` it
+- `nonce`: any number the signer has not used. An attestation is good for one swap on each
+  PropAMM: the swap that uses it spends the nonce there, whatever part of `maxAmountIn` it
   filled. `retailNonceUsed(signer, nonce)` says whether one is spent.
-- `account`: an account that takes part in the swap, as the sender of its transaction, the
-  caller of the PropAMM, or the recipient of the output. For a swap the user sends, the
-  user's wallet; for one the venue sends on the user's behalf, the venue's own relayer. It
-  is what makes an attestation copied out of the mempool useless to anyone else. It must
-  never be a contract anyone can call, such as a router or an aggregator: every swap made
-  through that contract would pass as the account.
+- `label`: anything the venue wants recorded with the fill, such as which of its products the
+  order came from. The contract logs it and does nothing else with it.
 
-The swap then goes through `swapRetail`, which takes `swap`'s arguments followed by the
-attestation and its 65-byte signature, and reverts when the attestation does not hold: it
-does not fall back to `delta`. `quoteRetail` and `quoteFillableRetail` answer what such a
-swap would get and ask for no attestation. `swap`, `quote` and `quoteFillable` are
-unchanged, so a router that knows nothing of this keeps getting `delta`. An instance
-advertises all three retail functions as `IPropAMMRetail` through ERC-165.
+The user approves the Facilitator for the token they sell and calls `Facilitator.swap`, which
+takes the PropAMM's address, `swap`'s arguments, the attestation and its 65-byte signature.
+`Facilitator.quote` and `Facilitator.quoteFillable` answer what that swap would get, and are
+meant to be simulated from the account that will send it.
+
+An attestation that does not hold is not an error: the swap fills at `delta`, and its
+`minAmountOut` is what stands between the taker and a price it did not expect. That goes for
+one that has expired, is for another pair or a smaller amount, names someone else, was signed
+by a key the PropAMM does not list, or has already been used.
+
+`swap`, `quote` and `quoteFillable` are the only entry points, and `IPropAMM` is unchanged:
+called by anyone but a listed Facilitator they answer at `delta` as before, for one more
+storage read.
 
 Like size charges, the retail delta rides in the update the pair already sends, in its first
 slot, and adds no storage write. The PropAMM has to be one that prices retail flow: `--check`
 and startup ask the target, and fail the pair when it does not answer. An update without a
 retail delta prices retail at `delta`.
+
+[Retail flow](retail-flow.md) explains the design: who checks what, and why.
 
 ### Volatile pairs: a computed spread
 

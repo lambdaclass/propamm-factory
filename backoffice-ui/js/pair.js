@@ -53,9 +53,10 @@ const SOURCE_FIELDS = [
     "retail_delta",
     "0.0002",
     "the half-spread retail flow pays in place of the spread everyone else pays, as a fraction " +
-      "of the price: a swap is retail when it carries an attestation signed by one of the " +
-      "PropAMM's retail signers. Never published above the spread itself. Blank is off: retail " +
-      "pays the same; needs a PropAMM that prices retail flow",
+      "of the price: a swap is retail when it comes through a Facilitator the PropAMM lists " +
+      "with an attestation signed by one of its retail signers. Never published above the " +
+      "spread itself. Blank is off: retail pays the same; needs a PropAMM that prices retail " +
+      "flow",
   ],
 ];
 
