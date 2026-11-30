@@ -14,7 +14,7 @@ use ethrex_rpc::{
 use eyre::{Result, WrapErr, ensure, eyre};
 
 use crate::{
-    UPDATE_GAS_LIMIT, feed,
+    feed,
     landing::{get_state_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
@@ -67,6 +67,7 @@ pub(crate) async fn push_update(
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
+        size_table: live.values.size_table(),
     };
 
     let parent = client
@@ -161,7 +162,7 @@ pub(crate) async fn push_update(
         signer.address(),
         calldata.into(),
         Overrides {
-            gas_limit: Some(UPDATE_GAS_LIMIT),
+            gas_limit: Some(update::update_gas_limit(params.size_table.as_deref())),
             nonce: Some(nonce),
             max_fee_per_gas: Some(next_block_max_fee(parent_base_fee, priority_fee)),
             max_priority_fee_per_gas: Some(priority_fee),
@@ -308,9 +309,12 @@ async fn confirm_and_verify(
     )
     .await?;
     let got = decode_return_data("r(uint32,uint256[])", &ret)?;
-    // The registry stores the slots as sent, so the third is read back too when there is one.
-    let mut slots = vec![Value::Uint(delta), Value::Uint(mid)];
-    slots.extend(quote_id.map(Value::Uint));
+    // The registry stores the slots as sent, so every one is read back: the pair's size
+    // charges and the quote id too, when there are.
+    let slots = update::update_slots(params, delta, mid, quote_id)?
+        .into_iter()
+        .map(Value::Uint)
+        .collect();
     let want = vec![Value::Uint(ts.into()), Value::Array(slots)];
     if got != want {
         return Err(PostSendFailure {
@@ -328,8 +332,11 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
+    let table = params.size_table.as_ref().map_or(String::new(), |table| {
+        format!(" size charges {}", table.describe())
+    });
     tracing::info!(
-        "[{label}] verified via getState as {:#x}: lane {} -> slots = [{delta}, {mid}] at timestamp {ts}{id}",
+        "[{label}] verified via getState as {:#x}: lane {} -> slots = [{delta}, {mid}] at timestamp {ts}{table}{id}",
         params.target,
         params.lane
     );
@@ -413,6 +420,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
@@ -492,6 +500,7 @@ mod tests {
             pricing: PricingSpec::for_tests("low", &[]),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
