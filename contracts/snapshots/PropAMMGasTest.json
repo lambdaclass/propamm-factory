@@ -1,11 +1,11 @@
 {
   "isActive": "29516",
-  "quote": "41943",
-  "quoteFillable": "47413",
-  "quoteFillable_capped": "47618",
-  "quote_afterIsActive": "18443",
-  "quote_warm": "9943",
+  "quote": "41937",
+  "quoteFillable": "47407",
+  "quoteFillable_capped": "47612",
+  "quote_afterIsActive": "18437",
+  "quote_warm": "9937",
   "supportsInterface": "5038",
-  "swap": "68538",
-  "swap_throughTheFacilitator": "128099"
+  "swap": "68532",
+  "swap_throughTheFacilitator": "128093"
 }
