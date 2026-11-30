@@ -16,7 +16,7 @@
 //! update writes anyway, and six to a slot from slot 3 on. Slot 2 is left empty.
 //!
 //! Slot 0 has one more passenger, above the rows: a pair's [`RetailDelta`], the spread a swap
-//! pays in place of `delta` when a retail venue has vouched for it (`PropAMM.swapRetail`).
+//! pays in place of `delta` when a retail venue has vouched for it (`Facilitator.swap`).
 //!
 //! ```toml
 //! # 2 bp for retail flow, whatever `delta` everyone else is paying.

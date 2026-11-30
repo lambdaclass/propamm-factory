@@ -73,13 +73,15 @@ last one stopped and a split order pays what the whole would. See "Size charges"
 [the manual](manual.md).
 
 An update can also carry a retail delta: a smaller spread, paid in place of the published one
-by a swap that carries an attestation from one of the instance's retail signers
-(`addRetailSigner`, `removeRetailSigner`), the keys of venues trusted to say which flow is
-retail. Such a swap goes through `swapRetail`, and `quoteRetail` and `quoteFillableRetail`
-answer what it would get (`IPropAMMRetail`); `swap` and `quote` keep the published spread. An
-attestation names the pair, the direction, the most it may sell, an expiry, a nonce good once
-per signer, and an account that has to take part in the swap. See "Retail flow" in
-[the manual](manual.md).
+by a swap a venue has vouched for. The venue signs an attestation for the order, and the user
+sends the swap through a `Facilitator` (`contracts/src/Facilitator.sol`), which checks that
+the attestation is for that user and that order and then calls the instance's ordinary
+`swap`. From inside `swap`, and `quote` and `quoteFillable`, the instance asks a caller that
+is one of its Facilitators (`addFacilitator`, `removeFacilitator`) who signed, and prices at
+the retail delta when the signer is one of its retail signers (`addRetailSigner`,
+`removeRetailSigner`) and the attestation's nonce is unspent. Every other call keeps the
+published spread, and `IPropAMM` is unchanged. See [Retail flow](retail-flow.md) for the
+design and "Retail flow" in [the manual](manual.md) for the settings.
 
 Sources and tests are in [`contracts/`](../contracts/). `make test` runs the tests, and
 `make mutants` checks the tests themselves: it plants one bug at a time in the contracts and
