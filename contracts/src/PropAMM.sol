@@ -13,6 +13,7 @@ import "@openzeppelin/contracts-upgradeable/utils/introspection/ERC165Upgradeabl
 import {IPrioUpdateRegistry} from "./interfaces/IPrioUpdateRegistry.sol";
 import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
+import {IPropAMMPullPayment} from "./interfaces/IPropAMMPullPayment.sol";
 
 error Expired();
 error InsufficientOutput(uint256 expectedOutput, uint256 receivedAmount);
@@ -69,6 +70,7 @@ error OracleUnchanged(address oracle);
 contract PropAMM is
     IPropAMM,
     IPropAMMFillable,
+    IPropAMMPullPayment,
     ERC165Upgradeable,
     PausableUpgradeable,
     Ownable2StepUpgradeable,
@@ -275,6 +277,32 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));
+    }
+
+    /// @inheritdoc IPropAMMPullPayment
+    /// @dev Takes `tokenIn` straight from `msg.sender` to the vault, so nothing ever sits on the instance.
+    function swapPull(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        address recipient,
+        uint256 deadline
+    ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);
+    }
+
+    /// @dev `payer == address(this)` is push payment: `tokenIn` is already on the instance.
+    function _swap(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        address recipient,
+        uint256 deadline,
+        address payer
+    ) private returns (uint256) {
         require(deadline >= block.timestamp, Expired());
         require(amountIn != 0, ZeroAmountIn());
         require(recipient != address(0), InvalidRecipient(recipient));
@@ -293,7 +321,11 @@ contract PropAMM is
         // What `recipient` holds before, so the output is measured, not assumed: a token that
         // charges a fee on transfer delivers less than `realAmountOut`.
         uint256 before = IERC20(tokenOut).balanceOf(recipient);
-        IERC20(tokenIn).safeTransfer(vault, amountIn);
+        if (payer == address(this)) {
+            IERC20(tokenIn).safeTransfer(vault, amountIn);
+        } else {
+            IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);
+        }
         IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);
         uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;
         require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));
@@ -345,7 +377,7 @@ contract PropAMM is
     /// instance through `quoteFillable`. `IPropAMM` is reported too, for off-chain discovery.
     function supportsInterface(bytes4 interfaceId) public view override returns (bool) {
         return interfaceId == type(IPropAMMFillable).interfaceId || interfaceId == type(IPropAMM).interfaceId
-            || super.supportsInterface(interfaceId);
+            || interfaceId == type(IPropAMMPullPayment).interfaceId || super.supportsInterface(interfaceId);
     }
 
     /// @notice The vault a pair fills from.
