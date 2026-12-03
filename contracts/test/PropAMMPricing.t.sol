@@ -807,6 +807,24 @@ contract PropAMMPricingTest is Test {
         vm.stopPrank();
     }
 
+    function test_swapPull_cannotBeReenteredFromATokenTransfer() public {
+        vm.etch(WETH, address(new ReentrantToken()).code);
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+        ReentrantToken(WETH)
+            .arm(
+                address(propAmm),
+                abi.encodeCall(IPropAMMPullPayment.swapPull, (WETH, USDT, 1e18, 0, trader, block.timestamp))
+            );
+
+        vm.startPrank(trader);
+        MockToken(WETH).approve(address(propAmm), 1e18);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+    }
+
     //------------------------------
     // Oracle
     //------------------------------
