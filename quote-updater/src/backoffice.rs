@@ -1,6 +1,8 @@
 //! The backoffice: a JSON API for changing the pusher's pairs and builders without a
-//! deploy, and for looking up and previewing a pair's venues before adding it. It serves
-//! no pages; whatever front end an operator uses talks to it under `/api`.
+//! deploy, and for looking up and previewing a pair's venues before adding it. It has no
+//! pages of its own: whatever front end an operator uses talks to it under `/api`, and with
+//! `--backoffice-ui` it serves a built one (backoffice-ui/) at `/` beside the API, so page
+//! and API share its address (`backoffice_ui.rs`).
 //!
 //! Every change goes through the shared config (`state.rs`), which applies it to a copy,
 //! writes `config.toml`, has the service converge the running pairs onto it, and keeps it
@@ -48,6 +50,7 @@
 //! | `GET /api/lookup`                 | where a token pair trades; saves nothing         |
 //! | `GET /api/preview`                | a websocket of live venue mids; saves nothing    |
 //! | `GET /api/auth`                   | how a page signs in; needs no sign-in            |
+//! | `GET /…` outside `/api`           | with `--backoffice-ui`, the front end's files; needs no sign-in |
 //!
 //! A change answers `{"status": "applied" | "partial", "message": ...}` with a 2xx; a
 //! `partial` one is kept, though some pair kept its previous config or was stopped (see
@@ -113,6 +116,8 @@ struct Backoffice {
     hosts: Arc<[String]>,
     /// Google sign-in, when it is on: what checks every request's token (`auth.rs`).
     sign_in: Option<crate::auth::Verifier>,
+    /// The front end served beside the API, when there is one (`--backoffice-ui`).
+    ui: Option<Arc<crate::backoffice_ui::Ui>>,
 }
 
 /// Who may reach the API, and how: the names it answers to, the browser origins besides its
@@ -128,6 +133,8 @@ pub(crate) struct Access {
     pub(crate) tls: Option<crate::tls::Tls>,
     /// `--backoffice-google-client-id` and who it lets in; `None` takes no sign-in.
     pub(crate) google: Option<crate::auth::GoogleSignIn>,
+    /// `--backoffice-ui`, read: the front end served at `/`, beside the API.
+    pub(crate) ui: Option<crate::backoffice_ui::Ui>,
 }
 
 /// `0.0.0.0:8088` binds every interface, including whatever the host has facing the
@@ -304,6 +311,7 @@ async fn bind_with(
         origins: origins.clone().into(),
         hosts: hosts.into(),
         sign_in: sign_in.clone(),
+        ui: access.ui.map(Arc::new),
     };
 
     let app = Router::new()
@@ -326,12 +334,7 @@ async fn bind_with(
         .route("/api/lookup", get(lookup_pair))
         .route("/api/preview", get(preview_socket))
         .route("/api/auth", get(auth_info))
-        .fallback(|| async {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "no such route; the backoffice API is under /api",
-            )
-        })
+        .fallback(fallback)
         // Around every route above, so one added later is guarded without saying so.
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard));
     // Around the guard, so a preflight (an `OPTIONS` with no JSON and no route) is answered
@@ -489,6 +492,29 @@ async fn guard(
     }
 }
 
+/// Past every route: the front end's files, when `--backoffice-ui` serves one, for a `GET`
+/// or `HEAD` outside `/api`; a 404 for anything else. Behind [`guard`] like every route, so
+/// the page too answers only to a name the API is served under.
+async fn fallback(
+    State(state): State<Backoffice>,
+    method: Method,
+    uri: axum::http::Uri,
+) -> Response {
+    match &state.ui {
+        Some(ui) if is_page_read(&method, uri.path()) => ui.answer(&method, uri.path()),
+        _ => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such route; the backoffice API is under /api",
+        )
+        .into_response(),
+    }
+}
+
+/// A read of something outside the API: what the front end's files answer.
+fn is_page_read(method: &Method, path: &str) -> bool {
+    (method == Method::GET || method == Method::HEAD) && !crate::backoffice_ui::is_api(path)
+}
+
 /// Why [`guard`] turned a request away, and, for a missing or bad sign-in, the
 /// `WWW-Authenticate` challenge its 401 carries.
 struct Refusal {
@@ -552,8 +578,10 @@ fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 }
 
 /// With Google sign-in on, who signed in (see `auth.rs`), or why the request is turned away.
-/// `Ok(None)` when it is off, and for `GET /api/auth`, which tells a page how to sign in
-/// and so cannot ask it to have done so.
+/// `Ok(None)` when it is off, for `GET /api/auth`, which tells a page how to sign in and so
+/// cannot ask it to have done so, and for the front end's own files when one is served,
+/// since its page has to load before it can sign in. What the page then calls under `/api`
+/// needs the sign-in as always.
 async fn signed_in(
     state: &Backoffice,
     method: &Method,
@@ -564,6 +592,9 @@ async fn signed_in(
         return Ok(None);
     };
     if method == Method::GET && path == "/api/auth" {
+        return Ok(None);
+    }
+    if state.ui.is_some() && is_page_read(method, path) {
         return Ok(None);
     }
     let Some(token) = bearer(headers) else {
@@ -1970,7 +2001,10 @@ mod tests {
         let path = dir.join("config.toml");
         let mut config = a_config();
         edit(&mut config);
-        config::write_raw_atomically(&path, &config).unwrap();
+        assert_eq!(
+            config::write_raw_atomically(&path, &config).unwrap(),
+            config::Persisted::Yes
+        );
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         // No service here to retire a halted lane: the notice goes nowhere.
         let (halts, _) = tokio::sync::mpsc::unbounded_channel();
@@ -4096,6 +4130,73 @@ mod tests {
         .expect("the halt answers without a fetch");
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(config.snapshot().pairs[0].halted);
+    }
+
+    /// With `--backoffice-ui`, the page and its files load with no sign-in, since the page has
+    /// to load before it can sign in; the API under it still needs one, an unknown path under
+    /// `/api` included, and so does a change outside `/api`. The page answers only to a name
+    /// the API is served under, like the API.
+    #[tokio::test]
+    async fn the_front_end_loads_without_a_sign_in_and_the_api_still_needs_one() {
+        let keys = KeysEndpoint::spawn("a").await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>backoffice</title>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"api": ""}"#).unwrap();
+        let (config, requests) = shared("signin-ui", |_| {});
+        service(requests, accepted());
+        let (local, _task) = bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&config),
+            test_client(),
+            PairStates::default(),
+            test_kinds(),
+            Access {
+                google: Some(crate::auth::tests::sign_in(&keys)),
+                ui: Some(crate::backoffice_ui::Ui::load(dir.path()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let page = reqwest::get(format!("http://{local}/")).await.unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        assert_eq!(page.headers()["x-frame-options"], "DENY");
+        assert!(
+            page.text()
+                .await
+                .unwrap()
+                .contains("<title>backoffice</title>")
+        );
+        let (status, body) = call_with(local, "GET", "/config.json", None, &[]).await;
+        assert_eq!((status, &body["api"]), (StatusCode::OK, &Value::from("")));
+        let (status, _) = call_with(local, "GET", "/missing.js", None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for (method, path) in [
+            ("GET", "/api/pairs"),
+            ("GET", "/api"),
+            ("GET", "/api/no-such-route"),
+            ("POST", "/index.html"),
+            ("POST", "/api/halt"),
+        ] {
+            let headers = [("content-type", "application/json")];
+            let (status, body) = call_with(local, method, path, None, &headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
+        }
+        assert!(!config.snapshot().pairs[0].halted, "nothing changed");
+
+        let rebound = [("host", "evil.example:8088")];
+        let (status, _) = call_with(local, "GET", "/", None, &rebound).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let ops = token("ops@gmail.com");
+        let (status, body) = call_signed(local, "GET", "/api/pairs", None, &ops).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     /// A front end on another origin: the preflight lets it send `Authorization`, and a 401

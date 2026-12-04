@@ -76,6 +76,10 @@ pub struct Args {
     pub(crate) given: Given,
 }
 
+/// The `--rpc-url` a run uses when neither a flag, a variable nor the file names one. Plain
+/// http, so inside an enclave, where every endpoint must be TLS, it is always refused.
+pub(crate) const DEFAULT_RPC_URL: &str = "http://localhost:8545";
+
 /// Quote one or more asset pairs, streaming each pair's price from Binance and publishing
 /// it as a priority update on its own lane of a single PropAMM. Every pair carries its own
 /// updater key, so their nonces stay independent and each lane lands on its own.
@@ -94,13 +98,20 @@ pub(crate) struct Flags {
     #[arg(long, env = "CONFIG")]
     pub(crate) config: PathBuf,
 
+    /// Run inside an enclave (an AWS Nitro enclave, for one): before anything else, wait for
+    /// the host to hand in the secrets, which a key service releases to this program only,
+    /// and the sealed config, as this file says; and write the opened config to --config.
+    /// See docs/enclave.md
+    #[arg(long, env = "ENCLAVE")]
+    pub(crate) enclave: Option<PathBuf>,
+
     /// Validate the config, the keys and the chain, print what each pair would publish,
     /// then exit without sending anything
     #[arg(long, env = "CHECK", value_parser = FalseyValueParser::new())]
     pub(crate) check: bool,
 
     /// JSON-RPC endpoint (an anvil node for local testing)
-    #[arg(long, env = "RPC_URL", default_value = "http://localhost:8545")]
+    #[arg(long, env = "RPC_URL", default_value = DEFAULT_RPC_URL)]
     pub(crate) rpc_url: String,
 
     /// WebSocket JSON-RPC endpoint (ws:// or wss://) for a newHeads subscription; builder
@@ -260,6 +271,14 @@ pub(crate) struct Flags {
         value_delimiter = ','
     )]
     pub(crate) backoffice_allow_emails: Vec<String>,
+
+    /// Serve the backoffice's front end too: the directory `pnpm build` writes in
+    /// backoffice-ui (its dist/), at / beside the API under /api, so the page and the API share
+    /// one address and need no CORS listing, and the page comes from this process rather than
+    /// from a proxy in front of it. Read once, at start: a new build needs a restart. Its
+    /// files need no sign-in; the API still does
+    #[arg(long, env = "BACKOFFICE_UI")]
+    pub(crate) backoffice_ui: Option<PathBuf>,
 
     /// Keep builder quote updates in the region they were submitted to
     #[arg(long, env = "DISABLE_CROSS_REGION", value_parser = FalseyValueParser::new())]
@@ -637,6 +656,62 @@ pub(crate) fn refuse_backoffice_in_node_mode(
          convergence it would trigger belongs to builder mode, which node mode does not run. \
          Drop it, or use --mode builder (see the mock-builder recipe in the README for a \
          local run)."
+    );
+    Ok(())
+}
+
+/// Inside an enclave the backoffice is reached through a tunnel the host carries, so it is
+/// served only behind the HTTPS and the Google sign-in the enclave file's `[backoffice]` sets
+/// up. Without one the API would be the plain, open one, and the host could use it to change
+/// the config and the pricing: refused, rather than served.
+pub(crate) fn refuse_open_backoffice_in_enclave(
+    backoffice_addr: Option<std::net::SocketAddr>,
+    secured: bool,
+) -> Result<()> {
+    ensure!(
+        backoffice_addr.is_none() || secured,
+        "a backoffice address is set (--backoffice-ip and --backoffice-port, or [settings] \
+         backoffice_addr), but the enclave file has no [backoffice]: inside an enclave the API \
+         would be served without HTTPS or a sign-in, to the host that carries its \
+         connections. Add [backoffice] to the enclave file (docs/enclave.md), or serve no \
+         backoffice."
+    );
+    Ok(())
+}
+
+/// Refuses, inside an enclave whose file has a `[backoffice]`, the flags that file replaces:
+/// the backoffice's certificate, its sign-in and the names it answers to are decided there,
+/// in the image, and two places deciding them would leave one silently ignored.
+pub(crate) fn refuse_backoffice_flags_in_enclave(flags: &Flags) -> Result<()> {
+    let set: Vec<&str> = [
+        (flags.backoffice_tls_cert.is_some(), "--backoffice-tls-cert"),
+        (flags.backoffice_tls_key.is_some(), "--backoffice-tls-key"),
+        (
+            flags.backoffice_google_client_id.is_some(),
+            "--backoffice-google-client-id",
+        ),
+        (
+            !flags.backoffice_allow_domains.is_empty(),
+            "--backoffice-allow-domain",
+        ),
+        (
+            !flags.backoffice_allow_emails.is_empty(),
+            "--backoffice-allow-email",
+        ),
+        (
+            !flags.backoffice_hosts.is_empty(),
+            "--backoffice-host (or [settings] backoffice_hosts)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    ensure!(
+        set.is_empty(),
+        "{} set, but inside an enclave the backoffice's certificate, sign-in and names come \
+         from [backoffice] in the enclave file (docs/enclave.md); drop {}",
+        set.join(", "),
+        if set.len() == 1 { "it" } else { "them" }
     );
     Ok(())
 }
@@ -1036,6 +1111,42 @@ mod tests {
         );
         assert!(err.contains("backoffice_addr"), "{err}");
         assert!(err.contains("--mode builder"), "{err}");
+    }
+
+    /// Inside an enclave the page is reachable by the host; without the login the enclave
+    /// file sets up it would be the open one.
+    #[test]
+    fn an_open_backoffice_inside_an_enclave_is_refused() {
+        refuse_open_backoffice_in_enclave(None, false).expect("no page, nothing to protect");
+        let addr = Some("127.0.0.1:8088".parse().unwrap());
+        refuse_open_backoffice_in_enclave(addr, true)
+            .expect("with [backoffice] it is served behind the login");
+        let err = format!(
+            "{:#}",
+            refuse_open_backoffice_in_enclave(addr, false).unwrap_err()
+        );
+        assert!(err.contains("[backoffice]"), "{err}");
+    }
+
+    /// With [backoffice] in the enclave file, the flags it replaces are refused by name
+    /// rather than one of the two quietly winning.
+    #[test]
+    fn the_backoffice_flags_the_enclave_file_replaces_are_refused() {
+        refuse_backoffice_flags_in_enclave(&defaulted_args().flags).expect("none set");
+        let mut args = defaulted_args();
+        args.flags.backoffice_google_client_id = Some("x.apps.googleusercontent.com".into());
+        args.flags.backoffice_hosts = vec!["from-file.example".into()];
+        let err = format!(
+            "{:#}",
+            refuse_backoffice_flags_in_enclave(&args.flags).unwrap_err()
+        );
+        assert!(
+            err.contains("--backoffice-google-client-id")
+                && err.contains("backoffice_hosts")
+                && err.contains("drop them"),
+            "{err}"
+        );
+        assert!(!err.contains("--backoffice-tls-cert"), "{err}");
     }
 
     /// A .env is only a complete configuration if nothing is flag-only, so a new argument

@@ -15,8 +15,9 @@ use url::Url;
 use crate::{
     RUNWAY_CHECK_BLOCKS, backoffice,
     cli::{
-        Args, Mode, apply_file_settings, refuse_backoffice_in_node_mode,
-        refuse_breakers_in_node_mode, removed_vars_error, removed_vars_present,
+        Args, Mode, apply_file_settings, refuse_backoffice_flags_in_enclave,
+        refuse_backoffice_in_node_mode, refuse_breakers_in_node_mode,
+        refuse_open_backoffice_in_enclave, removed_vars_error, removed_vars_present,
         should_serve_metrics, validate_mode,
     },
     config, exporter, head, metrics,
@@ -116,7 +117,7 @@ pub(crate) async fn run(args: Args, parts: Parts) -> Result<Outcome> {
     let (stop, cancel) = supervisor::shutdown_channel();
     let mut asked = cancel.clone();
     let quoting = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    tokio::select! {
+    let outcome = tokio::select! {
         // The run first, so a step that finished in the same poll as the shutdown is seen
         // to have raised `quoting` before the arm below reads it.
         biased;
@@ -132,7 +133,16 @@ pub(crate) async fn run(args: Args, parts: Parts) -> Result<Outcome> {
             Some(what) => Err(eyre!("shut down during startup, before {what} finished")),
             None => Ok(Outcome::Success),
         },
+    };
+    // Inside an enclave nothing reads the process's stderr: the error that ends the run, by
+    // either arm, goes to the host before the process exits, or nobody sees it.
+    if let Some(host) = crate::enclave::host() {
+        if let Err(err) = &outcome {
+            host.log("stderr", &format!("Error: {err:#}"));
+        }
+        host.flush().await;
     }
+    outcome
 }
 
 /// [`run`], minus the startup race: `shutdown_channel` is the one the race watches, and
@@ -166,6 +176,23 @@ async fn run_inner(
     // it would have authenticated must not start.
     let removed = removed_vars_present();
     ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+
+    // Inside an enclave the config and every secret come from the host before anything
+    // else: the config is opened onto `--config`, and the secrets become what every key,
+    // pricer secret and venue key is looked up in. See enclave/.
+    let enclave = match args.flags.enclave.clone() {
+        Some(path) => {
+            let settings = crate::enclave::Settings::load(&path)?;
+            let booted = crate::enclave::boot(&settings, &args.flags.config).await?;
+            tracing::info!(
+                "enclave: booted with {} secret(s): {}",
+                booted.secrets.len(),
+                booted.secrets.join(", ")
+            );
+            Some((settings, booted))
+        }
+        None => None,
+    };
 
     // The one time the config is read from the file. From here on the run's configuration is
     // the shared config built from it, which the backoffice API and an `UpdaterHandle`
@@ -235,6 +262,30 @@ async fn run_inner(
     if let Some(addr) = backoffice_addr {
         backoffice::refuse_unspecified_bind(addr)?;
     }
+    // Inside an enclave the host carries the backoffice's connections, so it is served only
+    // with the HTTPS and sign-in the enclave file's [backoffice] sets up, and those, with
+    // the names it answers to, come from there alone: the file is part of the image, which
+    // the host cannot change. See `enclave::BackofficeSettings`.
+    let enclave_backoffice = match &enclave {
+        Some((settings, booted)) => {
+            refuse_open_backoffice_in_enclave(backoffice_addr, settings.backoffice.is_some())?;
+            if settings.backoffice.is_some() {
+                refuse_backoffice_flags_in_enclave(&args.flags)?;
+                if backoffice_addr.is_none() {
+                    tracing::warn!(
+                        "the enclave file has a [backoffice], but this run serves no \
+                         backoffice; it is ignored"
+                    );
+                }
+            }
+            settings
+                .backoffice
+                .as_ref()
+                .filter(|_| backoffice_addr.is_some())
+                .map(|backoffice| (backoffice, booted.backoffice_certificate.as_deref()))
+        }
+        None => None,
+    };
     let cors_origins = backoffice::parse_origins(&args.flags.backoffice_cors_origins)
         .wrap_err("--backoffice-cors-origin")?;
     if !cors_origins.is_empty() && backoffice_addr.is_none() {
@@ -243,36 +294,67 @@ async fn run_inner(
              answer for; it is ignored"
         );
     }
-    let backoffice_hosts = backoffice::parse_hosts(&args.flags.backoffice_hosts)
-        .wrap_err("--backoffice-host or [settings] backoffice_hosts")?;
+    let backoffice_hosts = match enclave_backoffice {
+        Some((backoffice, _)) => backoffice.hosts()?,
+        None => backoffice::parse_hosts(&args.flags.backoffice_hosts)
+            .wrap_err("--backoffice-host or [settings] backoffice_hosts")?,
+    };
     // The certificate is read here too, so a bad path or a key that is not the
     // certificate's is refused, by `--check` as well, before anything connects.
-    let backoffice_tls = match (args.flags.backoffice_tls()?, backoffice_addr) {
-        (Some((cert, key)), Some(_)) => Some(crate::tls::Tls::load(cert, key)?),
-        (Some(_), None) => {
-            tracing::warn!(
-                "--backoffice-tls-cert is set, but this run serves no backoffice to serve it \
-                 on; it is ignored"
-            );
-            None
+    let backoffice_tls = match enclave_backoffice {
+        Some((backoffice, certificate)) => {
+            // Beside the config: the one directory the run already writes to.
+            let dir = args
+                .flags
+                .config
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            Some(backoffice.tls(certificate, dir)?)
         }
-        (None, _) => None,
+        None => match (args.flags.backoffice_tls()?, backoffice_addr) {
+            (Some((cert, key)), Some(_)) => Some(crate::tls::Tls::load(cert, key)?),
+            (Some(_), None) => {
+                tracing::warn!(
+                    "--backoffice-tls-cert is set, but this run serves no backoffice to serve \
+                     it on; it is ignored"
+                );
+                None
+            }
+            (None, _) => None,
+        },
     };
     // Checked here too, so a half setup (a client ID with no one allowed in, say) is refused,
     // by `--check` as well, before anything connects.
-    let backoffice_google = match (
-        crate::auth::GoogleSignIn::from_flags(
-            args.flags.backoffice_google_client_id.as_deref(),
-            &args.flags.backoffice_allow_domains,
-            &args.flags.backoffice_allow_emails,
-        )?,
-        backoffice_addr,
-    ) {
-        (Some(google), Some(_)) => Some(google),
+    let backoffice_google = match enclave_backoffice {
+        Some((backoffice, _)) => Some(backoffice.google()?),
+        None => match (
+            crate::auth::GoogleSignIn::from_flags(
+                args.flags.backoffice_google_client_id.as_deref(),
+                &args.flags.backoffice_allow_domains,
+                &args.flags.backoffice_allow_emails,
+            )?,
+            backoffice_addr,
+        ) {
+            (Some(google), Some(_)) => Some(google),
+            (Some(_), None) => {
+                tracing::warn!(
+                    "--backoffice-google-client-id is set, but this run serves no backoffice \
+                     to sign in to; it is ignored"
+                );
+                None
+            }
+            (None, _) => None,
+        },
+    };
+    // Read here too, so a directory that is not a front end's build is refused, by `--check`
+    // as well, before anything connects.
+    let backoffice_ui = match (&args.flags.backoffice_ui, backoffice_addr) {
+        (Some(dir), Some(_)) => Some(crate::backoffice_ui::Ui::load(dir)?),
         (Some(_), None) => {
             tracing::warn!(
-                "--backoffice-google-client-id is set, but this run serves no backoffice to \
-                 sign in to; it is ignored"
+                "--backoffice-ui is set, but this run serves no backoffice to serve it beside; \
+                 it is ignored"
             );
             None
         }
@@ -343,6 +425,21 @@ async fn run_inner(
     refuse_breakers_in_node_mode(args.flags.mode, &config)?;
     let target = config.target;
 
+    // Inside an enclave every connection is carried by the host, which reads and changes
+    // whatever is not under TLS opened from in here. The backoffice, a reload and the Ondo
+    // issuer's `api` hold to the same rule (see `enclave::active`).
+    if enclave.is_some() {
+        crate::enclave::require_tls(&crate::enclave::named_endpoints(
+            &args.flags.rpc_url,
+            args.flags.rpc_ws_url.as_deref(),
+            binance_ws,
+            &file_settings.endpoints,
+            builders
+                .as_ref()
+                .map_or(&[][..], |(_, list)| &list.builders[..]),
+        ))?;
+    }
+
     // One ctrl-c listener for the whole process, raised into a value every pair observes
     // whenever it next looks — including a pair between restarts, which has no future of
     // its own registered anywhere. See supervisor::Shutdown for what that fixes. Up here,
@@ -350,28 +447,33 @@ async fn run_inner(
     // ends the run there (see `run`), so it has to be heard from the start.
     let (stop, mut cancel) = shutdown_channel;
     tasks.spawn(async move {
-        // A binary's own trigger, if it set one, takes the same path as ctrl-c.
-        let signal = match shutdown {
-            Some(signal) => {
-                signal.await;
-                Ok(())
+        // A binary's own trigger, if it set one, takes the same path as ctrl-c. So does the
+        // host's request to stop, inside an enclave, whichever the binary chose, and still
+        // when ctrl-c cannot be listened for.
+        let trigger = async {
+            match shutdown {
+                Some(signal) => signal.await,
+                None => {
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        // Said out loud rather than left to be discovered by pressing
+                        // ctrl-c: with no handler installed the default kill-on-SIGINT
+                        // disposition still applies, so ctrl-c terminates the process
+                        // abruptly instead of withdrawing each pair's live quote first.
+                        tracing::warn!(
+                            "could not listen for ctrl-c ({err}); a SIGINT will kill the \
+                             process without cancelling live quotes"
+                        );
+                        std::future::pending::<()>().await;
+                    }
+                }
             }
-            None => tokio::signal::ctrl_c().await,
         };
-        match signal {
-            Ok(()) => {
-                tracing::info!("shutting down");
-                stop.send_replace(true);
-            }
-            // Said out loud rather than left to be discovered by pressing ctrl-c: with no
-            // handler installed the default kill-on-SIGINT disposition still applies, so
-            // ctrl-c terminates the process abruptly instead of withdrawing each pair's
-            // live quote first.
-            Err(err) => tracing::warn!(
-                "could not listen for ctrl-c ({err}); a SIGINT will kill the process without \
-                 cancelling live quotes"
-            ),
+        tokio::select! {
+            () = trigger => {}
+            () = crate::enclave::shutdown_requested() => {}
         }
+        tracing::info!("shutting down");
+        stop.send_replace(true);
     });
 
     // Built whether or not it is exported: the handles are threaded into every pair, so a run
@@ -515,6 +617,19 @@ async fn run_inner(
     // Postgres is spawned below, once the shutdown signal it flushes on exists. A pusher
     // that is not a long-running service (--once) records nothing, like it serves no
     // metrics. The configuration this run starts from is its first row.
+    // The database URL carries a password; inside an enclave it is one of the secrets the
+    // host hands in rather than a variable of an environment there is none of.
+    if args.flags.record_db_url.is_none() && crate::secrets::installed() {
+        args.flags.record_db_url =
+            crate::secrets::lookup("RECORD_DB_URL").filter(|url| !url.is_empty());
+    }
+    // The host carries the recorder's connection too, so inside an enclave it holds to the
+    // TLS-only rule the endpoints did above: refused here, at startup, before anything runs.
+    if enclave.is_some()
+        && let Some(url) = &args.flags.record_db_url
+    {
+        record::require_tls(url)?;
+    }
     let recorder = args
         .flags
         .record_db_url
@@ -644,6 +759,20 @@ async fn run_inner(
 
     // Above the mode branch, and held for the whole run. See `ignore_hangup`.
     ignore_hangup(&mut tasks, &args.flags.config);
+    // Inside an enclave the host asks for a reload over the link (its `systemctl reload`):
+    // like SIGHUP, there is nothing to re-read, so it is answered the same way.
+    if enclave.is_some() {
+        let config = args.flags.config.display().to_string();
+        tasks.spawn(async move {
+            loop {
+                crate::enclave::reload_requested().await;
+                tracing::warn!(
+                    "reload asked for by the host, ignored: {config} is read once, at start; \
+                     change the pairs and builders through the backoffice"
+                );
+            }
+        });
+    }
 
     // Builder mode: one supervised task per pair, each fanning its signed update out to
     // every configured builder (see quoting.rs).
@@ -766,6 +895,9 @@ async fn run_inner(
                 if let Some(google) = &backoffice_google {
                     answering.push(google.describe());
                 }
+                if let Some(ui) = &backoffice_ui {
+                    answering.push(ui.describe());
+                }
                 let (local, task) = backoffice::bind(
                     addr,
                     Arc::clone(&shared),
@@ -777,6 +909,7 @@ async fn run_inner(
                         origins: cors_origins,
                         tls: backoffice_tls,
                         google: backoffice_google,
+                        ui: backoffice_ui,
                     },
                 )
                 .await?;

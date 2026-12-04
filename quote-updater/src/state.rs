@@ -312,7 +312,8 @@ async fn write_halt(
         blocking(move || {
             let before = std::fs::read(&inner.path).ok();
             let (written, note) = with_file_settings(&recorded, before.as_deref(), &inner.path);
-            crate::config::write_raw_atomically(&inner.path, &written).map(|()| note)
+            crate::config::write_raw_atomically(&inner.path, &written)
+                .map(|persisted| (note, persisted))
         })
         .await
         .unwrap_or_else(|_| Err(eyre::eyre!("the pusher is stopping")))
@@ -326,7 +327,18 @@ async fn write_halt(
 
     let line = format!("{what}; its quote is withdrawn at every builder");
     match wrote {
-        Ok(note) => {
+        // Inside an enclave, a halt the host could not be handed is in force here and gone at
+        // the next restart, which starts from the host's copy: told as partial, like a file
+        // that could not be written.
+        Ok((note, crate::config::Persisted::NotToTheHost)) => {
+            let note = note
+                .map(|note| format!(" Note: {note}."))
+                .unwrap_or_default();
+            let line = format!("{line}.{note} {}", crate::config::NOT_PERSISTED);
+            tracing::warn!("{by} {line}");
+            Err(ReloadFailure::Partial(line))
+        }
+        Ok((note, crate::config::Persisted::Yes)) => {
             tracing::info!("{by} {line}");
             let note = note
                 .map(|note| format!(" Note: {note}."))
@@ -477,16 +489,24 @@ async fn make(
     // Written before the service sees it, so the file is never behind what runs, and a
     // file that cannot be written refuses the change before anything moves. The bytes
     // it replaces are kept, so a rejection puts them back exactly, comments and all.
-    let (before, note) = {
+    let (before, note, persisted) = {
         let (inner, candidate) = (Arc::clone(&inner), Arc::clone(&candidate));
         blocking(move || {
             let before = std::fs::read(&inner.path).ok();
             let (written, note) = with_file_settings(&candidate, before.as_deref(), &inner.path);
-            crate::config::write_raw_atomically(&inner.path, &written).map(|()| (before, note))
+            crate::config::write_raw_atomically(&inner.path, &written)
+                .map(|persisted| (before, note, persisted))
         })
         .await?
         .map_err(|err| ReloadFailure::Fault(format!("{what} was not made: {err:#}")))?
     };
+    // Inside an enclave, past here the file holds the change whether or not the host was
+    // handed it: a change has to take effect even with the host gone, so it is made, and
+    // said to last only until the next restart.
+    let temporary = persisted
+        .warning()
+        .map(|warning| format!(" {warning}"))
+        .unwrap_or_default();
     if let Some(note) = &note {
         tracing::warn!("{by} {what}: {note}");
     }
@@ -495,10 +515,18 @@ async fn make(
         .unwrap_or_default();
 
     match converge(&inner.reloads, Arc::clone(&candidate), Vec::new()).await {
-        Ok(summary) => {
+        Ok(summary) if temporary.is_empty() => {
             inner.commit_change(&previous, candidate);
             tracing::info!("{by} {what}; {summary}");
             Ok(format!("{what}. {summary}{note}"))
+        }
+        // Live, and lost at the next restart: told as partial, so it is not mistaken for done.
+        Ok(summary) => {
+            inner.commit_change(&previous, candidate);
+            tracing::warn!("{by} {what}; {summary}, not persisted to the host");
+            Err(ReloadFailure::Partial(format!(
+                "{what}. {summary}{note}{temporary}"
+            )))
         }
         // Kept: the converge stopped, started and restarted what it could, so the new
         // config already describes those lanes, and dropping it would have the next
@@ -509,7 +537,7 @@ async fn make(
             Err(ReloadFailure::Partial(format!(
                 "{what}, but the reload applied in part: {summary}. The change is kept, \
                  live on every pair the reload reached; the next reload retries the \
-                 rest.{note}"
+                 rest.{note}{temporary}"
             )))
         }
         Err(refused @ (ReloadFailure::Rejected(_) | ReloadFailure::Fault(_))) => {
@@ -530,13 +558,23 @@ async fn make(
             };
             tracing::warn!("{by} {what} REJECTED, nothing changed: {err}");
             let write_err = match restored {
-                Ok(Ok(())) => {
+                Ok(Ok(crate::config::Persisted::Yes)) => {
                     let line = format!("{what} was rejected and nothing changed: {err}");
                     return Err(if fault {
                         ReloadFailure::Fault(line)
                     } else {
                         ReloadFailure::Rejected(line)
                     });
+                }
+                // The host was handed the rejected change before the converge, and cannot be
+                // handed the file put back: it would start the next boot from the change.
+                Ok(Ok(crate::config::Persisted::NotToTheHost)) => {
+                    return Err(ReloadFailure::Fault(format!(
+                        "{what} was rejected and nothing changed here: {err}. The config file \
+                         has been put back, but NOT persisted to the host, whose copy may still \
+                         hold the rejected change: restart the enclave only after a change that \
+                         persists."
+                    )));
                 }
                 Ok(Err(write_err)) => format!("{write_err:#}"),
                 Err(_) => "the pusher is stopping".to_owned(),

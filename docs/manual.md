@@ -708,14 +708,24 @@ pair is sent and read back as its `[[pairs]]` stanza, so a guard or pricing kind
 does not register is kept as written. `GET /api/kinds` and `GET /api/guards` list each
 registered kind's fields and their types, for a front end that draws a form for them. A
 field that holds a key, Ondo's API key say, holds the name of the environment variable
-holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It serves
-no pages
-(`GET /` answers 404 with an `{"error": ...}`), so whatever front end an operator uses, or
-`curl`, talks to it. Every change goes through the shared config described in
-[Reloading the config](#reloading-the-config): written to `config.toml`, then converged onto.
-[`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project that
-builds to static files, served beside the API by a reverse proxy or from an origin listed
-with `--backoffice-cors-origin` (below).
+holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It has
+no pages of its own (`GET /` answers 404 with an `{"error": ...}`), so whatever front end an
+operator uses, or `curl`, talks to it. Every change goes through the shared config described
+in [Reloading the config](#reloading-the-config): written to `config.toml`, then converged
+onto. [`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project
+that builds to static files, served beside the API by a reverse proxy, from an origin listed
+with `--backoffice-cors-origin` (below), or by the backoffice itself.
+
+**Serving the front end from the backoffice.** `--backoffice-ui <dir>` (`BACKOFFICE_UI`)
+serves the directory `pnpm build` writes (`backoffice-ui/dist/`) at `/`, beside the API:
+page and API on one address, with the API's own HTTPS, and nothing to list for CORS. Every
+file is read once, at start, and served from memory, `/` as `index.html`, each with
+`Content-Security-Policy: frame-ancestors 'none'`; a new build needs a restart. Its files
+need no sign-in, since the page loads before it can sign in; everything under `/api` still
+does, and the page, like the API, answers only to the names the backoffice answers to. The
+page then comes from the updater itself and not from a proxy in front of it, which matters
+where that proxy's host is not trusted with an operator's sign-in: inside an enclave
+([docs/enclave.md](enclave.md)), it is the only way to serve one.
 
 ```toml
 [settings]
@@ -1167,6 +1177,13 @@ doing the wrong thing.
 
 `.env` is gitignored, and should stay that way: it holds live private keys.
 
+To keep the keys, the config and the backoffice out of reach of whoever gets root on the
+host, run the updater inside an enclave with `--enclave` (AWS Nitro is the platform
+shipped): the secrets arrive encrypted and only the enclave can have them decrypted, the
+host stores the config sealed, and the backoffice, with a `[backoffice]` in the enclave
+file, serves its own HTTPS and its page from inside, behind a Google sign-in (without one, a
+`backoffice_addr` is refused there). See [`enclave.md`](enclave.md).
+
 A `.env` (or shell) still exporting `TITAN_WS` or `TITAN_API_KEY` — the variables that used
 to configure the single-builder mode — is refused rather than silently ignored: startup
 names whichever one is set and points at the config file's `[[builder]]` entries as where
@@ -1557,6 +1574,12 @@ functions the panels are built on, are defined once in `quote-updater/sql/feed.s
 the updater compiles in and runs on every connect; nothing else writes that schema, so
 redeploying the updater is how a change to it reaches the database. Expect about a million
 mid rows a month per pair; a few hundred balance rows.
+
+The connection is plain TCP, for a database on the same host. For one on another host, end
+the URL in `sslmode=require`: the connection is then TLS, checked against the system's
+certificates and the URL's host name, and never falls back to plain if the server declines
+it. Inside an enclave that is the only kind accepted (see `docs/enclave.md`): every
+database is on another host there, reached through one the run does not trust.
 
 Nothing deletes those rows unless you say how long to keep them. `RECORD_RETENTION_DAYS`
 (or `--record-retention-days`) is a number of days: at startup and every hour after, the
