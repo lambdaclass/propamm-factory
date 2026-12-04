@@ -1004,10 +1004,10 @@ fn delete_batch(table: &str) -> String {
 /// connection dialled for it, and says how many went. `PRUNE_BATCH` rows a statement,
 /// each its own transaction, until a table has no more.
 async fn delete_older_than(url: &str, cutoff: i64) -> eyre::Result<u64> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
-    // Ends by itself when `client` is dropped, at the end of this function or when the
-    // task running it is aborted.
-    tokio::spawn(connection);
+    // Dialled as the writer's is, so `sslmode=require` gets TLS here too, and an enclave's
+    // rule holds. The connection ends by itself when `client` is dropped, at the end of this
+    // function or when the task running it is aborted.
+    let client = dial(url, None).await?;
     let mut deleted = 0;
     for table in PRUNED_TABLES {
         let statement = delete_batch(table);
@@ -1953,6 +1953,28 @@ api_key = "{builder_key}"
         assert!(
             format!("{err:#}").contains("TLS handshake"),
             "refused by the handshake, not by anything before it: {err:#}"
+        );
+        assert_eq!(server.await.unwrap(), None, "no startup crossed");
+    }
+
+    /// The retention's deletes dial on a connection of their own, the same way: TLS for
+    /// `sslmode=require`, refused here by the certificate check (the stand-in's certificate
+    /// is not one the system trusts). Dialled with no TLS at all, as they once were, every
+    /// delete failed before a handshake could start, and nothing was ever pruned.
+    #[tokio::test]
+    async fn the_retentions_deletes_dial_under_tls_too() {
+        let (_, certificate, key) = authority_and_server("localhost");
+        let (port, server) = tls_stand_in(certificate, key).await;
+        let err = format!(
+            "{:#}",
+            delete_older_than(&url(port, "&sslmode=require"), 0)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("TLS handshake"), "{err}");
+        assert!(
+            !err.contains("no TLS implementation"),
+            "the certificate was checked, so TLS was there to check it: {err}"
         );
         assert_eq!(server.await.unwrap(), None, "no startup crossed");
     }
