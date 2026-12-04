@@ -708,14 +708,24 @@ pair is sent and read back as its `[[pairs]]` stanza, so a guard or pricing kind
 does not register is kept as written. `GET /api/kinds` and `GET /api/guards` list each
 registered kind's fields and their types, for a front end that draws a form for them. A
 field that holds a key, Ondo's API key say, holds the name of the environment variable
-holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It serves
-no pages
-(`GET /` answers 404 with an `{"error": ...}`), so whatever front end an operator uses, or
-`curl`, talks to it. Every change goes through the shared config described in
-[Reloading the config](#reloading-the-config): written to `config.toml`, then converged onto.
-[`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project that
-builds to static files, served beside the API by a reverse proxy or from an origin listed
-with `--backoffice-cors-origin` (below).
+holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It has
+no pages of its own (`GET /` answers 404 with an `{"error": ...}`), so whatever front end an
+operator uses, or `curl`, talks to it. Every change goes through the shared config described
+in [Reloading the config](#reloading-the-config): written to `config.toml`, then converged
+onto. [`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project
+that builds to static files, served beside the API by a reverse proxy, from an origin listed
+with `--backoffice-cors-origin` (below), or by the backoffice itself.
+
+**Serving the front end from the backoffice.** `--backoffice-ui <dir>` (`BACKOFFICE_UI`)
+serves the directory `pnpm build` writes (`backoffice-ui/dist/`) at `/`, beside the API:
+page and API on one address, with the API's own HTTPS, and nothing to list for CORS. Every
+file is read once, at start, and served from memory, `/` as `index.html`, each with
+`Content-Security-Policy: frame-ancestors 'none'`; a new build needs a restart. Its files
+need no sign-in, since the page loads before it can sign in; everything under `/api` still
+does, and the page, like the API, answers only to the names the backoffice answers to. The
+page then comes from the updater itself and not from a proxy in front of it, which matters
+where that proxy's host is not trusted with an operator's sign-in: inside an enclave
+([docs/enclave.md](enclave.md)), it is the only way to serve one.
 
 ```toml
 [settings]

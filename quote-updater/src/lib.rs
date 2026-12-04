@@ -75,6 +75,7 @@ pub mod prelude {
 
 mod auth;
 mod backoffice;
+mod backoffice_ui;
 mod breaker;
 mod builder;
 mod cli;

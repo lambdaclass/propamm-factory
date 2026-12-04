@@ -347,6 +347,19 @@ async fn run_inner(
             (None, _) => None,
         },
     };
+    // Read here too, so a directory that is not a front end's build is refused, by `--check`
+    // as well, before anything connects.
+    let backoffice_ui = match (&args.flags.backoffice_ui, backoffice_addr) {
+        (Some(dir), Some(_)) => Some(crate::backoffice_ui::Ui::load(dir)?),
+        (Some(_), None) => {
+            tracing::warn!(
+                "--backoffice-ui is set, but this run serves no backoffice to serve it beside; \
+                 it is ignored"
+            );
+            None
+        }
+        (None, _) => None,
+    };
     // How the backoffice is reached, for every line that tells an operator where to go: by
     // the first name it answers to when it has one (over HTTPS, the one its certificate
     // names), by its address otherwise.
@@ -875,6 +888,9 @@ async fn run_inner(
                 if let Some(google) = &backoffice_google {
                     answering.push(google.describe());
                 }
+                if let Some(ui) = &backoffice_ui {
+                    answering.push(ui.describe());
+                }
                 let (local, task) = backoffice::bind(
                     addr,
                     Arc::clone(&shared),
@@ -886,6 +902,7 @@ async fn run_inner(
                         origins: cors_origins,
                         tls: backoffice_tls,
                         google: backoffice_google,
+                        ui: backoffice_ui,
                     },
                 )
                 .await?;

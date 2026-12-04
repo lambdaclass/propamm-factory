@@ -272,6 +272,14 @@ pub(crate) struct Flags {
     )]
     pub(crate) backoffice_allow_emails: Vec<String>,
 
+    /// Serve the backoffice's front end too: the directory `pnpm build` writes in
+    /// backoffice-ui (its dist/), at / beside the API under /api, so the page and the API share
+    /// one address and need no CORS listing, and the page comes from this process rather than
+    /// from a proxy in front of it. Read once, at start: a new build needs a restart. Its
+    /// files need no sign-in; the API still does
+    #[arg(long, env = "BACKOFFICE_UI")]
+    pub(crate) backoffice_ui: Option<PathBuf>,
+
     /// Keep builder quote updates in the region they were submitted to
     #[arg(long, env = "DISABLE_CROSS_REGION", value_parser = FalseyValueParser::new())]
     pub(crate) disable_cross_region: bool,
