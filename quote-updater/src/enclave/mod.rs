@@ -161,6 +161,7 @@ pub struct Accept {
 #[serde(deny_unknown_fields)]
 struct RawBackoffice {
     key_secret: String,
+    hosts: Vec<String>,
     google: RawGoogle,
 }
 
@@ -168,30 +169,81 @@ struct RawBackoffice {
 #[serde(deny_unknown_fields)]
 struct RawGoogle {
     client_id: String,
-    client_secret_secret: String,
-    redirect_url: String,
     #[serde(default)]
-    allowed_domain: Option<String>,
+    allowed_domains: Vec<String>,
     #[serde(default)]
     allowed_accounts: Vec<String>,
 }
 
-/// How the backoffice is reached in an enclave: its own HTTPS, and a Google login
-/// checked in the process. See `login/mod.rs`.
+/// How the backoffice is reached in an enclave: HTTPS that ends in here, with the
+/// certificate the host hands in and a key only KMS releases, and Google sign-in checked in
+/// here. The same `tls.rs` and `auth.rs` a run outside an enclave uses with its flags; inside
+/// one they are set here instead, in the file the image is built with, so the host that
+/// carries the connections has no say in either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackofficeSettings {
     /// The secret holding the PEM private key of the certificate the host hands in.
     pub key_secret: String,
-    /// The Google OAuth client id.
+    /// The names the backoffice answers to (`--backoffice-host` outside an enclave): at
+    /// least one, the name its certificate is for, since it is reached from outside by name.
+    pub hosts: Vec<String>,
+    /// The Google OAuth client ID the front end signs in with. No client secret: the
+    /// backoffice only checks the ID tokens Google issues for it.
     pub client_id: String,
-    /// The secret holding the client secret.
-    pub client_secret_secret: String,
-    /// Where Google sends the browser back: this backoffice's `/auth/callback`.
-    pub redirect_url: String,
-    /// A Google Workspace domain whose accounts may log in.
-    pub allowed_domain: Option<String>,
-    /// Accounts that may log in, whatever their domain.
+    /// Google Workspace domains whose accounts may sign in.
+    pub allowed_domains: Vec<String>,
+    /// Accounts that may sign in, whatever their domain.
     pub allowed_accounts: Vec<String>,
+}
+
+impl BackofficeSettings {
+    /// Google sign-in for these settings, checked the way the flags are.
+    pub(crate) fn google(&self) -> Result<crate::auth::GoogleSignIn> {
+        crate::auth::GoogleSignIn::from_flags(
+            Some(&self.client_id),
+            &self.allowed_domains,
+            &self.allowed_accounts,
+        )
+        .wrap_err("[backoffice.google]")?
+        .ok_or_else(|| eyre!("[backoffice.google]: client_id is empty"))
+    }
+
+    /// The names the backoffice answers to, checked the way `--backoffice-host` is.
+    pub(crate) fn hosts(&self) -> Result<Vec<String>> {
+        let hosts = crate::backoffice::parse_hosts(&self.hosts).wrap_err("[backoffice] hosts")?;
+        ensure!(
+            !hosts.is_empty(),
+            "[backoffice] hosts is empty: list the name the backoffice is reached by, the one \
+             its certificate is for, or every request to it is refused"
+        );
+        Ok(hosts)
+    }
+
+    /// The backoffice's HTTPS: the certificate the host handed in at boot and its private
+    /// key from the secrets KMS released, written as `backoffice.crt` and `backoffice.key`
+    /// in `dir` (the enclave's own memory: nothing there reaches the host) and loaded from
+    /// there like any certificate. A certificate that is not the key's is refused.
+    pub(crate) fn tls(&self, certificate: Option<&str>, dir: &Path) -> Result<crate::tls::Tls> {
+        let certificate = certificate.ok_or_else(|| {
+            eyre!("the enclave file has a [backoffice], but the host handed in no certificate")
+        })?;
+        let key = crate::secrets::lookup(&self.key_secret).ok_or_else(|| {
+            eyre!(
+                "[backoffice] key_secret: {} is not among the secrets",
+                self.key_secret
+            )
+        })?;
+        load_tls(certificate, &key, dir)
+    }
+}
+
+/// [`BackofficeSettings::tls`] once the key is found.
+fn load_tls(certificate: &str, key: &str, dir: &Path) -> Result<crate::tls::Tls> {
+    let cert_path = dir.join("backoffice.crt");
+    let key_path = dir.join("backoffice.key");
+    write_private(&cert_path, certificate.as_bytes())?;
+    write_private(&key_path, key.as_bytes())?;
+    crate::tls::Tls::load(&cert_path, &key_path)
 }
 
 /// The enclave file, parsed.
@@ -236,28 +288,19 @@ impl Settings {
                 }
             }
         }
-        let backoffice = match raw.backoffice {
-            None => None,
-            Some(b) => {
-                ensure!(
-                    b.google.allowed_domain.is_some() || !b.google.allowed_accounts.is_empty(),
-                    "[backoffice.google]: set allowed_domain or allowed_accounts, or nobody \
-                     can log in"
-                );
-                ensure!(
-                    b.google.redirect_url.starts_with("https://"),
-                    "[backoffice.google]: redirect_url must be https://"
-                );
-                Some(BackofficeSettings {
-                    key_secret: b.key_secret,
-                    client_id: b.google.client_id,
-                    client_secret_secret: b.google.client_secret_secret,
-                    redirect_url: b.google.redirect_url,
-                    allowed_domain: b.google.allowed_domain,
-                    allowed_accounts: b.google.allowed_accounts,
-                })
-            }
-        };
+        let backoffice = raw.backoffice.map(|b| BackofficeSettings {
+            key_secret: b.key_secret,
+            hosts: b.hosts,
+            client_id: b.google.client_id,
+            allowed_domains: b.google.allowed_domains,
+            allowed_accounts: b.google.allowed_accounts,
+        });
+        // Checked with the file, so a [backoffice] nobody could sign in to, or one that
+        // would let every Google account in, never boots.
+        if let Some(backoffice) = &backoffice {
+            backoffice.google()?;
+            backoffice.hosts()?;
+        }
         Ok(Self {
             link: raw.link,
             release: raw.release,
@@ -787,7 +830,8 @@ endpoint = "https://127.0.0.1:8443"
 
 [backoffice]
 key_secret = "BACKOFFICE_TLS_KEY"
-google = { client_id = "id.apps.googleusercontent.com", client_secret_secret = "BACKOFFICE_OAUTH_SECRET", redirect_url = "https://quotes.example.com/auth/callback", allowed_domain = "example.com" }
+hosts = ["quotes.example.com"]
+google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["example.com"] }
 "#;
 
     /// The shipped example is a file the parser takes, so the docs that point at it do not
@@ -841,7 +885,8 @@ google = { client_id = "id.apps.googleusercontent.com", client_secret_secret = "
         let ReleaseKind::AwsNitroKms { region, .. } = &settings.release;
         assert_eq!(region, "eu-west-1");
         let backoffice = settings.backoffice.unwrap();
-        assert_eq!(backoffice.allowed_domain.as_deref(), Some("example.com"));
+        assert_eq!(backoffice.allowed_domains, ["example.com"]);
+        assert_eq!(backoffice.hosts().unwrap(), ["quotes.example.com"]);
 
         let cases = [
             (
@@ -863,10 +908,37 @@ google = { client_id = "id.apps.googleusercontent.com", client_secret_secret = "
                 "endpoint must be https",
             ),
             (
-                FILE.replace(", allowed_domain = \"example.com\"", ""),
-                "allowed_domain",
+                FILE.replace(", allowed_domains = [\"example.com\"]", ""),
+                "no one is allowed in",
             ),
-            (FILE.replace("https://quotes", "http://quotes"), "https"),
+            (
+                FILE.replace("id.apps.googleusercontent.com", "id.example.com"),
+                "not a Google OAuth client ID",
+            ),
+            (
+                FILE.replace("hosts = [\"quotes.example.com\"]\n", ""),
+                "missing field `hosts`",
+            ),
+            (
+                FILE.replace("[\"quotes.example.com\"]", "[]"),
+                "hosts is empty",
+            ),
+            (
+                FILE.replace(
+                    "[\"quotes.example.com\"]",
+                    "[\"https://quotes.example.com\"]",
+                ),
+                "not a hostname",
+            ),
+            // #36's first [backoffice] had the server side of an OAuth login; the sign-in
+            // now checks Google's ID tokens, and a file still written for the old one says so.
+            (
+                FILE.replace(
+                    "allowed_domains",
+                    "client_secret_secret = \"S\", allowed_domains",
+                ),
+                "unknown field `client_secret_secret`",
+            ),
             (
                 FILE.replace("cid = 3", "cid = 3\nextra = 1"),
                 "unknown field",
@@ -938,6 +1010,49 @@ google = { client_id = "id.apps.googleusercontent.com", client_secret_secret = "
                 ("UPDATER_KEY_A".to_owned(), b"ct-a".to_vec()),
                 ("UPDATER_KEY_B".to_owned(), b"ct-b".to_vec()),
             ]
+        );
+    }
+
+    /// The host's certificate and the released key are served as `tls.rs` serves any pair:
+    /// written where only this process reads them, and refused when they do not match.
+    #[test]
+    fn the_backoffice_certificate_is_written_privately_and_must_match_its_key() {
+        let read = |name: &str| std::fs::read_to_string(crate::tls::tests::fixture(name)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        load_tls(&read("a.crt"), &read("a.key"), dir.path()).unwrap();
+        #[cfg(unix)]
+        for name in ["backoffice.crt", "backoffice.key"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        let err = format!(
+            "{:#}",
+            load_tls(&read("a.crt"), &read("b.key"), dir.path())
+                .err()
+                .unwrap()
+        );
+        assert!(
+            err.contains("not a certificate and its private key"),
+            "{err}"
+        );
+
+        let settings = Settings::parse(FILE).unwrap().backoffice.unwrap();
+        let err = format!("{:#}", settings.tls(None, dir.path()).err().unwrap());
+        assert!(err.contains("handed in no certificate"), "{err}");
+        let err = format!(
+            "{:#}",
+            settings
+                .tls(Some(&read("a.crt")), dir.path())
+                .err()
+                .unwrap()
+        );
+        assert!(
+            err.contains("BACKOFFICE_TLS_KEY is not among the secrets"),
+            "{err}"
         );
     }
 

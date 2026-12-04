@@ -17,8 +17,10 @@ What that buys, against someone with root on the host:
   the run refuses to start. Every URL in a line that leaves for the host is cut to its scheme
   and host, so an RPC key in a URL's path does not ride out on an error message.
 - **The backoffice cannot be used.** Inside an enclave it is served only with a
-  `[backoffice]` in the enclave file: its own HTTPS from inside, and a Google login checked
-  inside on every request. A `backoffice_addr` without one is refused at startup.
+  `[backoffice]` in the enclave file: its own HTTPS, ending inside, and a Google sign-in
+  checked inside on every API request. Its page is served from inside too, so the host
+  cannot hand an operator a page that acts for them. A `backoffice_addr` without one is
+  refused at startup.
 - **The price streams cannot be replaced.** Every connection to a venue, a builder, the RPC
   node or the key service is TLS opened from inside and verified against the certificates
   in the image; the host only copies encrypted bytes. A plain `http://` or `ws://` endpoint
@@ -55,7 +57,7 @@ Two things, each chosen by `kind` in the enclave file and each a trait in the li
 | `[release]` (`SecretRelease`) | How the secrets the host hands in are decrypted, by a key service that releases them only to this program | `aws-nitro-kms`: AWS KMS against the Nitro attestation document (the library's `aws-nitro` feature) |
 
 Everything else is the same on any platform: the boot message, the sealed config, the
-secret lookup, the backoffice login, the TLS-only rule.
+secret lookup, the backoffice's sign-in, the TLS-only rule.
 
 ## How a run boots
 
@@ -83,7 +85,7 @@ quote-updater --config /run/quote-updater/config.toml --enclave /app/enclave.tom
 Part of the image, so the host cannot change it. Holds no secret.
 [`deploy/aws-nitro/enclave.example.toml`](../deploy/aws-nitro/enclave.example.toml) is a
 complete one for AWS Nitro, with a forward for KMS, Binance, an RPC node, a builder and the
-two Google hosts the login needs; add one for every other host your config names.
+Google host the backoffice's sign-in needs; add one for every other host your config names.
 
 ```toml
 [link]
@@ -106,8 +108,9 @@ key_id   = "arn:aws:kms:eu-west-1:111122223333:key/…"   # the key's full ARN
 endpoint = "https://kms.eu-west-1.amazonaws.com"
 
 [backoffice]
-key_secret = "BACKOFFICE_TLS_KEY"   # the secret holding the certificate's private key
-google = { client_id = "….apps.googleusercontent.com", client_secret_secret = "BACKOFFICE_OAUTH_SECRET", redirect_url = "https://backoffice.example.com/auth/callback", allowed_domain = "example.com" }
+key_secret = "BACKOFFICE_TLS_KEY"     # the secret holding the certificate's private key
+hosts      = ["backoffice.example.com"]
+google = { client_id = "….apps.googleusercontent.com", allowed_domains = ["example.com"] }
 ```
 
 ## The boot helper's protocol
@@ -170,21 +173,31 @@ API keys) in the config itself: inside an enclave it is sealed.
 
 ## The backoffice
 
-With `[backoffice]` in the enclave file, the backoffice serves HTTPS itself with the
-certificate the host hands in and the private key the release decrypts (the two must match,
-or it does not start), and asks for a Google login on every page:
+Inside an enclave the backoffice is the same API as anywhere else (see the
+[manual](manual.md), "The backoffice"), with its HTTPS, its sign-in and the names it answers
+to set by `[backoffice]` in the enclave file, which is part of the image, rather than by
+flags. The flags that set them outside an enclave (`--backoffice-tls-cert` and `-key`,
+`--backoffice-google-client-id`, `--backoffice-allow-domain` and `-email`,
+`--backoffice-host`, and `[settings] backoffice_hosts`) are refused inside one.
 
-- A page load without a session is sent to Google; the answer comes back to `redirect_url`
-  (`https://<your backoffice name>/auth/callback`, registered on the OAuth client). Any
-  other request without a session is refused.
-- The ID token's signature is checked against Google's published keys, with its audience,
-  issuer, expiry and nonce. The account needs a verified email and either Google saying
-  `allowed_domain` administers it, or an address in `allowed_accounts`.
-- The session is a cookie signed with a key made at startup: a restart logs everyone out.
-- A change is accepted only from the page's own origin (`https://` and the name in
-  `redirect_url`), and every response tells the browser to stay on HTTPS for the name and
-  never to show the page inside another one.
-- Every change made through the page is logged with the account that made it.
+- **HTTPS** with the certificate the host hands in and the private key the release
+  decrypts, the secret `key_secret` names. Both are written beside the config, in the
+  enclave's own memory, and served from there; the two must match, or the run does not
+  start.
+- **Google sign-in** for the OAuth client `client_id`. It lets in an account Google says one
+  of `allowed_domains` administers, or an address in `allowed_accounts`; at least one of the
+  two must be set. Every API request carries the account's ID token, checked inside against
+  Google's published keys (fetched through a tunnel to `www.googleapis.com`) for its
+  audience, issuer and expiry. There is no client secret and no redirect URL: register the
+  backoffice's `https://` origin under the OAuth client's "Authorized JavaScript origins".
+- **The names it answers to**: `hosts`, at least the one its certificate is for. A request
+  addressed to any other name is refused, the page's included.
+- **The page** comes from the image: run with `--backoffice-ui` pointing at the front end
+  built into it, as `deploy/aws-nitro/` does. The page holds the operator's token and acts
+  with it, so whoever serves the page can act as the operator. Served by anything on the
+  host, a reverse proxy say, that would be the host. Served from inside, the page and the API
+  are also one origin, with nothing to list for CORS.
+- Every change is logged with the account that made it.
 
 The certificate is handed in at boot rather than built into the image so a renewal needs
 no new image. That costs nothing in security: only the private key proves the page is
@@ -192,7 +205,8 @@ yours, and only the enclave has it.
 
 What does matter is who else can get a certificate for the backoffice's name. Whoever
 controls the host controls what answers at that name, and with a valid certificate of their
-own they could serve a copy of the page, take a login and replay it. A name whose
+own they could serve a page of their own at that name, have Google hand it an operator's
+ID token, and use it against the backoffice until it expires (an hour). A name whose
 certificates the host can obtain by itself (a tailnet name, or a domain validated over HTTP
 at that host) allows that. Use a domain whose certificates can only be issued through DNS
 validation (a CAA record with `validationmethods=dns-01`), with the DNS credentials kept off
@@ -291,23 +305,24 @@ vsock-proxy 8001 kms.eu-west-1.amazonaws.com 443
 vsock-proxy 8002 stream.binance.com 9443
 vsock-proxy 8003 eth-mainnet.g.alchemy.com 443
 vsock-proxy 8004 eu.rpc.titanbuilder.xyz 443
-vsock-proxy 8005 oauth2.googleapis.com 443
-vsock-proxy 8006 www.googleapis.com 443
+vsock-proxy 8005 www.googleapis.com 443
 ```
 
 Every tunnelled connection holds file descriptors inside the enclave; the image's
-entrypoint raises the limit to the hard one, and the enclave serves at most 128 backoffice
-connections at once, each given 20 seconds to send a request and dropped after two minutes
-silent. That bounds what one client can hold, not how many there are: whatever accepts the
-backoffice's connections on the host (the proxy in front of its vsock port) should limit
-connections and their rate per source address, so one address cannot take every slot.
+entrypoint raises the limit to the hard one, and the enclave holds at most 144 connections
+at once on each inbound tunnel, the backoffice's included; past that they wait on the host.
+A backoffice connection gets 10 seconds for its TLS handshake. Neither bounds how many
+connections one client takes: whatever accepts the backoffice's connections on the host
+(the proxy in front of its vsock port) should limit connections and their rate per source
+address, so one address cannot take every slot.
 
 ### The image
 
 [`deploy/aws-nitro/Dockerfile`](../deploy/aws-nitro/Dockerfile) builds `example/` with its
-`aws-nitro` feature, every crate pinned by `example/Cargo.lock`, and packages it with your
-enclave file and hosts file, from `deploy/aws-nitro/local/` (gitignored) unless
-`--build-arg ENCLAVE_DIR=<dir>` names another:
+`aws-nitro` feature, every crate pinned by `example/Cargo.lock`, and the backoffice's front end
+(`backoffice-ui/`, every package pinned by its `pnpm-lock.yaml`), which the entrypoint serves
+with `--backoffice-ui`. It packages them with your enclave file and hosts file, from
+`deploy/aws-nitro/local/` (gitignored) unless `--build-arg ENCLAVE_DIR=<dir>` names another:
 
 ```bash
 mkdir -p deploy/aws-nitro/local

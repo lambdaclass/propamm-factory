@@ -27,7 +27,10 @@ make local-down    # tear it all down when you're done
 
 This starts a local chain with anvil, deploys the factory and a PropAMM with a `USDC/USDT` pair, builds `example/`, and starts quoting that pair using Binance's live price as the mid.
 
-You can check out a backoffice to manage settings, pairs, etc at http://localhost:8088 and run
+The backoffice, a JSON API for managing pairs and builders, is at http://localhost:8088/api/
+([docs/manual.md](docs/manual.md), "The backoffice", lists its routes). For pages to drive it
+from, run `make backoffice-ui` in another terminal (it needs [pnpm](https://pnpm.io)) and open
+http://127.0.0.1:8090 ([backoffice-ui/](backoffice-ui/README.md)). You can also run
 
 ```
 make swap
@@ -44,3 +47,11 @@ builders, signer balance).
 - [Running inside an enclave (AWS Nitro shipped), so root on the host cannot take the keys or change the config](docs/enclave.md)
 - [Pricing models: the shipped ones, and writing your own](docs/pricing.md)
 - [Tokenized stocks: Ondo's pairs, and adding an issuer](docs/stocks.md)
+
+## Audits
+
+[FuzzingLabs](https://fuzzinglabs.com) audited the contracts in October 2026 and then reviewed the fixes.
+
+1. [Security audit report](docs/audits/2026-11-fuzzinglabs/2026-11-03-audit.pdf) (3 November 2026, commit `9732374`)
+2. [Our response to the audit](docs/audits/2026-11-fuzzinglabs/2026-11-17-response.pdf) (17 November 2026)
+3. [Fix review report](docs/audits/2026-11-fuzzinglabs/2026-11-24-fix-review.pdf) (24 November 2026, commit `ddaecc1`)

@@ -8,8 +8,8 @@ port = 5000          # the boot helper connects here with the secrets and the se
 
 # Outbound tunnels: a loopback address inside, piped to a vsock port on the host (cid 3),
 # where AWS's vsock-proxy dials the real host. One per host the updater connects to: KMS,
-# the RPC node, every builder, every venue a pair reads, Google (for the backoffice login),
-# CoinGecko if used. The hosts file maps each name to its `listen` address; two hosts on the
+# the RPC node, every builder, every venue a pair reads, Google (for the backoffice's
+# sign-in), CoinGecko if used. The hosts file maps each name to its `listen` address; two hosts on the
 # same port take two loopback addresses.
 [[link.forward]]
 listen = "127.0.0.2:443"     # kms.eu-west-1.amazonaws.com
@@ -32,17 +32,12 @@ listen = "127.0.0.5:443"     # eu.rpc.titanbuilder.xyz
 cid    = 3
 port   = 8004
 
-# The backoffice login: the code exchange and Google's signing keys. The browser talks to
-# accounts.google.com itself, so that one needs no forward.
+# The backoffice's sign-in: Google's signing keys, which every sign-in is checked against.
+# The browser talks to accounts.google.com itself, so that needs no forward.
 [[link.forward]]
-listen = "127.0.0.6:443"     # oauth2.googleapis.com
+listen = "127.0.0.6:443"     # www.googleapis.com
 cid    = 3
 port   = 8005
-
-[[link.forward]]
-listen = "127.0.0.7:443"     # www.googleapis.com
-cid    = 3
-port   = 8006
 
 # Inbound tunnels: a vsock port on the enclave, piped to an address inside: the backoffice
 # (its `backoffice_addr` in the config) and the metrics scrape (`metrics_addr`).
@@ -64,14 +59,14 @@ region   = "eu-west-1"
 key_id   = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
 endpoint = "https://kms.eu-west-1.amazonaws.com"
 
-# The backoffice serves its own HTTPS and asks for a Google login. The certificate is
-# handed in by the host at boot; its private key is the secret named here.
+# The backoffice serves its own HTTPS and asks for a Google sign-in, both set here and nowhere
+# else (not by flags, not by the config). The certificate is handed in by the host at boot;
+# its private key is the secret named here.
 [backoffice]
 key_secret = "BACKOFFICE_TLS_KEY"
+hosts      = ["backoffice.example.com"]   # the name it is reached by, its certificate's
 
 [backoffice.google]
-client_id            = "0000000000-xxxxxxxx.apps.googleusercontent.com"
-client_secret_secret = "BACKOFFICE_OAUTH_SECRET"   # the secret holding the client secret
-redirect_url         = "https://backoffice.example.com/auth/callback"
-allowed_domain       = "example.com"               # a Google Workspace domain, and/or:
-# allowed_accounts   = ["someone@example.com"]
+client_id        = "0000000000-xxxxxxxx.apps.googleusercontent.com"   # no client secret
+allowed_domains  = ["example.com"]        # Google Workspace domains, and/or:
+# allowed_accounts = ["someone@example.com"]

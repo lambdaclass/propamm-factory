@@ -22,7 +22,10 @@ error CreationIsDisabled();
 /// `disableCreation`). It has no say over the instances: each belongs to the owner its creator
 /// names.
 contract PropAMMFactory is Ownable2Step {
-    event PropAMMCreated(address indexed propAmm, address indexed creator, address oracle, address[] updaters);
+    /// `owner` is indexed so an owner can find every instance created for it, whoever created it.
+    event PropAMMCreated(
+        address indexed propAmm, address indexed creator, address indexed owner, address oracle, address[] updaters
+    );
     /// Emitted once, by `disableCreation`. No `PropAMMCreated` follows it.
     event CreationDisabled();
 
@@ -58,7 +61,7 @@ contract PropAMMFactory is Ownable2Step {
     /// Creates a PropAMM owned by `owner`, who need not be the caller: `owner` can manage the
     /// instance's pairs, their vaults and updaters afterwards, and upgrade it (see PropAMM's
     /// onlyOwner functions), while the caller keeps no rights over it beyond appearing in
-    /// `propAMMsOf`. Each pair names the vault it fills from; there is no instance-wide vault.
+    /// `propAMMsOf`. Each pair names the vault it fills from.
     /// `oracle` is the registry the instance reads prices from and registers its updaters with.
     /// The pairs and their vaults are not in the event: the instance emits one `PairAdded` per
     /// pair from `initialize`, in this same transaction, and that is the one source of pair state.
@@ -77,7 +80,7 @@ contract PropAMMFactory is Ownable2Step {
         );
         allPropAMMs.push(propAmm);
         _byCreator[msg.sender].push(propAmm);
-        emit PropAMMCreated(propAmm, msg.sender, oracle, updaters);
+        emit PropAMMCreated(propAmm, msg.sender, owner, oracle, updaters);
     }
 
     /// The address createPropAMM would deploy to for these inputs, without deploying. `creator` is
