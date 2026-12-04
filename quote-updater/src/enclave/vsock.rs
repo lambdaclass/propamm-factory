@@ -86,11 +86,11 @@ async fn outbound(listen: SocketAddr, cid: u32, port: u32) -> Result<()> {
     }
 }
 
-/// The most connections one inbound tunnel carries at once: a little above what the
-/// backoffice serves ([`crate::login::MAX_CONNECTIONS`]), so the server's own bound is the one
-/// a browser meets. Past it a connection waits in the vsock backlog, holding no descriptor in
-/// here, instead of queueing inside the tunnel with two.
-const MAX_INBOUND: usize = crate::login::MAX_CONNECTIONS + 16;
+/// The most connections one inbound tunnel carries at once. The backoffice has a handful of
+/// users and sets no bound of its own, and an enclave has a fixed number of file descriptors
+/// that the run's own connections need too: past it a connection waits in the vsock backlog,
+/// holding no descriptor in here, instead of queueing inside the tunnel with two.
+const MAX_INBOUND: usize = 144;
 
 /// Accepts on vsock `port` forever, piping each connection to `to` inside, at most
 /// [`MAX_INBOUND`] at once.
