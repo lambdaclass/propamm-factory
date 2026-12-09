@@ -189,8 +189,6 @@ contract PropAMMTest is Test {
         assertFalse(propAmm.paused());
     }
 
-    /// No pauser until the owner adds one: until then only the owner can pause, as before the
-    /// role existed.
     function test_initialize_startsWithNoPauser() public {
         assertFalse(propAmm.isPauser(owner));
         assertFalse(propAmm.isPauser(makeAddr("pauser")));
@@ -668,7 +666,6 @@ contract PropAMMTest is Test {
         assertTrue(propAmm.isPauser(pauser));
     }
 
-    /// Several keys hold the role at once: adding one takes nothing from the others.
     function test_addPauser_keepsThePausersAlreadyThere() public {
         address first = makeAddr("first-pauser");
         address second = makeAddr("second-pauser");
@@ -681,8 +678,6 @@ contract PropAMMTest is Test {
         assertTrue(propAmm.isPauser(second));
     }
 
-    /// Adding a pauser already there changes nothing, so it is refused, like `addUpdater` for a
-    /// key the registry already holds: `PauserAdded` reports a grant.
     function test_addPauser_refusesAPauserItAlreadyHas() public {
         address pauser = makeAddr("pauser");
         vm.startPrank(owner);
@@ -693,8 +688,6 @@ contract PropAMMTest is Test {
         assertTrue(propAmm.isPauser(pauser));
     }
 
-    /// Removing a pauser announces the account it retires, so an indexer following the log
-    /// alone always knows who holds the role, and the others keep it.
     function test_removePauser_revokesOnlyThatPauserAndEmits() public {
         address first = makeAddr("first-pauser");
         address second = makeAddr("second-pauser");
@@ -711,8 +704,6 @@ contract PropAMMTest is Test {
         assertTrue(propAmm.isPauser(second));
     }
 
-    /// Removing an account that is not a pauser changes nothing, so it is refused: never added,
-    /// or already removed.
     function test_removePauser_refusesAnAccountThatIsNotAPauser() public {
         address pauser = makeAddr("pauser");
         vm.startPrank(owner);
@@ -726,9 +717,7 @@ contract PropAMMTest is Test {
         vm.stopPrank();
     }
 
-    /// `isPauser` is appended after `oracle`, at slot 3, so instances upgrading onto this
-    /// implementation keep every earlier variable where it was. Pinned here because a variable
-    /// declared above it would compile and pass every other test while shifting the layout.
+    /// Pins the layout: `isPauser` stays at slot 3, right after `oracle`.
     function test_addPauser_writesSlotThreeAndLeavesTheOracleAlone() public {
         address pauser = makeAddr("pauser");
         vm.prank(owner);
@@ -740,8 +729,6 @@ contract PropAMMTest is Test {
         assertEq(address(propAmm.oracle()), ORACLE);
     }
 
-    /// While paused is when the owner most needs to retire a pauser or add one, so neither
-    /// setter may be gated on the pause.
     function test_addAndRemovePauser_workWhilePaused() public {
         vm.prank(owner);
         propAmm.pause();
@@ -755,8 +742,6 @@ contract PropAMMTest is Test {
         assertFalse(propAmm.isPauser(pauser));
     }
 
-    /// A pauser can pause and nothing more: adding a peer would let a leaked key plant others
-    /// before the owner retires it, and removing one would let it lock the others out.
     function test_addAndRemovePauser_onlyTheOwner() public {
         address pauser = makeAddr("pauser");
         address other = makeAddr("other-pauser");
@@ -785,10 +770,7 @@ contract PropAMMTest is Test {
         assertTrue(propAmm.isPauser(other));
     }
 
-    /// An owner that is a multisig upgrades an existing instance and adds a pauser in one
-    /// transaction: `upgradeToAndCall` delegatecalls `addPauser` with the owner still the
-    /// sender, so the owner check passes. No reinitializer is involved, so there is nothing for
-    /// anyone else to call first.
+    /// An existing instance can upgrade and add a pauser in one transaction.
     function test_addPauser_inTheUpgradeTransaction() public {
         address pauser = makeAddr("pauser");
         address newImplementation = address(new PropAMM());

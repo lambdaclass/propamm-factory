@@ -990,9 +990,6 @@ contract PropAMMPricingTest is Test {
         assertTrue(propAmm.paused(), "a non-owner lifted the pause");
     }
 
-    /// Pausers exist so one key can stop the instance without waiting on the owner, say a
-    /// multisig: a pauser's pause has to cut off quotes, swaps and `isActive` exactly like the
-    /// owner's.
     function test_pause_aPauserStopsQuotesSwapsAndIsActive() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6);
@@ -1010,8 +1007,6 @@ contract PropAMMPricingTest is Test {
         assertFalse(propAmm.isActive(WETH, USDT));
     }
 
-    /// Pausing is all a pauser can do. Reopening stays with the owner, so a leaked pauser key
-    /// can stop the instance but never undo a pause the owner put on for a reason.
     function test_pause_onlyTheOwnerLiftsAPausersPause() public {
         vm.prank(owner);
         propAmm.addPauser(pauser);
@@ -1028,7 +1023,6 @@ contract PropAMMPricingTest is Test {
         assertFalse(propAmm.paused());
     }
 
-    /// Adding a pauser adds a key; it does not take the owner's away.
     function test_pause_theOwnerStillPausesWithAPauserAdded() public {
         vm.prank(owner);
         propAmm.addPauser(pauser);
@@ -1038,7 +1032,6 @@ contract PropAMMPricingTest is Test {
         assertTrue(propAmm.paused());
     }
 
-    /// Every pauser can pause on its own: whichever key is at hand stops the instance.
     function test_pause_eachPauserCanPauseAlone() public {
         address other = makeAddr("other-pauser");
         vm.startPrank(owner);
@@ -1057,8 +1050,6 @@ contract PropAMMPricingTest is Test {
         assertTrue(propAmm.paused());
     }
 
-    /// The right goes with the address: a removed pauser can no longer pause, which is how the
-    /// owner retires a key it no longer trusts, and the pausers it keeps still can.
     function test_pause_aRemovedPauserLosesTheRightAndTheOthersKeepIt() public {
         address other = makeAddr("other-pauser");
         vm.startPrank(owner);

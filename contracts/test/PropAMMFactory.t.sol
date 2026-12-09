@@ -377,7 +377,7 @@ contract PropAMMFactoryTest is Test {
         propAmm.upgradeToAndCall(newImplementation, "");
         vm.expectRevert(notOwner);
         propAmm.setOracle(OTHER_PUR_ADDR);
-        // `pause` is open to pausers too, so its refusal names that role; none is added here.
+        // `pause` is open to pausers too, so it has its own error.
         vm.expectRevert(abi.encodeWithSelector(UnauthorizedPauser.selector, rando));
         propAmm.pause();
         vm.expectRevert(notOwner);
