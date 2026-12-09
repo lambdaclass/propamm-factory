@@ -1452,8 +1452,10 @@ These series are worth watching ahead of everything else the registry exposes:
   lane: `PusherForeignLaneWrite` pages on the first one, and the log names the block. One
   case it cannot see: this pair's update and another key's both landing in the same block.
 - `quote_updater_gas_paused` — 1 while the pair is not quoting because the base fee is over
-  `max_base_fee_gwei` (see the settings above), 0 otherwise. A pause is deliberate, so no
-  rule pages on it; it is how a dashboard tells withdrawn-for-gas from withdrawn-for-a-fault.
+  `max_base_fee_gwei` (see the settings above), 0 otherwise; it is how a dashboard tells
+  withdrawn-for-gas from withdrawn-for-a-fault. A pause is deliberate, so nothing pages on
+  it, but one that lasts 30 minutes without a break raises `PusherGasPaused`, a ticket in
+  Slack re-sent hourly while the pause lasts and resolved when quoting resumes.
 - the gap between `quote_updater_feed_mid` and `quote_updater_published_mid` — that gap *is*
   withdrawn time. A stale price, an out-of-band print or a tripped breaker withdraws the
   published quote while the feed keeps moving underneath it, and watching the two series
