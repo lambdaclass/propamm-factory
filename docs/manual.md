@@ -1133,6 +1133,21 @@ variable exists so a flag-driven run stays possible, and setting one overrides t
   Public: anyone reading the calldata sees it. Shown as `quote_id 0x…` in the block summary.
   PropAMM reads only the first two slots; the third costs one more storage write per landed
   update. Off by default.
+- `MAX_BASE_FEE_GWEI` (`max_base_fee_gwei = "40"`) — stop quoting while the base fee is
+  above this many gwei, and start again on the first block back at or under it. A decimal,
+  because mainnet base fees are often under one gwei (`"0.8"`); in the file it is a quoted
+  string, like every other decimal there. It is compared once per block against the latest
+  block's base fee, which is what an update pays: builder-mode updates carry no priority
+  fee, and the block that includes one can charge at most 12.5% more than its parent. Over
+  the cap, builder mode withdraws every pair's quote at every builder for the block and signs
+  nothing for it, and the block's summary line says `withdrawn (base fee … over
+  max_base_fee_gwei …)`; node mode skips the push. The start and the end of a pause are each
+  logged once, and `quote_updater_gas_paused` reads 1 for a pair while it lasts. A halt or a
+  tripped breaker outranks it: a pair that is both reads as halted. There is no hysteresis,
+  so a base fee hovering at the cap can pause and resume block by block. Under `--once` a
+  pair whose block is over the cap publishes nothing and the run exits non-zero, as it does
+  on a trip. Unset, the default, quotes at any base fee. Read at startup like every other
+  setting; the backoffice shows it with the rest of `[settings]` and cannot change it.
 
 `REGISTRY` and `BINANCE_WS` already default to the mainnet values. `PRICE_DECIMALS` is 18
 and takes no other value: PropAMM reads the mid and the spread at 1e18, so at any other scale
@@ -1436,6 +1451,9 @@ These series are worth watching ahead of everything else the registry exposes:
   the pair was not quoting for as well. Any count above zero means another key priced this
   lane: `PusherForeignLaneWrite` pages on the first one, and the log names the block. One
   case it cannot see: this pair's update and another key's both landing in the same block.
+- `quote_updater_gas_paused` — 1 while the pair is not quoting because the base fee is over
+  `max_base_fee_gwei` (see the settings above), 0 otherwise. A pause is deliberate, so no
+  rule pages on it; it is how a dashboard tells withdrawn-for-gas from withdrawn-for-a-fault.
 - the gap between `quote_updater_feed_mid` and `quote_updater_published_mid` — that gap *is*
   withdrawn time. A stale price, an out-of-band print or a tripped breaker withdraws the
   published quote while the feed keeps moving underneath it, and watching the two series

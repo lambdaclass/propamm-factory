@@ -15,6 +15,7 @@ use eyre::{Result, WrapErr, ensure, eyre};
 
 use crate::{
     UPDATE_GAS_LIMIT, feed,
+    gas::GasPause,
     landing::{get_state_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
@@ -28,12 +29,15 @@ const RECEIPT_RETRIES: u64 = 10;
 
 /// Stamps, sends, and verifies one update: updateState(target, lane, ts, [delta, mid])
 /// with ts one block time ahead of the latest block, read back through getState as the
-/// target.
+/// target. Sends nothing, and is `Ok`, while the latest block's base fee is over
+/// `max_base_fee_gwei`: `gas` is the lane's pause state across ticks, which says when a
+/// pause starts and ends.
 pub(crate) async fn push_update(
     client: &EthClient,
     live: &Live,
     opts: &SendOpts,
     check_runway: bool,
+    gas: &mut GasPause,
 ) -> Result<()> {
     // The latch, before anything: a lane a pricer's panic or a component tripped is halted
     // in this mode too, and node mode has no reload to re-arm it, so the refusal stands
@@ -105,6 +109,16 @@ pub(crate) async fn push_update(
         }
         live.metrics.signer_balance_wei.set(check.balance_wei);
         live.metrics.signer_runway_updates.set(check.runway);
+    }
+
+    // Over the cap, nothing is sent: after the runway check, which a paused key still
+    // wants, and before anything that pins, spends a nonce or sends. A skip, not an error,
+    // on a running service: the pause is configured, and `judge` logs only its start and
+    // end. Under `--once` it is the run's failure: a script waiting on it asked for a push
+    // it did not get.
+    if let Some(reason) = gas.judge(parent_base_fee, &live.pair.label, &live.metrics) {
+        ensure!(!opts.once, "{reason}, so --once pushed nothing");
+        return Ok(());
     }
 
     if opts.no_pin {
@@ -444,13 +458,14 @@ mod tests {
             price_decimals: 18,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         live.latch.trip(
             "funding",
             crate::guard::Cause::Panic,
             crate::guard::TripReason::new("price of `funding` panicked: boom"),
         );
-        let err = push_update(&client, &live, &opts, false)
+        let err = push_update(&client, &live, &opts, false, &mut GasPause::new(None))
             .await
             .expect_err("a tripped lane is halted in node mode too");
         let text = format!("{err:#}");
@@ -543,13 +558,16 @@ mod tests {
             price_decimals: 18,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         // Port 1: nothing listens, and nothing needs to — the refusal happens before the
         // first RPC call. If that ever stops being true this test will hang rather than pass
         // quietly, which is the failure mode to prefer.
         let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
         assert!(
-            push_update(&client, &live, &opts, false).await.is_err(),
+            push_update(&client, &live, &opts, false, &mut GasPause::new(None))
+                .await
+                .is_err(),
             "an out-of-band mid must not be pushed"
         );
         assert_eq!(
@@ -559,5 +577,103 @@ mod tests {
             1,
             "the kind must be recorded before `?` folds it into an eyre::Report"
         );
+    }
+
+    /// Over `max_base_fee_gwei`, a running service's push sends nothing and is not an
+    /// error, and the lane reads as paused; under `--once` it is the run's failure. Back at
+    /// or under the cap, the push goes on to send: here as far as the pin, which the mock
+    /// RPC does not serve.
+    #[tokio::test]
+    async fn node_mode_skips_the_push_while_the_base_fee_is_over_the_cap() {
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+
+        const GWEI: u64 = 1_000_000_000;
+        let rpc = crate::rpc_mock::MockRpc::spawn(100).await;
+        rpc.set_base_fee(50 * GWEI);
+        let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+        let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
+        let resolved = ResolvedPair {
+            pair: Pair {
+                tokens: (
+                    Address::from_slice(&[0xa0; 20]),
+                    Address::from_slice(&[0xda; 20]),
+                ),
+                lane: U256::from(9),
+                signer: Signer::from(LocalSigner::new(secret)),
+                label: "NODE/TEST".to_owned(),
+                band: config::MidBand {
+                    min: None,
+                    max: None,
+                },
+            },
+            pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
+            feeds: None,
+            invert: false,
+            breaker: None,
+            guards: Vec::new(),
+        };
+        let metrics = metrics::Metrics::new().unwrap();
+        let live = build_live(
+            resolved,
+            &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+            18,
+            &metrics,
+            (&client, Address::zero()),
+            &volatile::Histories::default(),
+            &crate::vault::InventoryReaders::default(),
+            None,
+            &crate::kinds::Kinds::shipped(),
+        )
+        .await
+        .unwrap()
+        .live;
+        let cap = crate::gas::BaseFeeCap::parse_gwei("40").unwrap();
+        let opts = SendOpts {
+            registry: Address::from_slice(&[0x11; 20]),
+            target: Address::from_slice(&[0x77; 20]),
+            chain_id: 1,
+            no_pin: false,
+            mine: false,
+            once: false,
+            requote_ms: 50,
+            disable_cross_region: false,
+            price_decimals: 18,
+            recorder: None,
+            quote_id: false,
+            max_base_fee: Some(cap),
+        };
+        let mut gas = GasPause::new(opts.max_base_fee);
+
+        let once = SendOpts {
+            once: true,
+            ..opts.clone()
+        };
+        let err = push_update(&client, &live, &once, false, &mut GasPause::new(Some(cap)))
+            .await
+            .expect_err("--once over the cap fails");
+        assert!(
+            format!("{err:#}").contains("--once pushed nothing"),
+            "{err:#}"
+        );
+
+        push_update(&client, &live, &opts, false, &mut gas)
+            .await
+            .expect("a paused push is a skip, not a failure");
+        assert!(
+            rpc.calls("evm_setNextBlockTimestamp").is_empty()
+                && rpc.calls("eth_getTransactionCount").is_empty(),
+            "nothing past the base-fee check may run while paused"
+        );
+        assert_eq!(live.metrics.gas_paused.get(), 1.0);
+
+        rpc.set_base_fee(40 * GWEI);
+        let err = push_update(&client, &live, &opts, false, &mut gas)
+            .await
+            .expect_err("the mock RPC serves no evm_setNextBlockTimestamp");
+        assert!(
+            format!("{err:#}").contains("evm_setNextBlockTimestamp"),
+            "past the base-fee check, as far as the pin: {err:#}"
+        );
+        assert_eq!(live.metrics.gas_paused.get(), 0.0);
     }
 }

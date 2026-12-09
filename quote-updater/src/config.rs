@@ -86,6 +86,10 @@ pub struct FileSettings {
     /// `--quote-id`. Off unless set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<bool>,
+    /// The base fee, in gwei as a decimal string (`"2.5"`), above which no pair quotes; see
+    /// `--max-base-fee-gwei`. Unset quotes at any base fee.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_base_fee_gwei: Option<String>,
     /// Where the backoffice listens, e.g. `100.x.y.z:8088`. Unset disables it, which is the
     /// default: a service that listens on nothing is the one that cannot be reached wrong.
     #[serde(skip_serializing_if = "Option::is_none")]

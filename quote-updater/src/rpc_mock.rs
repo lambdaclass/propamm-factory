@@ -44,6 +44,8 @@ struct State {
     head: u64,
     /// Block `n` is stamped `genesis + BLOCK_TIME_SECS * n`.
     genesis: u64,
+    /// Every block's base fee, in wei. 1 gwei unless `set_base_fee` changed it.
+    base_fee: u64,
     nonce: u64,
     /// The timestamp `eth_call` (the registry's `getState`) reports for any lane.
     stored_ts: u32,
@@ -89,6 +91,7 @@ impl MockRpc {
         let state = Arc::new(Mutex::new(State {
             head,
             genesis: now - 2 - BLOCK_TIME_SECS * head,
+            base_fee: 1_000_000_000,
             nonce: 0,
             stored_ts: 0,
             vault: Address::zero(),
@@ -233,6 +236,12 @@ impl MockRpc {
         self.state.lock().unwrap().genesis = timestamp - BLOCK_TIME_SECS * number;
     }
 
+    /// The base fee every block reports from now on, in wei, the ones already served
+    /// included.
+    pub(crate) fn set_base_fee(&self, wei: u64) {
+        self.state.lock().unwrap().base_fee = wei;
+    }
+
     /// Makes `method` answer with a JSON-RPC error until this is called again with `false`.
     pub(crate) fn set_failing(&self, method: &str, failing: bool) {
         let mut state = self.state.lock().unwrap();
@@ -324,7 +333,7 @@ impl State {
         BlockHeader {
             number,
             timestamp: self.genesis + BLOCK_TIME_SECS * number,
-            base_fee_per_gas: Some(1_000_000_000),
+            base_fee_per_gas: Some(self.base_fee),
             ..Default::default()
         }
     }

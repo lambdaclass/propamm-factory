@@ -72,6 +72,7 @@ mod config;
 mod discover;
 mod exporter;
 mod feed;
+mod gas;
 pub mod guard;
 mod halts;
 mod head;

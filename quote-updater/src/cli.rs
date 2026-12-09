@@ -12,7 +12,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, builder::FalseyValueParser};
 use ethrex_common::Address;
 use eyre::{Result, WrapErr, bail, ensure};
 
-use crate::{PRICE_DECIMALS, config, venue};
+use crate::{PRICE_DECIMALS, config, gas::BaseFeeCap, venue};
 
 /// Mainnet PrioUpdateRegistry (MAX_UPDATE_AGE = 0, MAX_UPDATE_LEAD_TIME = 0). The
 /// deployment PropAMM reads from since 2026-09-15. The first one, at
@@ -271,6 +271,14 @@ pub(crate) struct Flags {
     /// landed update.
     #[arg(long, env = "QUOTE_ID", value_parser = FalseyValueParser::new())]
     pub(crate) quote_id: bool,
+
+    /// Stop quoting while the base fee is above this many gwei, and start again on the first
+    /// block back at or under it. A decimal: mainnet base fees are often under one gwei
+    /// (0.5). Compared against the latest block's base fee once per block: in builder mode
+    /// every pair withdraws its quote at every builder, in node mode it skips the push. Under
+    /// --once a pair over the cap fails the run. Unset quotes at any base fee
+    #[arg(long, env = "MAX_BASE_FEE_GWEI", value_parser = parse_base_fee_cap)]
+    pub(crate) max_base_fee_gwei: Option<BaseFeeCap>,
 
     /// Record the Binance mid of every symbol and each pair's vault balances into this
     /// Postgres (e.g. postgresql://ponder:pass@127.0.0.1:5432/ponder), the indexer's
@@ -582,7 +590,19 @@ pub(crate) fn apply_file_settings(
     {
         args.flags.quote_id = quote_id;
     }
+    if let Some(cap) = &settings.max_base_fee_gwei
+        && !given("max_base_fee_gwei")
+    {
+        args.flags.max_base_fee_gwei =
+            Some(BaseFeeCap::parse_gwei(cap).wrap_err("[settings] max_base_fee_gwei")?);
+    }
     Ok(())
+}
+
+/// clap's parser for `--max-base-fee-gwei`, which needs a `String` error. Delegates so the
+/// flag and `[settings] max_base_fee_gwei` are read by one rule.
+fn parse_base_fee_cap(s: &str) -> Result<BaseFeeCap, String> {
+    BaseFeeCap::parse_gwei(s).map_err(|e| format!("{e:#}"))
 }
 
 /// clap's parser for `--price-decimals`, which needs a `String` error. Delegates so the
@@ -796,6 +816,56 @@ mod tests {
         assert!(on.flags.quote_id);
     }
 
+    /// The base-fee cap is off unless asked for, read in gwei from the flag or the file,
+    /// and the flag wins.
+    #[test]
+    fn the_base_fee_cap_comes_from_the_flag_or_the_file() {
+        let mut args = defaulted_args();
+        assert_eq!(args.flags.max_base_fee_gwei, None);
+        apply_file_settings(&mut args, &|_| false, &config::FileSettings::default()).unwrap();
+        assert_eq!(
+            args.flags.max_base_fee_gwei, None,
+            "no cap unless one is set"
+        );
+
+        let file = config::FileSettings {
+            max_base_fee_gwei: Some("2.5".to_owned()),
+            ..Default::default()
+        };
+        apply_file_settings(&mut args, &|_| false, &file).unwrap();
+        assert_eq!(
+            args.flags.max_base_fee_gwei.map(|cap| cap.to_string()),
+            Some("2.5 gwei".to_owned())
+        );
+
+        let mut flagged = Args::try_parse_from([
+            "quote-updater",
+            "--config",
+            "config.toml",
+            "--max-base-fee-gwei",
+            "0.8",
+        ])
+        .expect("parses");
+        apply_file_settings(&mut flagged, &|name| name == "max_base_fee_gwei", &file).unwrap();
+        assert_eq!(
+            flagged.flags.max_base_fee_gwei.map(|cap| cap.to_string()),
+            Some("0.8 gwei".to_owned()),
+            "the flag beats the file"
+        );
+
+        let zero = Args::try_parse_from([
+            "quote-updater",
+            "--config",
+            "config.toml",
+            "--max-base-fee-gwei",
+            "0",
+        ]);
+        assert!(
+            zero.is_err(),
+            "a zero cap is refused on the command line too"
+        );
+    }
+
     /// And does not touch what it did. The local `make` targets drive everything from
     /// flags against a file that may well carry a settings table meant for the server.
     #[test]
@@ -859,6 +929,14 @@ mod tests {
                     ..Default::default()
                 },
                 "backoffice_addr",
+            ),
+            (
+                "max_base_fee_gwei",
+                config::FileSettings {
+                    max_base_fee_gwei: Some("0".to_owned()),
+                    ..Default::default()
+                },
+                "[settings] max_base_fee_gwei",
             ),
         ];
         for (case, settings, expected) in cases {
