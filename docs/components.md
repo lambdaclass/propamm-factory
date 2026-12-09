@@ -23,6 +23,12 @@ add and remove updaters (`addUpdater`, `removeUpdater`, and `removeUpdaterFrom` 
 the instance has moved away from), point it at another registry (`setOracle`) and pause it. Traders call `swap`;
 anyone can call `quote` and `isActive` to see what a trade would get.
 
+The owner can also add pausers (`addPauser`, `removePauser`): accounts that can `pause`, and
+do nothing else. They are meant for an owner that is slow to act, such as a multisig, so any one
+of several keys can stop quotes and swaps at once. Only the owner can `unpause`. `isPauser`
+answers for one account; there is no on-chain list, so the instance's `PauserAdded` and
+`PauserRemoved` logs are the record of who holds the role.
+
 A price is good for one block. The instance asks the registry for the update stamped with the
 current block's timestamp and checks the stamp on the answer, so a registry that keeps no such
 window and hands back an older update is refused rather than priced from. The check is only as
@@ -51,9 +57,10 @@ exception is an instance created by an earlier implementation and upgraded to th
 never logged its oracle or its first updaters; for it the registry's own log is the record.
 `setOracle` moves no updaters, which is why each updater event names the registry it was made
 on. The factory's `PropAMMCreated` names the instance, its creator, its owner, the oracle and the
-updaters. `setPairVault` to the vault a pair already has reverts, and so does `setOracle` to
-the registry the instance already reads, like `removePair` of a pair that is not listed: no event
-reports a change that did not happen.
+updaters. `setPairVault` to the vault a pair already has reverts, and so do `setOracle` to
+the registry the instance already reads, `addPauser` of a pauser it already has and
+`removePauser` of an account that is not one, like `removePair` of a pair that is not listed: no
+event reports a change that did not happen.
 
 Instances also implement `IPropAMMFillable`, advertised through ERC-165, which
 `PropAMMRouter`'s split routing (`swapSplitV1`) prices a venue with in one call:
