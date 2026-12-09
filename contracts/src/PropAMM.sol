@@ -140,19 +140,11 @@ contract PropAMM is
     /// where 60 already overflows `PRICE_SCALE * 10**decimals` on every quote.
     uint256 constant MAX_TOKEN_DECIMALS = 36;
 
-    /// @dev Retired: nothing reads or writes it. Kept so this layout matches instances created
-    /// while it was in use, which can upgrade onto this implementation; removing it would move
-    /// every variable after it to another slot.
-    address private __DEPRECATED_vault;
     TokenPair[] public tokenPairs;
 
-    /// @dev Retired, and kept for the same reason as `__DEPRECATED_vault`.
-    mapping(uint256 => bool) private __DEPRECATED_tokenPairKeys;
     /// @dev The vault each pair fills from, by pair key, and the registry of pairs in one: a pair
     /// is registered exactly when its vault is nonzero. `_addPair` sets it, `removePair` clears
-    /// it, and `setPairVault` never writes zero, so there is no separate set of keys to keep in
-    /// step with it. Instances created before vaults were per pair are not upgraded onto this
-    /// layout; they are replaced.
+    /// it, and `setPairVault` never writes zero.
     mapping(uint256 pairKey => address) public pairVaults;
     /// @dev The registry this instance reads prices from and registers its updaters with. Set at
     /// creation rather than hardcoded, so an instance can be pointed at another registry (see
@@ -207,7 +199,7 @@ contract PropAMM is
     /// timestamp whose `delta` and `mid` pass `_pricing`'s checks, and the vault holds some
     /// `tokenOut`. So it is per direction: a vault holding one side only is active one way.
     ///
-    /// Never reverts (audit F-14). `IPropAMM` offers this as the probe a router can make before
+    /// Never reverts. `IPropAMM` offers this as the probe a router can make before
     /// it pays for a quote, and an off-chain caller may ask it of several instances in one
     /// batch; a revert would take the probe down, and the batch with it. So the registry and the
     /// token are asked with low-level calls and their answers read only once they are long
@@ -222,7 +214,7 @@ contract PropAMM is
         if (paused()) return false;
         uint256 pairKey = _pairKey(tokenIn, tokenOut);
         address vault = pairVaults[pairKey];
-        // A removed pair's lane can still hold a fresh update (audit F-09), and the zero address
+        // A removed pair's lane can still hold a fresh update, and the zero address
         // holds a balance of most tokens, so the checks below would not turn it away.
         if (vault == address(0)) return false;
 

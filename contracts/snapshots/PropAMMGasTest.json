@@ -1,10 +1,10 @@
 {
   "isActive": "29361",
-  "quote": "39158",
-  "quoteFillable": "44419",
-  "quoteFillable_capped": "44624",
-  "quote_afterIsActive": "15658",
-  "quote_warm": "9158",
+  "quote": "39152",
+  "quoteFillable": "44413",
+  "quoteFillable_capped": "44618",
+  "quote_afterIsActive": "15652",
+  "quote_warm": "9152",
   "supportsInterface": "5038",
-  "swap": "68208"
+  "swap": "68202"
 }
