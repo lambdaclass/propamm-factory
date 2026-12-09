@@ -12,8 +12,9 @@ import {
     NoVault,
     NotAToken,
     OracleUnchanged,
-    PauserUnchanged,
     PairAlreadyExists,
+    PauserAlreadyAuthorized,
+    PauserNotAuthorized,
     UnsupportedDecimals,
     UnsupportedPair,
     UpdaterAlreadyAuthorized,
@@ -189,10 +190,11 @@ contract PropAMMTest is Test {
         assertFalse(propAmm.paused());
     }
 
-    /// No pauser until the owner names one: until then only the owner can pause, as before the
+    /// No pauser until the owner adds one: until then only the owner can pause, as before the
     /// role existed.
-    function test_initialize_startsWithNoPauser() public view {
-        assertEq(propAmm.pauser(), address(0));
+    function test_initialize_startsWithNoPauser() public {
+        assertFalse(propAmm.isPauser(owner));
+        assertFalse(propAmm.isPauser(makeAddr("pauser")));
     }
 
     /// With no updaters nothing else would ever call the oracle at creation, so an address
@@ -655,107 +657,150 @@ contract PropAMMTest is Test {
     }
 
     //------------------------------
-    // setPauser
+    // addPauser / removePauser
     //------------------------------
 
-    function test_setPauser_storesThePauserAndEmits() public {
+    function test_addPauser_grantsAndEmits() public {
         address pauser = makeAddr("pauser");
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.PauserChanged(address(0), pauser);
+        vm.expectEmit(true, false, false, true, address(propAmm));
+        emit PropAMM.PauserAdded(pauser);
         vm.prank(owner);
-        propAmm.setPauser(pauser);
-        assertEq(propAmm.pauser(), pauser);
-
-        // Replacing and clearing announce the account they retire, so an indexer following the
-        // log alone always knows who holds the role.
-        address next = makeAddr("next-pauser");
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.PauserChanged(pauser, next);
-        vm.prank(owner);
-        propAmm.setPauser(next);
-
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.PauserChanged(next, address(0));
-        vm.prank(owner);
-        propAmm.setPauser(address(0));
-        assertEq(propAmm.pauser(), address(0));
+        propAmm.addPauser(pauser);
+        assertTrue(propAmm.isPauser(pauser));
     }
 
-    /// `pauser` is appended after `oracle`, at slot 5, so instances upgrading onto this
+    /// Several keys hold the role at once: adding one takes nothing from the others.
+    function test_addPauser_keepsThePausersAlreadyThere() public {
+        address first = makeAddr("first-pauser");
+        address second = makeAddr("second-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(first);
+        propAmm.addPauser(second);
+        vm.stopPrank();
+
+        assertTrue(propAmm.isPauser(first));
+        assertTrue(propAmm.isPauser(second));
+    }
+
+    /// Adding a pauser already there changes nothing, so it is refused, like `addUpdater` for a
+    /// key the registry already holds: `PauserAdded` reports a grant.
+    function test_addPauser_refusesAPauserItAlreadyHas() public {
+        address pauser = makeAddr("pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        vm.expectRevert(abi.encodeWithSelector(PauserAlreadyAuthorized.selector, pauser));
+        propAmm.addPauser(pauser);
+        vm.stopPrank();
+        assertTrue(propAmm.isPauser(pauser));
+    }
+
+    /// Removing a pauser announces the account it retires, so an indexer following the log
+    /// alone always knows who holds the role, and the others keep it.
+    function test_removePauser_revokesOnlyThatPauserAndEmits() public {
+        address first = makeAddr("first-pauser");
+        address second = makeAddr("second-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(first);
+        propAmm.addPauser(second);
+
+        vm.expectEmit(true, false, false, true, address(propAmm));
+        emit PropAMM.PauserRemoved(first);
+        propAmm.removePauser(first);
+        vm.stopPrank();
+
+        assertFalse(propAmm.isPauser(first));
+        assertTrue(propAmm.isPauser(second));
+    }
+
+    /// Removing an account that is not a pauser changes nothing, so it is refused: never added,
+    /// or already removed.
+    function test_removePauser_refusesAnAccountThatIsNotAPauser() public {
+        address pauser = makeAddr("pauser");
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAuthorized.selector, pauser));
+        propAmm.removePauser(pauser);
+
+        propAmm.addPauser(pauser);
+        propAmm.removePauser(pauser);
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAuthorized.selector, pauser));
+        propAmm.removePauser(pauser);
+        vm.stopPrank();
+    }
+
+    /// `isPauser` is appended after `oracle`, at slot 5, so instances upgrading onto this
     /// implementation keep every earlier variable where it was. Pinned here because a variable
     /// declared above it would compile and pass every other test while shifting the layout.
-    function test_setPauser_writesSlotFiveAndLeavesTheOracleAlone() public {
+    function test_addPauser_writesSlotFiveAndLeavesTheOracleAlone() public {
         address pauser = makeAddr("pauser");
         vm.prank(owner);
-        propAmm.setPauser(pauser);
+        propAmm.addPauser(pauser);
 
-        assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(5)))))), pauser);
+        bytes32 entry = keccak256(abi.encode(pauser, uint256(5)));
+        assertEq(uint256(vm.load(address(propAmm), entry)), 1);
         assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(4)))))), ORACLE);
         assertEq(address(propAmm.oracle()), ORACLE);
     }
 
-    /// Naming the pauser already set changes nothing, so it is refused, like `setOracle` to the
-    /// registry the instance already reads: `PauserChanged` reports a handover. Zero with no
-    /// pauser set is the same no-op.
-    function test_setPauser_refusesThePauserItAlreadyHas() public {
-        vm.startPrank(owner);
-        vm.expectRevert(abi.encodeWithSelector(PauserUnchanged.selector, address(0)));
-        propAmm.setPauser(address(0));
-
-        address pauser = makeAddr("pauser");
-        propAmm.setPauser(pauser);
-        vm.expectRevert(abi.encodeWithSelector(PauserUnchanged.selector, pauser));
-        propAmm.setPauser(pauser);
-        vm.stopPrank();
-        assertEq(propAmm.pauser(), pauser);
-    }
-
-    /// While paused is when the owner most needs to swap a pauser out, so the setter must not
-    /// be gated on the pause.
-    function test_setPauser_worksWhilePaused() public {
+    /// While paused is when the owner most needs to retire a pauser or add one, so neither
+    /// setter may be gated on the pause.
+    function test_addAndRemovePauser_workWhilePaused() public {
         vm.prank(owner);
         propAmm.pause();
 
         address pauser = makeAddr("pauser");
-        vm.prank(owner);
-        propAmm.setPauser(pauser);
-        assertEq(propAmm.pauser(), pauser);
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        assertTrue(propAmm.isPauser(pauser));
+        propAmm.removePauser(pauser);
+        vm.stopPrank();
+        assertFalse(propAmm.isPauser(pauser));
     }
 
-    /// The pauser can pause and nothing more: naming its own successor would let a leaked key
-    /// keep the role after the owner moves to retire it.
-    function test_setPauser_onlyTheOwnerCanSetIt() public {
+    /// A pauser can pause and nothing more: adding a peer would let a leaked key plant others
+    /// before the owner retires it, and removing one would let it lock the others out.
+    function test_addAndRemovePauser_onlyTheOwner() public {
         address pauser = makeAddr("pauser");
-        vm.prank(owner);
-        propAmm.setPauser(pauser);
+        address other = makeAddr("other-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        propAmm.addPauser(other);
+        vm.stopPrank();
 
         address rando = makeAddr("rando");
         vm.prank(rando);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando));
-        propAmm.setPauser(rando);
+        propAmm.addPauser(rando);
+        vm.prank(rando);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando));
+        propAmm.removePauser(pauser);
 
         vm.prank(pauser);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, pauser));
-        propAmm.setPauser(rando);
+        propAmm.addPauser(rando);
+        vm.prank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, pauser));
+        propAmm.removePauser(other);
 
-        assertEq(propAmm.pauser(), pauser);
+        assertFalse(propAmm.isPauser(rando));
+        assertTrue(propAmm.isPauser(pauser));
+        assertTrue(propAmm.isPauser(other));
     }
 
-    /// An owner that is a multisig upgrades an existing instance and names its pauser in one
-    /// transaction: `upgradeToAndCall` delegatecalls `setPauser` with the owner still the
+    /// An owner that is a multisig upgrades an existing instance and adds a pauser in one
+    /// transaction: `upgradeToAndCall` delegatecalls `addPauser` with the owner still the
     /// sender, so the owner check passes. No reinitializer is involved, so there is nothing for
     /// anyone else to call first.
-    function test_setPauser_inTheUpgradeTransaction() public {
+    function test_addPauser_inTheUpgradeTransaction() public {
         address pauser = makeAddr("pauser");
         address newImplementation = address(new PropAMM());
 
         vm.prank(owner);
-        propAmm.upgradeToAndCall(newImplementation, abi.encodeCall(PropAMM.setPauser, (pauser)));
+        propAmm.upgradeToAndCall(newImplementation, abi.encodeCall(PropAMM.addPauser, (pauser)));
 
         assertEq(
             address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT)))), newImplementation
         );
-        assertEq(propAmm.pauser(), pauser);
+        assertTrue(propAmm.isPauser(pauser));
 
         vm.prank(pauser);
         propAmm.pause();

@@ -60,11 +60,14 @@ error InvalidRecipient(address recipient);
 /// `setOracle` naming the registry the instance already reads: nothing would change, and the
 /// event would report a move that did not happen.
 error OracleUnchanged(address oracle);
-/// `pause` called by an account that is neither the owner nor the pauser.
+/// `pause` called by an account that is neither the owner nor a pauser.
 error UnauthorizedPauser(address account);
-/// `setPauser` naming the account that is already the pauser, or zero when there is none: nothing
-/// would change, and the event would report a handover that did not happen.
-error PauserUnchanged(address pauser);
+/// `addPauser` for an account that is already a pauser: nothing would change, and the event
+/// would record a grant that did not happen.
+error PauserAlreadyAuthorized(address pauser);
+/// `removePauser` for an account that is not a pauser: nothing would change, and the event would
+/// record a revocation that did not happen.
+error PauserNotAuthorized(address pauser);
 
 /// @notice Push payment (see `IPropAMM`) is atomic only inside the caller's transaction: tokens
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
@@ -117,7 +120,9 @@ contract PropAMM is
     event UpdaterAuthorized(address indexed updater, address indexed oracle);
     event UpdaterRevoked(address indexed updater, address indexed oracle);
     event ERC20Withdrawn(address indexed token, address indexed to, uint256 amount);
-    event PauserChanged(address indexed previousPauser, address indexed newPauser);
+    /// @dev The only record of who can pause: `isPauser` is a mapping, which cannot be listed.
+    event PauserAdded(address indexed pauser);
+    event PauserRemoved(address indexed pauser);
 
     /// @dev Fixed-point scale the oracle publishes `mid` in. A `mid` of 1e18 means one whole
     /// token0 is worth one whole token1, whatever decimals the two tokens use, so `_quote`
@@ -153,10 +158,11 @@ contract PropAMM is
     /// creation rather than hardcoded, so an instance can be pointed at another registry (see
     /// `setOracle`) without a new implementation.
     IPrioUpdateRegistry public oracle;
-    /// @dev The one account besides the owner that can `pause`, and only that.
-    /// So a single key can stop quotes and swaps the moment something looks wrong.
-    /// Zero means no pauser. The pauser outlives ownership.
-    address public pauser;
+    /// @dev The accounts besides the owner that can `pause`, and only that, so any one of
+    /// several keys can stop quotes and swaps the moment something looks wrong. None until the
+    /// owner adds one. Not enumerable: `PauserAdded` and `PauserRemoved` are the record of who
+    /// holds the role. Pausers outlive ownership.
+    mapping(address account => bool) public isPauser;
 
     constructor() {
         _disableInitializers();
@@ -562,25 +568,32 @@ contract PropAMM is
 
     /// @notice Pauses the contract: quotes and swaps revert and `isActive` answers false until
     /// the owner unpauses.
-    /// @dev Open to the owner and to the pauser (see `pauser`).
+    /// @dev Open to the owner and to every pauser (see `isPauser`).
     function pause() external {
-        require(msg.sender == owner() || msg.sender == pauser, UnauthorizedPauser(msg.sender));
+        require(msg.sender == owner() || isPauser[msg.sender], UnauthorizedPauser(msg.sender));
         _pause();
     }
 
     /// @notice Unpauses the contract, allowing swaps to be executed.
-    /// @dev Owner only; the pauser cannot unpause.
+    /// @dev Owner only; no pauser can unpause.
     function unpause() external onlyOwner {
         _unpause();
     }
 
-    /// @notice Names the account that can pause alongside the owner, replacing any previous one.
-    /// @param newPauser The new pauser, or zero for none. Reverts with `PauserUnchanged` for the
-    /// current pauser, zero included when there is none.
-    function setPauser(address newPauser) external onlyOwner {
-        require(newPauser != pauser, PauserUnchanged(newPauser));
-        emit PauserChanged(pauser, newPauser);
-        pauser = newPauser;
+    /// @notice Lets `pauser` pause alongside the owner and any other pauser.
+    /// @dev Reverts `PauserAlreadyAuthorized` for an account that already is one.
+    function addPauser(address pauser) external onlyOwner {
+        require(!isPauser[pauser], PauserAlreadyAuthorized(pauser));
+        emit PauserAdded(pauser);
+        isPauser[pauser] = true;
+    }
+
+    /// @notice Takes the right to pause away from `pauser`; every other pauser keeps it.
+    /// @dev Reverts `PauserNotAuthorized` for an account that is not one.
+    function removePauser(address pauser) external onlyOwner {
+        require(isPauser[pauser], PauserNotAuthorized(pauser));
+        emit PauserRemoved(pauser);
+        isPauser[pauser] = false;
     }
 
     /// @notice Adds a token pair, filled from `vault`.

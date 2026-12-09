@@ -377,13 +377,15 @@ contract PropAMMFactoryTest is Test {
         propAmm.upgradeToAndCall(newImplementation, "");
         vm.expectRevert(notOwner);
         propAmm.setOracle(OTHER_PUR_ADDR);
-        // `pause` is open to the pauser too, so its refusal names that role; none is set here.
+        // `pause` is open to pausers too, so its refusal names that role; none is added here.
         vm.expectRevert(abi.encodeWithSelector(UnauthorizedPauser.selector, rando));
         propAmm.pause();
         vm.expectRevert(notOwner);
         propAmm.unpause();
         vm.expectRevert(notOwner);
-        propAmm.setPauser(rando);
+        propAmm.addPauser(rando);
+        vm.expectRevert(notOwner);
+        propAmm.removePauser(rando);
         vm.expectRevert(notOwner);
         propAmm.withdrawERC20(address(held), rando, 1);
         vm.expectRevert(notOwner);

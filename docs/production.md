@@ -28,7 +28,7 @@ cast send $FACTORY "createPropAMM(address,address,address[],(address,address,add
 ```
 
 - `OWNER`: the wallet that will manage the PropAMM afterwards (add pairs, add updaters,
-  pause). Can be the same as the deployer. If it is a multisig, name a pauser too (see below).
+  pause). Can be the same as the deployer. If it is a multisig, add pausers too (see below).
 - `REGISTRY`: the priority update registry the PropAMM reads prices from. On mainnet it is
   `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81`. It must be a deployed contract on this chain:
   `createPropAMM` reverts with `InvalidOracle` otherwise.
@@ -59,37 +59,50 @@ cast send $FACTORY "createPropAMM(address,address,address[],(address,address,add
 
 You do not need to add all the pairs upfront on contract creation. You can both and or remove pairs by having the owner calling the appropriate contract functions.
 
-### Name a pauser if the owner is a multisig
+### Add pausers if the owner is a multisig
 
 Pausing stops every quote and swap until the owner unpauses. A multisig owner needs its
-signers to agree before it can pause, which is too slow for an emergency, so name a pauser:
-one account that can call `pause` and nothing else. Unpausing, and every other change, stays
-with the owner.
+signers to agree before it can pause, which is too slow for an emergency, so add pausers:
+accounts that can call `pause` and nothing else, any one of them on its own. Unpausing, and
+every other change, stays with the owner.
 
-From the owner:
+From the owner, once per pauser:
 
 ```bash
-cast send $PROPAMM "setPauser(address)" $PAUSER_ADDRESS --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "addPauser(address)" $PAUSER_ADDRESS --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
-Then, from the pauser, whenever something looks wrong:
+Then, from any pauser, whenever something looks wrong:
 
 ```bash
 cast send $PROPAMM "pause()" --rpc-url $RPC_URL --private-key $PAUSER_KEY
 ```
 
-`setPauser` with the zero address removes the pauser, and naming another one replaces it;
-naming the current pauser again, or zero when there is none, reverts with `PauserUnchanged`. If
-the pauser's key leaks, have the owner replace or remove the pauser before unpausing, or that
-key can pause again right away. The pauser stays when ownership changes hands, so a new owner
-should replace it if it is not theirs, and an owner about to renounce ownership should remove it
-first: once no one owns the PropAMM, a pause from the pauser can never be lifted.
+`removePauser(address)` takes the right away from one pauser and leaves the others theirs.
+Adding a pauser that is already one reverts with `PauserAlreadyAuthorized`, and removing an
+account that is not one with `PauserNotAuthorized`; `isPauser(address)` tells which an account
+is. If a pauser's key leaks, have the owner remove it before unpausing, or that key can pause
+again right away.
 
-A PropAMM created from a factory deployed before `setPauser` existed (the mainnet factory above
-included) runs an implementation without it. Its owner can upgrade and name the pauser in one
-transaction, with `upgradeToAndCall(newImplementation, setPauserCalldata)`, where
-`newImplementation` is a deployed `PropAMM` that has `setPauser` and `setPauserCalldata` is
-`cast calldata "setPauser(address)" $PAUSER_ADDRESS`.
+There is no on-chain list of pausers: the PropAMM's `PauserAdded` and `PauserRemoved` logs are
+the record.
+
+```bash
+cast logs --address $PROPAMM --from-block $CREATION_BLOCK "PauserAdded(address indexed pauser)" --rpc-url $RPC_URL
+cast logs --address $PROPAMM --from-block $CREATION_BLOCK "PauserRemoved(address indexed pauser)" --rpc-url $RPC_URL
+```
+
+Pausers stay when ownership changes hands, so a new owner should read that record and remove
+every pauser that is not theirs. An owner about to renounce ownership should remove them all
+first: once no one owns the PropAMM, a pause from a pauser can never be lifted.
+
+A PropAMM created from a factory deployed before `addPauser` existed (the mainnet factory above
+included) runs an implementation without it. Its owner can upgrade and add a pauser in one
+transaction, with `upgradeToAndCall(newImplementation, addPauserCalldata)`, where
+`newImplementation` is a deployed `PropAMM` that has `addPauser` and `addPauserCalldata` is
+`cast calldata "addPauser(address)" $PAUSER_ADDRESS`. That call adds one pauser; add the rest
+with `addPauser`, or batch the calls with the upgrade if the owner's multisig can (a Safe's
+MultiSend can).
 
 ### Tokens and transfers
 
