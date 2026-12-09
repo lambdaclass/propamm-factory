@@ -3,6 +3,7 @@ pragma solidity ^0.8.35;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {
     PropAMM,
@@ -12,6 +13,8 @@ import {
     NotAToken,
     OracleUnchanged,
     PairAlreadyExists,
+    PauserAlreadyAuthorized,
+    PauserNotAuthorized,
     UnsupportedDecimals,
     UnsupportedPair,
     UpdaterAlreadyAuthorized,
@@ -184,6 +187,11 @@ contract PropAMMTest is Test {
     /// without re-running it lands on the same default: open for business.
     function test_initialize_startsUnpaused() public view {
         assertFalse(propAmm.paused());
+    }
+
+    function test_initialize_startsWithNoPauser() public {
+        assertFalse(propAmm.isPauser(owner));
+        assertFalse(propAmm.isPauser(makeAddr("pauser")));
     }
 
     /// With no updaters nothing else would ever call the oracle at creation, so an address
@@ -643,6 +651,141 @@ contract PropAMMTest is Test {
         uint256 mine = _indexOf(logs, instance, PropAMM.UpdaterAuthorized.selector);
         uint256 theirs = _indexOf(logs, registry, LoggingRegistry.UpdaterAdded.selector);
         assertLt(mine, theirs, "the registry logged the updater before the instance did");
+    }
+
+    //------------------------------
+    // addPauser / removePauser
+    //------------------------------
+
+    function test_addPauser_grantsAndEmits() public {
+        address pauser = makeAddr("pauser");
+        vm.expectEmit(true, false, false, true, address(propAmm));
+        emit PropAMM.PauserAdded(pauser);
+        vm.prank(owner);
+        propAmm.addPauser(pauser);
+        assertTrue(propAmm.isPauser(pauser));
+    }
+
+    function test_addPauser_keepsThePausersAlreadyThere() public {
+        address first = makeAddr("first-pauser");
+        address second = makeAddr("second-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(first);
+        propAmm.addPauser(second);
+        vm.stopPrank();
+
+        assertTrue(propAmm.isPauser(first));
+        assertTrue(propAmm.isPauser(second));
+    }
+
+    function test_addPauser_refusesAPauserItAlreadyHas() public {
+        address pauser = makeAddr("pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        vm.expectRevert(abi.encodeWithSelector(PauserAlreadyAuthorized.selector, pauser));
+        propAmm.addPauser(pauser);
+        vm.stopPrank();
+        assertTrue(propAmm.isPauser(pauser));
+    }
+
+    function test_removePauser_revokesOnlyThatPauserAndEmits() public {
+        address first = makeAddr("first-pauser");
+        address second = makeAddr("second-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(first);
+        propAmm.addPauser(second);
+
+        vm.expectEmit(true, false, false, true, address(propAmm));
+        emit PropAMM.PauserRemoved(first);
+        propAmm.removePauser(first);
+        vm.stopPrank();
+
+        assertFalse(propAmm.isPauser(first));
+        assertTrue(propAmm.isPauser(second));
+    }
+
+    function test_removePauser_refusesAnAccountThatIsNotAPauser() public {
+        address pauser = makeAddr("pauser");
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAuthorized.selector, pauser));
+        propAmm.removePauser(pauser);
+
+        propAmm.addPauser(pauser);
+        propAmm.removePauser(pauser);
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAuthorized.selector, pauser));
+        propAmm.removePauser(pauser);
+        vm.stopPrank();
+    }
+
+    /// Pins the layout: `isPauser` stays at slot 3, right after `oracle`.
+    function test_addPauser_writesSlotThreeAndLeavesTheOracleAlone() public {
+        address pauser = makeAddr("pauser");
+        vm.prank(owner);
+        propAmm.addPauser(pauser);
+
+        bytes32 entry = keccak256(abi.encode(pauser, uint256(3)));
+        assertEq(uint256(vm.load(address(propAmm), entry)), 1);
+        assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(2)))))), ORACLE);
+        assertEq(address(propAmm.oracle()), ORACLE);
+    }
+
+    function test_addAndRemovePauser_workWhilePaused() public {
+        vm.prank(owner);
+        propAmm.pause();
+
+        address pauser = makeAddr("pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        assertTrue(propAmm.isPauser(pauser));
+        propAmm.removePauser(pauser);
+        vm.stopPrank();
+        assertFalse(propAmm.isPauser(pauser));
+    }
+
+    function test_addAndRemovePauser_onlyTheOwner() public {
+        address pauser = makeAddr("pauser");
+        address other = makeAddr("other-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        propAmm.addPauser(other);
+        vm.stopPrank();
+
+        address rando = makeAddr("rando");
+        vm.prank(rando);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando));
+        propAmm.addPauser(rando);
+        vm.prank(rando);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando));
+        propAmm.removePauser(pauser);
+
+        vm.prank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, pauser));
+        propAmm.addPauser(rando);
+        vm.prank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, pauser));
+        propAmm.removePauser(other);
+
+        assertFalse(propAmm.isPauser(rando));
+        assertTrue(propAmm.isPauser(pauser));
+        assertTrue(propAmm.isPauser(other));
+    }
+
+    /// An existing instance can upgrade and add a pauser in one transaction.
+    function test_addPauser_inTheUpgradeTransaction() public {
+        address pauser = makeAddr("pauser");
+        address newImplementation = address(new PropAMM());
+
+        vm.prank(owner);
+        propAmm.upgradeToAndCall(newImplementation, abi.encodeCall(PropAMM.addPauser, (pauser)));
+
+        assertEq(
+            address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT)))), newImplementation
+        );
+        assertTrue(propAmm.isPauser(pauser));
+
+        vm.prank(pauser);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
     }
 
     //------------------------------
