@@ -26,8 +26,9 @@
 //! 3. The config is opened ([`seal`]) and written to `--config`, and the run proceeds as it
 //!    does anywhere else.
 //! 4. For the rest of the run the link carries log lines out, the re-sealed config out
-//!    after every save, and reload and shutdown requests in, since nothing outside may be
-//!    able to send the process a signal.
+//!    after every committed change, and shutdown requests in, since nothing outside may be
+//!    able to send the process a signal. A reload request is taken too, and ignored with a
+//!    warning, as SIGHUP is: the config is read once.
 
 #[cfg(feature = "aws-nitro")]
 pub mod aws_nitro;
@@ -56,7 +57,7 @@ use tokio::{
     sync::{Notify, mpsc, watch},
 };
 
-use protocol::{Credentials, HostMessage, RunMessage, read_body, read_frame, write_frame};
+use protocol::{Credentials, HostMessage, RunMessage, read_body, write_frame};
 
 /// The secret the config is sealed under: 32 bytes as hex, released at boot like every
 /// other.
@@ -253,7 +254,7 @@ pub struct Settings {
     pub link: LinkKind,
     /// How the secrets are decrypted.
     pub release: ReleaseKind,
-    /// The backoffice's login, when it is served from inside.
+    /// The backoffice's HTTPS, sign-in and host names, when it is served from inside.
     pub backoffice: Option<BackofficeSettings>,
 }
 
@@ -371,9 +372,10 @@ pub fn active() -> bool {
 /// run is listening is still there when it looks.
 static SHUTDOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
-/// Notified when the host asks the run to reload. Not a SIGHUP: a signal reaches the whole
-/// process, and a test that drives [`boot_on`] would reload whatever else runs beside it.
-/// Several requests before the run looks are one reload, as several SIGHUPs are.
+/// Notified when the host sends a reload request, which the run answers as it answers
+/// SIGHUP: with a warning that it is ignored, since the config is read once. Not a SIGHUP
+/// itself: a signal reaches the whole process, and a test that drives [`boot_on`] would
+/// reach whatever else runs beside it.
 static RELOAD: Notify = Notify::const_new();
 
 /// Resolves once the host has asked the run to stop; never outside an enclave.
@@ -386,8 +388,8 @@ pub async fn shutdown_requested() {
     let _ = asked.wait_for(|asked| *asked).await;
 }
 
-/// Resolves when the host asks the run to reload; never outside an enclave. Taken alongside
-/// SIGHUP wherever the run waits for one.
+/// Resolves when the host asks the run to reload; never outside an enclave. Taken beside
+/// SIGHUP, and like it only answered with a warning that it is ignored.
 pub async fn reload_requested() {
     if !active() {
         return std::future::pending().await;
@@ -399,8 +401,9 @@ pub async fn reload_requested() {
 pub struct Host {
     out: mpsc::UnboundedSender<Outgoing>,
     seal_key: [u8; seal::KEY_LEN],
-    /// Lowered the first time a frame fails to reach the host, or the host's end closes. From
-    /// then on nothing reaches it, so a save says it was not kept instead of passing.
+    /// Lowered the first time a frame fails to reach the host or takes longer than
+    /// [`WRITE_TIMEOUT`] to, or the host's end closes. From then on nothing reaches it, so a
+    /// save says it was not kept instead of passing.
     up: Arc<AtomicBool>,
 }
 
@@ -413,6 +416,11 @@ enum Outgoing {
 
 /// How long [`Host::flush`] waits for the host to take what is queued.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long one frame may take to reach the host before the link is taken for down. A host
+/// that keeps its end open but stops reading would otherwise hold the writer forever, while
+/// every save made meanwhile was answered as handed over and the queue grew without end.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The channel to the host, if this run booted in an enclave. Gated on [`active`] as well, so
 /// a test that drives [`boot_on`] does not route every other test's output and config writes
@@ -441,10 +449,15 @@ impl Host {
     }
 
     /// Seals the config at `path` as it now is and hands it to the host to keep. Called
-    /// after every write of the config file, which has been made and is applied whatever
-    /// this answers: `true` when it went to the host, `false` (and why, on the operator's
-    /// log) when it could not, so the change lasts only until the next restart. Never a
-    /// refusal: a halt has to take effect even when the host is gone.
+    /// once a change is committed (`config::persist`), which is applied whatever this
+    /// answers: `true` when the sealed config was queued for the host while the link was up,
+    /// `false` (and why, on the operator's log) when it could not be, so the change lasts
+    /// only until the next restart. Never a refusal: a halt has to take effect even when the
+    /// host is gone.
+    ///
+    /// `true` is not an acknowledgement: the host answers none. A config queued just before
+    /// the link fails, or in the [`WRITE_TIMEOUT`] before a host that stopped reading is
+    /// given up on, is dropped with the link, and the host keeps the one before it.
     #[must_use]
     pub fn config_written(&self, path: &Path) -> bool {
         let sealed = std::fs::read(path)
@@ -512,16 +525,25 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let first: HostMessage = read_frame(&mut reader)
-        .await?
-        .ok_or_else(|| eyre!("the boot helper closed the link before sending anything"))?;
+    // Read and parsed into the outcome, so a first frame this build cannot take (a field it
+    // does not know, from a newer helper, or one missing) is answered `failed`, with why,
+    // like any other refused boot: nothing in an enclave reads the process's stderr.
+    let first = match read_body(&mut reader).await {
+        Ok(Some(body)) => serde_json::from_slice::<HostMessage>(&body)
+            .map_err(|err| eyre!("the boot message does not parse: {err}")),
+        Ok(None) => Err(eyre!(
+            "the boot helper closed the link before sending anything"
+        )),
+        Err(err) => Err(err.wrap_err("reading the boot message")),
+    };
     let outcome = match first {
-        HostMessage::Boot {
+        Err(err) => Err(err),
+        Ok(HostMessage::Boot {
             credentials,
             secrets,
             config,
             backoffice_certificate,
-        } => install(config_path, &credentials, secrets, config, release)
+        }) => install(config_path, &credentials, secrets, config, release)
             .await
             .map(|(names, seal_key)| {
                 (
@@ -532,7 +554,7 @@ where
                     seal_key,
                 )
             }),
-        other => Err(eyre!(
+        Ok(other) => Err(eyre!(
             "the first message on the link must be boot, not {other:?}"
         )),
     };
@@ -571,16 +593,30 @@ where
         while let Some(message) = pending.recv().await {
             match message {
                 Outgoing::Frame(frame) if up.load(Ordering::SeqCst) => {
-                    if let Err(err) = write_frame(&mut writer, &frame).await {
-                        // The host's end is gone, and the link is never accepted again: the
-                        // run goes on without it, quoting does not depend on it, and a save
-                        // from now on says it was not persisted (`config_written`).
+                    let failed =
+                        match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame))
+                            .await
+                        {
+                            Ok(Ok(())) => None,
+                            Ok(Err(err)) => Some(format!("{err:#}")),
+                            // Cut off mid-frame, if it had begun: the stream is no longer
+                            // aligned on a frame, so nothing more is written to it either way.
+                            Err(_) => Some(format!(
+                                "the host has not taken a frame in {}s",
+                                WRITE_TIMEOUT.as_secs()
+                            )),
+                        };
+                    if let Some(why) = failed {
+                        // The host's end is gone or stuck, and the link is never accepted
+                        // again: the run goes on without it, quoting does not depend on it,
+                        // and a save from now on says it was not persisted
+                        // (`config_written`).
                         up.store(false, Ordering::SeqCst);
                         // Not `tracing`: the operator layer would route the line back into
                         // this channel. A debug console is the one place left.
                         #[allow(clippy::print_stderr)]
                         {
-                            eprintln!("the channel to the host is down: {err:#}");
+                            eprintln!("the channel to the host is down: {why}");
                         }
                     }
                 }
@@ -680,9 +716,9 @@ pub fn scrub_urls(text: &str) -> String {
     out
 }
 
-/// Every endpoint the settings and builders name, as `(what, url)` for [`require_tls`]: the
-/// one list startup checks and the backoffice checks again before it saves, so the two
-/// cannot disagree about what a run inside an enclave will refuse.
+/// Every endpoint the settings and builders name, as `(what, url)` for [`require_tls`],
+/// checked once, at startup. `[settings]` cannot change after that, and a builder added or
+/// changed later is held to the same rule by `config::validate_builders`.
 pub fn named_endpoints(
     rpc_url: &str,
     rpc_ws_url: Option<&str>,
@@ -805,6 +841,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncWriteExt;
+
+    use super::protocol::read_frame;
 
     use super::*;
 
@@ -1123,7 +1161,7 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
             crate::secrets::lookup("QU_ENCLAVE_TEST_KEY").as_deref(),
             Some("0xabc")
         );
-        let ready: RunMessage = read_frame(&mut host_reader).await.unwrap().unwrap();
+        let ready = next_frame(&mut host_reader).await;
         assert_eq!(
             ready,
             RunMessage::Ready {
@@ -1136,7 +1174,7 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
         // booted for real, which a test process never is.
         let host = HOST.get().expect("the boot kept the channel");
         host.log("stdout", "hello from https://node.example/v2/key");
-        let frame: RunMessage = read_frame(&mut host_reader).await.unwrap().unwrap();
+        let frame = next_frame(&mut host_reader).await;
         assert_eq!(
             frame,
             RunMessage::Log {
@@ -1146,7 +1184,7 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
         );
         std::fs::write(&config_path, "[settings]\nrequote_ms = 30\n").unwrap();
         assert!(host.config_written(&config_path));
-        let frame: RunMessage = read_frame(&mut host_reader).await.unwrap().unwrap();
+        let frame = next_frame(&mut host_reader).await;
         let RunMessage::Config { sealed } = frame else {
             panic!("expected the sealed config, got {frame:?}");
         };
@@ -1200,31 +1238,83 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
         );
     }
 
-    #[tokio::test]
-    async fn a_boot_without_the_sealing_secret_or_with_a_tampered_config_fails_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-        let (host_end, run_end) = tokio::io::duplex(1 << 16);
-        let (mut host_reader, mut host_writer) = tokio::io::split(host_end);
-        write_frame(
-            &mut host_writer,
-            &HostMessage::Boot {
-                credentials: Credentials::default(),
-                secrets: [("OTHER".to_owned(), b64(b"x"))].into(),
-                config: b64(b"not sealed"),
-                backoffice_certificate: None,
-            },
-        )
-        .await
-        .unwrap();
-        let err = boot_on(&config_path, run_end, &PlainRelease)
+    /// The next frame the run sent the host, or a failure rather than a hang: the writer
+    /// task keeps the run's end open for as long as the test process lives.
+    async fn next_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> RunMessage {
+        tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(reader))
             .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains(SEAL_KEY_SECRET), "{err:#}");
-        let failed: RunMessage = read_frame(&mut host_reader).await.unwrap().unwrap();
-        assert!(
-            matches!(failed, RunMessage::Failed { message } if message.contains(SEAL_KEY_SECRET))
-        );
-        assert!(!config_path.exists(), "nothing was written");
+            .expect("the run sent the frame")
+            .unwrap()
+            .expect("the run's end is still open")
+    }
+
+    /// A boot the run cannot take is answered `failed`, saying why, and writes nothing: no
+    /// sealing key among the secrets; a config that does not open under the key it was
+    /// handed (changed, or never sealed); and a boot message this build cannot parse (a
+    /// field it does not know, from a newer helper), which would otherwise end the run with
+    /// nothing but a closed link for the host to go on.
+    #[tokio::test]
+    async fn a_boot_the_run_cannot_take_fails_says_why_and_writes_nothing() {
+        let seal_key_hex = "0404040404040404040404040404040404040404040404040404040404040404";
+        let mut tampered = seal::seal(
+            &seal::parse_key(seal_key_hex).unwrap(),
+            b"[settings]\nrequote_ms = 40\n",
+        )
+        .unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let boot = |secrets: &[(&str, &[u8])], config: &[u8]| {
+            serde_json::to_vec(&HostMessage::Boot {
+                credentials: Credentials::default(),
+                secrets: secrets
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), b64(value)))
+                    .collect(),
+                config: b64(config),
+                backoffice_certificate: None,
+            })
+            .unwrap()
+        };
+        let mut unknown_field: serde_json::Value =
+            serde_json::from_slice(&boot(&[("OTHER", b"x")], b"x")).unwrap();
+        unknown_field["nonce"] = "from a newer helper".into();
+
+        let cases = [
+            (boot(&[("OTHER", b"x")], b"not sealed"), SEAL_KEY_SECRET),
+            (
+                boot(&[(SEAL_KEY_SECRET, seal_key_hex.as_bytes())], &tampered),
+                "does not open",
+            ),
+            (
+                boot(&[(SEAL_KEY_SECRET, seal_key_hex.as_bytes())], b"not sealed"),
+                "too short to be one",
+            ),
+            (
+                serde_json::to_vec(&unknown_field).unwrap(),
+                "unknown field `nonce`",
+            ),
+        ];
+        for (body, why) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let config_path = dir.path().join("config.toml");
+            let (host_end, run_end) = tokio::io::duplex(1 << 16);
+            let (mut host_reader, mut host_writer) = tokio::io::split(host_end);
+            host_writer
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            host_writer.write_all(&body).await.unwrap();
+
+            let err = boot_on(&config_path, run_end, &PlainRelease)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{why:?} not in {err:#}");
+            let failed = next_frame(&mut host_reader).await;
+            assert!(
+                matches!(&failed, RunMessage::Failed { message } if message.contains(why)),
+                "{why:?}: {failed:?}"
+            );
+            assert!(!config_path.exists(), "{why:?}: nothing was written");
+        }
     }
 }

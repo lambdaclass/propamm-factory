@@ -2001,10 +2001,7 @@ mod tests {
         let path = dir.join("config.toml");
         let mut config = a_config();
         edit(&mut config);
-        assert_eq!(
-            config::write_raw_atomically(&path, &config).unwrap(),
-            config::Persisted::Yes
-        );
+        config::write_raw_atomically(&path, &config).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         // No service here to retire a halted lane: the notice goes nowhere.
         let (halts, _) = tokio::sync::mpsc::unbounded_channel();

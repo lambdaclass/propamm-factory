@@ -35,7 +35,8 @@ What that buys, against someone with root on the host:
 What the host can still do:
 
 - Stop the enclave or cut its connections (quoting stops).
-- Restart it with an older sealed config it copied earlier.
+- Restart it with an older sealed config it copied earlier. Only configs that ran reach it:
+  a change is handed to the host once the run has taken it, never one it refused.
 - Read the log lines and the metrics. They say which pairs run and what they publish, and
   who changed what through the backoffice.
 - Withhold the recorder's rows, by cutting its connection: the dashboards it feeds go
@@ -73,12 +74,21 @@ quote-updater --config /run/quote-updater/config.toml --enclave /app/enclave.tom
    `sslmode=require`, see above), and the names the enclave file gives.
 3. The config is opened onto `--config`, and the run proceeds as it does anywhere else.
 4. From then on the same link carries every log line to the host, the sealed config to the
-   host after every save, and the host's reload and shutdown requests to the run. The link
-   is accepted once. If the boot helper restarts, or closes its end, the run goes on
+   host after every change the run takes (a halt, or a change the service accepted, in
+   whole or in part; never one it rejected), and the host's reload and shutdown requests to
+   the run. The link is accepted once. If the boot helper restarts, closes its end, or
+   takes no frame for 5 seconds, the link is down for the rest of the run: the run goes on
    quoting, and a change made from then on (a halt included) is still applied, but NOT
    persisted to the host: the operator is told so, on the log and on the backoffice's
    banner, and the change is lost at the next restart. The enclave needs a restart to be
    reached again.
+
+   The host does not acknowledge a config, so "persisted" means handed to the link while
+   it was up. A change made in the moment before the helper fails, or in the 5 seconds
+   before a helper that stopped reading is given up on, is answered as persisted and still
+   lost with the link. After the helper fails, check the halts and recent changes on the
+   backoffice once the enclave has restarted. A helper that stops reading stops receiving
+   log lines too, which is the sign to watch for.
 
 ## The enclave file
 
@@ -144,9 +154,12 @@ The host sends, once, on connecting:
 The enclave answers `{"kind":"ready","secrets":[…names…]}`, or
 `{"kind":"failed","message":"…"}` and exits. Afterwards it sends
 `{"kind":"log","stream":"stdout","line":"…"}` for every operator line and
-`{"kind":"config","sealed":"…"}` after every save, which the helper writes over the stored
-config. The helper may send `{"kind":"reload"}` (what `systemctl reload` is elsewhere) and
-`{"kind":"shutdown"}` (withdraw every quote and exit). A message the run does not know is
+`{"kind":"config","sealed":"…"}` after every change the run takes, which the helper writes
+over the stored config; nothing is answered to it. The helper must keep reading: a frame it
+has not taken in 5 seconds takes the link down for the rest of the run. The helper may send
+`{"kind":"shutdown"}` (withdraw every quote and exit), and `{"kind":"reload"}`, which, like
+`systemctl reload` elsewhere, is only logged as ignored: the config is read once, at start.
+A boot message the run cannot parse is answered `failed`, saying why. A message the run does not know is
 logged and skipped. Every URL in a `log` or `failed` line is cut to its scheme and host.
 
 ## The first sealed config

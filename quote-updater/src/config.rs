@@ -129,14 +129,17 @@ pub fn render_raw(config: &RawConfig) -> Result<String> {
     Ok(format!("{WRITTEN_HEADER}\n{body}"))
 }
 
-/// Whether a config write reached everywhere the config is kept. Outside an enclave the file
-/// is all there is, so a write that succeeded always has. Inside one the host keeps the
-/// sealed copy the next boot starts from, and a write it could not be handed (the link is
-/// down) is applied but lasts only until the restart.
+/// Whether a committed config was handed to wherever it is kept between runs ([`persist`]).
+/// Outside an enclave the file is all there is, so it always was. Inside one the host keeps
+/// the sealed copy the next boot starts from, and a config it could not be handed (the link
+/// is down) is applied but lasts only until the restart.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Persisted {
-    /// Kept everywhere.
+    /// The file is the only copy (outside an enclave), or, inside one, the sealed config
+    /// was handed to the link to the host while the link was up. The host does not
+    /// acknowledge it: a save made just before the link fails, or while the host has stopped
+    /// reading, can still be lost (docs/enclave.md, "How a run boots").
     Yes,
     /// Written and applied here, but not handed to the host.
     NotToTheHost,
@@ -147,6 +150,70 @@ pub enum Persisted {
 pub const NOT_PERSISTED: &str = "Applied, but NOT persisted to the host: the link to the host \
                                  is down, so this change will be lost at the next restart of \
                                  the enclave.";
+
+/// Hands the config at `path`, as it now is, to wherever it is kept between runs: nothing to
+/// do outside an enclave, where the file is that place; inside one, sealed to the host
+/// ([`crate::enclave::Host::config_written`]). Called once a change is committed (a halt, or
+/// a change the service accepted, in whole or in part), never for a candidate the service
+/// may still refuse or for a file put back, so the host only ever holds configs that ran.
+/// Never a refusal: a change has to take effect even with the host gone.
+pub(crate) fn persist(path: &Path) -> Persisted {
+    #[cfg(test)]
+    if let Some(persisted) = test_host::persist(path) {
+        return persisted;
+    }
+    match crate::enclave::host() {
+        Some(host) if !host.config_written(path) => Persisted::NotToTheHost,
+        _ => Persisted::Yes,
+    }
+}
+
+/// A stand-in for the host, for the tests of what a change answers inside an enclave: no test
+/// process can raise [`crate::enclave::active`]. Keyed by the config's path, so tests running
+/// side by side each have their own.
+#[cfg(test)]
+pub(crate) mod test_host {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    use super::Persisted;
+
+    struct Host {
+        up: bool,
+        handed: Vec<Vec<u8>>,
+    }
+
+    static HOSTS: Mutex<BTreeMap<PathBuf, Host>> = Mutex::new(BTreeMap::new());
+
+    /// Puts a host behind `path`, its link up or down.
+    pub(crate) fn attach(path: &Path, up: bool) {
+        HOSTS.lock().unwrap().insert(
+            path.to_owned(),
+            Host {
+                up,
+                handed: Vec::new(),
+            },
+        );
+    }
+
+    /// Every config the host behind `path` was handed, in order.
+    pub(crate) fn handed(path: &Path) -> Vec<Vec<u8>> {
+        HOSTS.lock().unwrap()[path].handed.clone()
+    }
+
+    pub(super) fn persist(path: &Path) -> Option<Persisted> {
+        let mut hosts = HOSTS.lock().unwrap();
+        let host = hosts.get_mut(path)?;
+        if !host.up {
+            return Some(Persisted::NotToTheHost);
+        }
+        host.handed.push(std::fs::read(path).unwrap());
+        Some(Persisted::Yes)
+    }
+}
 
 impl Persisted {
     /// [`NOT_PERSISTED`], when there is something to warn of.
@@ -160,7 +227,7 @@ impl Persisted {
 
 /// Write-then-rename into the same directory, so a reload racing this sees the whole old
 /// file or the whole new one. 0600 throughout: it holds the builder API keys.
-pub fn write_raw_atomically(path: &Path, config: &RawConfig) -> Result<Persisted> {
+pub fn write_raw_atomically(path: &Path, config: &RawConfig) -> Result<()> {
     let rendered = render_raw(config)?;
 
     // A round-trip failure here would leave a file the loader cannot read. Cheap to catch
@@ -171,11 +238,9 @@ pub fn write_raw_atomically(path: &Path, config: &RawConfig) -> Result<Persisted
 
 /// [`write_raw_atomically`] for bytes already rendered: how a rejected change puts back the
 /// file it replaced, exactly as it was. Every config write goes through here: a temporary
-/// file and a rename, readable by this process only, and sealed for the host inside an
-/// enclave, so the host's copy follows a revert too. An `Err` means the file was not
-/// replaced; once it has been, the answer is whether it was also [`Persisted`], never an
-/// error.
-pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<Persisted> {
+/// file and a rename, readable by this process only. The file only: handing it to the host,
+/// inside an enclave, is [`persist`]'s, once what was written is committed.
+pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp",
@@ -218,12 +283,7 @@ pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<Persis
             tmp.display()
         )
     })?;
-    // Inside an enclave this file is on a filesystem that ends with the process: the host
-    // keeps it between boots, sealed so it can neither read nor change it.
-    match crate::enclave::host() {
-        Some(host) if !host.config_written(path) => Ok(Persisted::NotToTheHost),
-        _ => Ok(Persisted::Yes),
-    }
+    Ok(())
 }
 
 /// Reads just the `[settings]` table. Separate from `parse_config` because

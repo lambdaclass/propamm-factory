@@ -4,8 +4,8 @@
 //!
 //! The host sends one [`HostMessage::Boot`] when the run starts, and afterwards only a
 //! reload or a shutdown request. The run answers the boot with [`RunMessage::Ready`] or
-//! [`RunMessage::Failed`], then sends its log lines and, after every config save, the sealed
-//! config for the host to keep.
+//! [`RunMessage::Failed`], then sends its log lines and, after every change it takes, the
+//! sealed config for the host to keep.
 
 use std::collections::BTreeMap;
 
@@ -52,7 +52,8 @@ pub enum HostMessage {
         #[serde(default)]
         backoffice_certificate: Option<String>,
     },
-    /// Re-read the config and converge on it, as SIGHUP does elsewhere.
+    /// Taken for a host's `systemctl reload`, and only logged as ignored, as SIGHUP is
+    /// elsewhere: the config is read once, and changes go through the backoffice.
     Reload,
     /// Withdraw every quote and exit, as ctrl-c does elsewhere.
     Shutdown,
@@ -80,7 +81,8 @@ pub enum RunMessage {
         /// The line.
         line: String,
     },
-    /// The config as last saved, sealed, base64: what the host hands back at the next boot.
+    /// The config as last committed, sealed, base64: what the host hands back at the next
+    /// boot. Not acknowledged.
     Config {
         /// The sealed config.
         sealed: String,
@@ -107,7 +109,10 @@ where
 }
 
 /// Reads one frame. `Ok(None)` at a clean end of stream (the peer closed between frames);
-/// an error for anything else, including a close in the middle of a frame.
+/// an error for anything else, including a close in the middle of a frame. The tests' host
+/// end: the run itself reads with [`read_body`], to tell a frame it cannot parse from a
+/// broken stream.
+#[cfg(test)]
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>>
 where
     R: AsyncRead + Unpin,
