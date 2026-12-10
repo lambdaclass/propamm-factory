@@ -6,7 +6,8 @@ name: AI Review
 # it is on main.
 #
 # Secrets, on the repository or the organization: OPENROUTER_API_KEY (every model but Opus) and
-# ANTHROPIC_API_KEY (Opus).
+# ANTHROPIC_API_KEY (Opus). Which files are reviewed, and by how many models, is set in
+# .github/ai-review/config.toml, read from the PR's base branch.
 
 on:
   issue_comment:

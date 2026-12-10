@@ -1,0 +1,27 @@
+# Review config for the multi-model AI review (lambdaclass/actions pr_review_multi.yml), read from
+# the PR base branch, so a PR's own changes to it do not apply to its review. There is no threat
+# model: the reviewers use the default prompt.
+
+# A PR made only of these gets `low_risk_lanes` instead of all five reviewers, unless a triage call
+# finds that it touches keys, auth, funds, cryptography or untrusted input.
+low_risk = [
+  "example/**",                  # demo updater built on the library
+  "quote-updater/examples/**",   # library usage examples
+  "e2e/downstream/**",           # copy of quote-updater/examples/tilted.rs, built as an outside crate
+]
+low_risk_lanes = ["glm", "kimi", "gpt"]
+
+# Not reviewed (in addition to lockfiles, binaries, docs and generated or vendored code).
+ignore = [
+  "contracts/lib/**",                  # forge-std and OpenZeppelin submodules
+  "contracts/snapshots/**",            # forge gas snapshots
+  "deploy/grafana/quote-updater.json", # Grafana dashboard export
+]
+
+# Extra test file patterns (on top of tests/, test/, *.t.sol, *.test.ts, ...).
+test_globs = [
+  "e2e/*.py",                      # end-to-end harness and mocks
+  "e2e/stocks/**",                 # stocks end-to-end run and mock Ondo API
+  "quote-updater/testdata/**",     # OAuth and TLS fixtures
+  "deploy/alerts/*.test.yml",      # promtool alert rule tests
+]
