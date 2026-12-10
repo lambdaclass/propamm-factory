@@ -1223,6 +1223,24 @@ contract PropAMMPricingTest is Test {
         assertEq(fot.balanceOf(vault), 99e18, "and received amountIn less the 1% fee");
     }
 
+    /// swapPull prices and logs what the vault received, so the taker pays a fee-on-transfer
+    /// tokenIn's fee, not the vault.
+    function test_swapPull_feeOnTransferTokenInIsPricedAtWhatTheVaultReceived() public {
+        (PropAMM amm, FeeOnTransferToken fot) = _feeOnTransferInputPair();
+        fot.mint(trader, 100e18);
+        uint256 expected = amm.quote(address(fot), WETH, 99e18); // 100e18 arrives as 99e18
+
+        vm.startPrank(trader);
+        fot.approve(address(amm), 100e18);
+        vm.expectEmit(true, true, true, true, address(amm));
+        emit IPropAMM.Swapped(trader, address(fot), WETH, 99e18, expected, trader);
+        uint256 out = amm.swapPull(address(fot), WETH, 100e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(out, expected);
+        assertEq(fot.balanceOf(vault), 99e18);
+    }
+
     /// An instance of its own listing a token that charges 1% per transfer against WETH, its vault
     /// funded and approved in WETH, priced at par with no spread.
     function _feeOnTransferInputPair() internal returns (PropAMM amm, FeeOnTransferToken fot) {

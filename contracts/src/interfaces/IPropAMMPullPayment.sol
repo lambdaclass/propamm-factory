@@ -8,7 +8,8 @@ import {IPropAMM} from "./IPropAMM.sol";
 /// `tokenIn` first.
 interface IPropAMMPullPayment is IPropAMM {
     /// @notice Same as {IPropAMM-swap}, but takes `amountIn` of `tokenIn` from `msg.sender`, which
-    /// must have approved this propAMM for it.
+    /// must have approved this propAMM for it. The swap is priced, and `Swapped.amountIn` logged, at
+    /// the `tokenIn` received, measured as a balance delta: less than `amountIn` for a fee-on-transfer token.
     /// @return amountOut The amount of `tokenOut` received by `recipient`.
     function swapPull(
         address tokenIn,

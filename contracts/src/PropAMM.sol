@@ -282,6 +282,7 @@ contract PropAMM is
 
     /// @inheritdoc IPropAMMPullPayment
     /// @dev Takes `tokenIn` straight from `msg.sender` to the vault, so nothing ever sits on the instance.
+    /// Prices and logs what the vault received, so a fee-on-transfer `tokenIn` is supported.
     function swapPull(
         address tokenIn,
         address tokenOut,
@@ -307,25 +308,29 @@ contract PropAMM is
         require(amountIn != 0, ZeroAmountIn());
         require(recipient != address(0), InvalidRecipient(recipient));
 
+        // One vault per pair, so the account the quote is priced against is the one both legs
+        // move through.
+        (address vault,) = _vaultFor(tokenIn, tokenOut);
+        // Paid to the vault it comes out of, the output would move nothing.
+        require(recipient != vault, InvalidRecipient(recipient));
+
+        // Paid before pricing so a pulled fee-on-transfer `tokenIn` is priced at what the vault
+        // received. Safe because pricing reads the vault's `tokenOut` balance only.
+        if (payer == address(this)) {
+            IERC20(tokenIn).safeTransfer(vault, amountIn);
+        } else {
+            uint256 held = IERC20(tokenIn).balanceOf(vault);
+            IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);
+            amountIn = IERC20(tokenIn).balanceOf(vault) - held;
+        }
+
         uint256 realAmountOut = _quote(tokenIn, tokenOut, amountIn);
         require(realAmountOut != 0, ZeroAmountOut());
         require(realAmountOut >= minAmountOut, InsufficientOutput(minAmountOut, realAmountOut));
 
-        // One vault per pair, so the account the quote was just priced against is the one both
-        // legs move through. `_quote` already proved it is set; this re-read of the same slot is
-        // warm, and cheaper than threading the address out of the pricing function.
-        address vault = pairVaults[_pairKey(tokenIn, tokenOut)];
-        // Paid to the vault it comes out of, the output would move nothing.
-        require(recipient != vault, InvalidRecipient(recipient));
-
         // What `recipient` holds before, so the output is measured, not assumed: a token that
         // charges a fee on transfer delivers less than `realAmountOut`.
         uint256 before = IERC20(tokenOut).balanceOf(recipient);
-        if (payer == address(this)) {
-            IERC20(tokenIn).safeTransfer(vault, amountIn);
-        } else {
-            IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);
-        }
         IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);
         uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;
         require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));
