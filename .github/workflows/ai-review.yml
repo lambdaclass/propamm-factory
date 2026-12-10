@@ -6,8 +6,7 @@ name: AI Review
 # it is on main.
 #
 # Secrets, on the repository or the organization: OPENROUTER_API_KEY (every model but Opus) and
-# ANTHROPIC_API_KEY (Opus). .github/ai-review/threat_model.md, read from the PR's base branch, goes
-# into every reviewer's prompt.
+# ANTHROPIC_API_KEY (Opus).
 
 on:
   issue_comment:
