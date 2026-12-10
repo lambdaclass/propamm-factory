@@ -1,4 +1,4 @@
-.PHONY: deps build test mutants local local-down update-price swap deploy-factory deploy-swapper price-service \
+.PHONY: deps build test mutants local local-down update-price swap deploy-factory deploy-swapper swap-titan price-service \
 	quickstart backoffice-ui cargo-build cargo-test lint e2e mocks downstream install-nix shell default
 
 # Every target runs inside the shell flake.nix defines: foundry, the Rust version in
@@ -315,6 +315,13 @@ deploy-swapper:
 	cd contracts && forge script script/DeploySwapper.s.sol:DeploySwapper \
 		--rpc-url $(DEPLOY_RPC_URL) --private-key "$$PRIVATE_KEY" --broadcast \
 		$(if $(VERIFY),--verify --etherscan-api-key "$$ETHERSCAN_API_KEY")
+
+# A mainnet swap through that swapper, as a bundle to Titan, whose blocks are the ones carrying a
+# PropAMM's quote update ahead of the swap (contracts/script/swap-titan.sh says why). Amounts in
+# base units; signs with PRIVATE_KEY, which also receives the tokens out. BLOCKS defaults to 10.
+#   make swap-titan PROPAMM=0x... TOKEN_IN=0x... TOKEN_OUT=0x... AMOUNT_IN=... MIN_OUT=...
+swap-titan:
+	bash contracts/script/swap-titan.sh $(PROPAMM) $(TOKEN_IN) $(TOKEN_OUT) $(AMOUNT_IN) $(MIN_OUT) $(BLOCKS)
 local-down:
 	-pkill -f '^anvil'
 	@# pkill returns before the old anvil exits; wait for it (bounded at ~5s) so an
