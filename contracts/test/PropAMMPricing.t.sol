@@ -19,6 +19,7 @@ import {
     InvalidRecipient,
     SpreadTooWide,
     StaleOracleData,
+    UnauthorizedPauser,
     UnsupportedPair,
     ZeroAmountIn,
     ZeroAmountOut
@@ -129,6 +130,7 @@ contract PropAMMPricingTest is Test {
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
     address trader = makeAddr("trader");
+    address pauser = makeAddr("pauser");
 
     PropAMM propAmm;
 
@@ -852,8 +854,8 @@ contract PropAMMPricingTest is Test {
     // Pause
     //------------------------------
 
-    /// The owner's kill switch on the taker-facing path: while it is on, quotes revert instead
-    /// of pricing, and the same quote comes back unchanged once it is off.
+    /// The kill switch on the taker-facing path: while it is on, quotes revert instead of
+    /// pricing, and the same quote comes back unchanged once it is off.
     function test_pause_stopsQuotesUntilUnpaused() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6);
@@ -1125,9 +1127,9 @@ contract PropAMMPricingTest is Test {
         assertFalse(propAmm.isActive(USDT, WETH), "still no WETH");
     }
 
-    function test_pause_onlyOwnerCanFlipIt() public {
+    function test_pause_strangersCanNeitherPauseNorUnpause() public {
         vm.prank(trader);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, trader));
+        vm.expectRevert(abi.encodeWithSelector(UnauthorizedPauser.selector, trader));
         propAmm.pause();
         assertFalse(propAmm.paused());
 
@@ -1138,6 +1140,84 @@ contract PropAMMPricingTest is Test {
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, trader));
         propAmm.unpause();
         assertTrue(propAmm.paused(), "a non-owner lifted the pause");
+    }
+
+    function test_pause_aPauserStopsQuotesSwapsAndIsActive() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        vm.prank(owner);
+        propAmm.addPauser(pauser);
+
+        vm.prank(pauser);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
+
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        propAmm.quote(WETH, USDT, 1e18);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        propAmm.swap(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        assertFalse(propAmm.isActive(WETH, USDT));
+    }
+
+    function test_pause_onlyTheOwnerLiftsAPausersPause() public {
+        vm.prank(owner);
+        propAmm.addPauser(pauser);
+        vm.prank(pauser);
+        propAmm.pause();
+
+        vm.prank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, pauser));
+        propAmm.unpause();
+        assertTrue(propAmm.paused(), "the pauser lifted the pause");
+
+        vm.prank(owner);
+        propAmm.unpause();
+        assertFalse(propAmm.paused());
+    }
+
+    function test_pause_theOwnerStillPausesWithAPauserAdded() public {
+        vm.prank(owner);
+        propAmm.addPauser(pauser);
+
+        vm.prank(owner);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
+    }
+
+    function test_pause_eachPauserCanPauseAlone() public {
+        address other = makeAddr("other-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        propAmm.addPauser(other);
+        vm.stopPrank();
+
+        vm.prank(pauser);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
+        vm.prank(owner);
+        propAmm.unpause();
+
+        vm.prank(other);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
+    }
+
+    function test_pause_aRemovedPauserLosesTheRightAndTheOthersKeepIt() public {
+        address other = makeAddr("other-pauser");
+        vm.startPrank(owner);
+        propAmm.addPauser(pauser);
+        propAmm.addPauser(other);
+        propAmm.removePauser(pauser);
+        vm.stopPrank();
+
+        vm.prank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(UnauthorizedPauser.selector, pauser));
+        propAmm.pause();
+        assertFalse(propAmm.paused());
+
+        vm.prank(other);
+        propAmm.pause();
+        assertTrue(propAmm.paused());
     }
 
     //------------------------------

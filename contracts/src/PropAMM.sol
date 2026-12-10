@@ -61,6 +61,12 @@ error InvalidRecipient(address recipient);
 /// `setOracle` naming the registry the instance already reads: nothing would change, and the
 /// event would report a move that did not happen.
 error OracleUnchanged(address oracle);
+/// `pause` called by an account that is neither the owner nor a pauser.
+error UnauthorizedPauser(address account);
+/// `addPauser` for an account that is already a pauser.
+error PauserAlreadyAuthorized(address pauser);
+/// `removePauser` for an account that is not a pauser.
+error PauserNotAuthorized(address pauser);
 
 /// @notice Push payment (see `IPropAMM`) is atomic only inside the caller's transaction: tokens
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
@@ -114,6 +120,8 @@ contract PropAMM is
     event UpdaterAuthorized(address indexed updater, address indexed oracle);
     event UpdaterRevoked(address indexed updater, address indexed oracle);
     event ERC20Withdrawn(address indexed token, address indexed to, uint256 amount);
+    event PauserAdded(address indexed pauser);
+    event PauserRemoved(address indexed pauser);
 
     /// @dev Fixed-point scale the oracle publishes `mid` in. A `mid` of 1e18 means one whole
     /// token0 is worth one whole token1, whatever decimals the two tokens use, so `_quote`
@@ -141,6 +149,9 @@ contract PropAMM is
     /// creation rather than hardcoded, so an instance can be pointed at another registry (see
     /// `setOracle`) without a new implementation.
     IPrioUpdateRegistry public oracle;
+    /// @dev Accounts besides the owner that can `pause`, and nothing else. Not enumerable: the
+    /// `PauserAdded` / `PauserRemoved` logs are the list.
+    mapping(address account => bool) public isPauser;
 
     constructor() {
         _disableInitializers();
@@ -579,14 +590,29 @@ contract PropAMM is
     // Management functions
     //------------------------------
 
-    /// @notice Pauses the contract, preventing swaps from being executed.
-    function pause() external onlyOwner {
+    /// @notice Pauses the contract, preventing swaps from being executed. Owner or any pauser.
+    function pause() external {
+        require(msg.sender == owner() || isPauser[msg.sender], UnauthorizedPauser(msg.sender));
         _pause();
     }
 
     /// @notice Unpauses the contract, allowing swaps to be executed.
     function unpause() external onlyOwner {
         _unpause();
+    }
+
+    /// @notice Lets `pauser` pause the contract.
+    function addPauser(address pauser) external onlyOwner {
+        require(!isPauser[pauser], PauserAlreadyAuthorized(pauser));
+        emit PauserAdded(pauser);
+        isPauser[pauser] = true;
+    }
+
+    /// @notice Revokes `pauser`'s right to pause the contract.
+    function removePauser(address pauser) external onlyOwner {
+        require(isPauser[pauser], PauserNotAuthorized(pauser));
+        emit PauserRemoved(pauser);
+        isPauser[pauser] = false;
     }
 
     /// @notice Adds a token pair, filled from `vault`.
