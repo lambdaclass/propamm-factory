@@ -919,8 +919,10 @@ call the API over HTTPS too, whatever CORS says (a browser blocks mixed content)
 backoffice with a certificate (above), and list the front end's `https://` origin.
 
 **Google sign-in (optional).** Off unless `--backoffice-google-client-id` is given
-(`BACKOFFICE_GOOGLE_CLIENT_ID`). With it, every request needs the Google ID token of an
-allowed account as `Authorization: Bearer <token>`, reads included. Without one the API
+(`BACKOFFICE_GOOGLE_CLIENT_ID`). With it, every API request (everything under `/api` but
+`GET /api/auth`) needs the Google ID token of an allowed account as
+`Authorization: Bearer <token>`, reads included; the page `--backoffice-ui` serves needs
+none. Without one the API
 answers 401; with a token that does not check out, 401 saying why (expired, issued to
 another application, not signed by Google); with a good sign-in by an account that is not let
 in, 403. Who is let in:

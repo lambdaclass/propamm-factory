@@ -9,8 +9,9 @@ port = 5000          # the boot helper connects here with the secrets and the se
 # Outbound tunnels: a loopback address inside, piped to a vsock port on the host (cid 3),
 # where AWS's vsock-proxy dials the real host. One per host the updater connects to: KMS,
 # the RPC node, every builder, every venue a pair reads, Google (for the backoffice's
-# sign-in), CoinGecko if used. The hosts file maps each name to its `listen` address; two hosts on the
-# same port take two loopback addresses.
+# sign-in), CoinGecko if used, and the recorder's database if RECORD_DB_URL is set. The
+# hosts file maps each name to its `listen` address; two hosts on the same port take two
+# loopback addresses.
 [[link.forward]]
 listen = "127.0.0.2:443"     # kms.eu-west-1.amazonaws.com
 cid    = 3
@@ -38,6 +39,13 @@ port   = 8004
 listen = "127.0.0.6:443"     # www.googleapis.com
 cid    = 3
 port   = 8005
+
+# The recorder's Postgres, when RECORD_DB_URL is set (with sslmode=require): its host name,
+# the one its certificate is for, goes in the hosts file too.
+# [[link.forward]]
+# listen = "127.0.0.7:5432"  # db.example.com
+# cid    = 3
+# port   = 8006
 
 # Inbound tunnels: a vsock port on the enclave, piped to an address inside: the backoffice
 # (its `backoffice_addr` in the config) and the metrics scrape (`metrics_addr`).

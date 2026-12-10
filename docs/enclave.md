@@ -95,7 +95,8 @@ quote-updater --config /run/quote-updater/config.toml --enclave /app/enclave.tom
 Part of the image, so the host cannot change it. Holds no secret.
 [`deploy/aws-nitro/enclave.example.toml`](../deploy/aws-nitro/enclave.example.toml) is a
 complete one for AWS Nitro, with a forward for KMS, Binance, an RPC node, a builder and the
-Google host the backoffice's sign-in needs; add one for every other host your config names.
+Google host the backoffice's sign-in needs; add one for every other host your config names,
+the recorder's database (`RECORD_DB_URL`) included.
 
 ```toml
 [link]
@@ -320,6 +321,10 @@ vsock-proxy 8003 eth-mainnet.g.alchemy.com 443
 vsock-proxy 8004 eu.rpc.titanbuilder.xyz 443
 vsock-proxy 8005 www.googleapis.com 443
 ```
+
+The recorder's database takes one as well when `RECORD_DB_URL` is set: a forward, a hosts
+line pointing the database's name at it (the name its certificate is for, since
+`sslmode=require` checks it), and `vsock-proxy 8006 <database host> 5432`.
 
 Every tunnelled connection holds file descriptors inside the enclave; the image's
 entrypoint raises the limit to the hard one, and the enclave holds at most 144 connections

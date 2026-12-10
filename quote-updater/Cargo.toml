@@ -98,7 +98,9 @@ tokio-postgres = { version = "0.7.18", features = ["with-serde_json-1"] }
 # system's certificates (the image's, in an enclave). native-tls itself is already in
 # Cargo.lock through tokio-tungstenite and reqwest; postgres-native-tls is one new entry.
 postgres-native-tls = "0.5"
-native-tls = "0.2"
+# 0.2.18 at least for the HTTPS tests too, whose client side (the websocket preview over
+# wss://, accepting the test certificate) is this crate.
+native-tls = "0.2.18"
 # The venues that have no stream (MEXC's is protobuf-only, CoinGecko is an HTTP API) are
 # polled, and KuCoin hands out its WebSocket URL over HTTP. Already in the tree with
 # default features through ethrex-rpc's EthClient, so this adds no package to Cargo.lock.
@@ -111,12 +113,11 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 
 # Running inside an enclave (enclave/): the config is sealed with AES-256-GCM before it
-# leaves the process, frames on the link are length-prefixed JSON with base64 fields, and
-# the KMS release hashes with SHA-256. All already in Cargo.lock. The backoffice's HTTPS and
-# Google sign-in inside an enclave are the same as outside one: tls.rs and auth.rs.
+# leaves the process, and frames on the link are length-prefixed JSON with base64 fields.
+# Both already in Cargo.lock. The backoffice's HTTPS and Google sign-in inside an enclave are
+# the same as outside one: tls.rs and auth.rs.
 aes-gcm = "0.10"
 base64 = "0.22"
-sha2 = "0.10"
 
 # The `aws-nitro-kms` release of the secrets (enclave/aws_nitro.rs): the attestation
 # document from the Nitro Security Module, KMS Decrypt with it, and the CMS envelope KMS
@@ -159,13 +160,11 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 const-oid = { version = "0.9", features = ["db"] }
 spki = "0.7"
 rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
 cms = "0.2"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 der = { version = "0.7", features = ["alloc"] }
-# The client side of the HTTPS tests: the websocket preview over wss://, accepting the
-# test certificate. Already compiled in through reqwest and tokio-tungstenite.
-native-tls = "0.2.18"
 # Only for tokio's paused clock (`#[tokio::test(start_paused = true)]`), which lets a
 # waited duration (a restart backoff, quoting.rs's shutdown bound) be asserted without
 # waiting it out. test-util = ["rt", "sync", "time"], all already enabled, so this adds

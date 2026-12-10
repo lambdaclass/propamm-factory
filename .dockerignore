@@ -1,5 +1,5 @@
-# The updater images build a Rust crate (deploy/Dockerfile), and the enclave's the backoffice
-# UI's sources too (deploy/aws-nitro/Dockerfile); nothing else goes in.
+# The updater images build a Rust crate (deploy/Dockerfile), and the enclave image builds the
+# backoffice UI's sources too (deploy/aws-nitro/Dockerfile); nothing else goes in.
 .git
 .local
 target

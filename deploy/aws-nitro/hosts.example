@@ -5,3 +5,4 @@
 127.0.0.4 eth-mainnet.g.alchemy.com
 127.0.0.5 eu.rpc.titanbuilder.xyz
 127.0.0.6 www.googleapis.com
+# 127.0.0.7 db.example.com    # the recorder's Postgres, if RECORD_DB_URL is set

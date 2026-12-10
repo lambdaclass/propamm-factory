@@ -1113,14 +1113,14 @@ mod tests {
         assert!(err.contains("--mode builder"), "{err}");
     }
 
-    /// Inside an enclave the page is reachable by the host; without the login the enclave
-    /// file sets up it would be the open one.
+    /// Inside an enclave the backoffice is reachable by the host; without the HTTPS and
+    /// sign-in the enclave file sets up it would be the open one.
     #[test]
     fn an_open_backoffice_inside_an_enclave_is_refused() {
         refuse_open_backoffice_in_enclave(None, false).expect("no page, nothing to protect");
         let addr = Some("127.0.0.1:8088".parse().unwrap());
         refuse_open_backoffice_in_enclave(addr, true)
-            .expect("with [backoffice] it is served behind the login");
+            .expect("with [backoffice] it is served behind the sign-in");
         let err = format!(
             "{:#}",
             refuse_open_backoffice_in_enclave(addr, false).unwrap_err()
