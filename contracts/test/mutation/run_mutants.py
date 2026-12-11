@@ -130,21 +130,57 @@ MUTANTS = [
             f"{I8}require(recipient != address(0) && recipient != address(this), InvalidRecipient(recipient));\n",
         ),
     ),
-    ("swap: runs while paused", PROPAMM, ("override nonReentrant whenNotPaused returns", "override nonReentrant returns")),
-    ("swap: can be re-entered", PROPAMM, ("override nonReentrant whenNotPaused returns", "override whenNotPaused returns")),
+    (
+        "swap: runs while paused",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}bool retail = _spendAttestation();",
+            f"override nonReentrant returns (uint256 amountOut) {{\n"
+            f"{I8}bool retail = _spendAttestation();",
+        ),
+    ),
+    (
+        "swap: can be re-entered",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}bool retail = _spendAttestation();",
+            f"override whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}bool retail = _spendAttestation();",
+        ),
+    ),
+    (
+        "swapPull: runs while paused",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
+            f"override nonReentrant returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
+        ),
+    ),
+    (
+        "swapPull: can be re-entered",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
+            f"override whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
+        ),
+    ),
     (
         "swap: logs Swapped before delivering",
         PROPAMM,
         (
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
-            f"{I8}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, delivered, recipient);\n",
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, realAmountOut, recipient);\n"
-            f"{I8}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n",
@@ -297,12 +333,12 @@ MUTANTS = [
     (
         "retail: a swap with an attestation behind it fills at delta",
         PROPAMM,
-        ("recipient, deadline, retail);", "recipient, deadline, false);"),
+        ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), false);"),
     ),
     (
         "retail: every swap fills at the retail delta",
         PROPAMM,
-        ("recipient, deadline, retail);", "recipient, deadline, true);"),
+        ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), true);"),
     ),
     (
         "retail: quote prices a retail swap at delta",

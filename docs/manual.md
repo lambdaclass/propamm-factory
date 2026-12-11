@@ -450,7 +450,7 @@ by a key the PropAMM does not list, or has already been used.
 
 `swap`, `quote` and `quoteFillable` are the only entry points, and `IPropAMM` is unchanged:
 called by anyone but a listed Facilitator they answer at `delta` as before, for one more
-storage read.
+storage read. `swapPull` is never retail flow, whoever calls it.
 
 The retail delta rides in the update the pair already sends, in its first slot, and adds no
 storage write. The PropAMM has to be one that prices retail flow: `--check` and startup ask

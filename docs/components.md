@@ -82,6 +82,8 @@ the retail delta when the signer is one of its retail signers (`addRetailSigner`
 published spread, and `IPropAMM` is unchanged. See [Retail flow](retail-flow.md) for the
 design and "Retail flow" in [the manual](manual.md) for the settings.
 
+Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
+
 Sources and tests are in [`contracts/`](../contracts/). `make test` runs the tests, and
 `make mutants` checks the tests themselves: it plants one bug at a time in the contracts and
 fails if any of them goes unnoticed.

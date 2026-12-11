@@ -25,6 +25,7 @@ import {
     ZeroAmountOut
 } from "../src/PropAMM.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
+import {IPropAMMPullPayment} from "../src/interfaces/IPropAMMPullPayment.sol";
 import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {FeeOnTransferToken} from "./mocks/FeeOnTransferToken.sol";
@@ -676,6 +677,157 @@ contract PropAMMPricingTest is Test {
     }
 
     //------------------------------
+    // swapPull
+    //------------------------------
+
+    /// The input goes from the caller straight to the vault, never through the instance.
+    function test_swapPull_transfersFromTheCallerToTheVault() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+        uint256 expected = propAmm.quote(WETH, USDT, 1e18);
+        uint256 wethOnInstance = MockToken(WETH).balanceOf(address(propAmm));
+        uint256 usdtOnInstance = MockToken(USDT).balanceOf(address(propAmm));
+
+        vm.startPrank(trader);
+        // swapPull pulls from the caller, so the trader approves the instance first.
+        MockToken(WETH).approve(address(propAmm), 1e18);
+        vm.expectEmit(true, true, true, true, address(propAmm));
+        emit IPropAMM.Swapped(trader, WETH, USDT, 1e18, expected, trader);
+        uint256 amountOut = propAmm.swapPull(WETH, USDT, 1e18, expected, trader, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(amountOut, expected);
+        assertEq(MockToken(USDT).balanceOf(trader), expected);
+        assertEq(MockToken(WETH).balanceOf(trader), 0);
+        assertEq(MockToken(WETH).balanceOf(vault), 1e18);
+        assertEq(MockToken(WETH).balanceOf(address(propAmm)), wethOnInstance);
+        assertEq(MockToken(USDT).balanceOf(address(propAmm)), usdtOnInstance);
+    }
+
+    /// Both payment modes settle identically: same output, same vault balances. Only where the
+    /// input comes from differs.
+    function testFuzz_swapPull_settlesLikeSwap(uint256 amountIn) public {
+        amountIn = bound(amountIn, 1e12, 100e18);
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, amountIn);
+        uint256 snapshot = vm.snapshotState();
+
+        vm.startPrank(trader);
+        MockToken(WETH).transfer(address(propAmm), amountIn);
+        uint256 pushOut = propAmm.swap(WETH, USDT, amountIn, 0, trader, block.timestamp);
+        vm.stopPrank();
+        uint256 pushVaultWeth = MockToken(WETH).balanceOf(vault);
+        uint256 pushVaultUsdt = MockToken(USDT).balanceOf(vault);
+
+        vm.revertToState(snapshot);
+
+        vm.startPrank(trader);
+        MockToken(WETH).approve(address(propAmm), amountIn);
+        uint256 pullOut = propAmm.swapPull(WETH, USDT, amountIn, 0, trader, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(pullOut, pushOut);
+        assertEq(MockToken(WETH).balanceOf(vault), pushVaultWeth);
+        assertEq(MockToken(USDT).balanceOf(vault), pushVaultUsdt);
+    }
+
+    function test_swapPull_revertsOnInsufficientAllowance() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+
+        vm.startPrank(trader);
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, address(propAmm), 0, 1e18)
+        );
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+
+        MockToken(WETH).approve(address(propAmm), 0.5e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, address(propAmm), 0.5e18, 1e18)
+        );
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+    }
+
+    function test_swapPull_revertsWhenTheCallerLacksTheBalance() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+
+        vm.startPrank(trader);
+        MockToken(WETH).approve(address(propAmm), 2e18);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, trader, 1e18, 2e18));
+        propAmm.swapPull(WETH, USDT, 2e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+    }
+
+    /// Unlike `swap`, a stray balance on the instance is never spent, not even when the caller has
+    /// no allowance.
+    function test_swapPull_leavesAStrayBalanceAlone() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+        MockToken(WETH).mint(address(propAmm), 1e18);
+        uint256 usdtOnInstance = MockToken(USDT).balanceOf(address(propAmm));
+
+        vm.startPrank(trader);
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, address(propAmm), 0, 1e18)
+        );
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        assertEq(MockToken(WETH).balanceOf(address(propAmm)), 1e18);
+
+        MockToken(WETH).approve(address(propAmm), 1e18);
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(MockToken(WETH).balanceOf(trader), 0);
+        assertEq(MockToken(WETH).balanceOf(address(propAmm)), 1e18);
+        assertEq(MockToken(USDT).balanceOf(address(propAmm)), usdtOnInstance);
+        assertEq(MockToken(WETH).balanceOf(vault), 1e18);
+    }
+
+    function test_supportsInterface_advertisesThePullExtension() public view {
+        assertTrue(propAmm.supportsInterface(type(IPropAMMPullPayment).interfaceId));
+        assertTrue(propAmm.supportsInterface(type(IPropAMM).interfaceId));
+    }
+
+    function test_swapPull_isStoppedByAPause() public {
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+        vm.prank(owner);
+        propAmm.pause();
+
+        vm.startPrank(trader);
+        MockToken(WETH).approve(address(propAmm), 1e18);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+    }
+
+    function test_swapPull_cannotBeReenteredFromATokenTransfer() public {
+        vm.etch(WETH, address(new ReentrantToken()).code);
+        _setPrice(1600e18, 5e14);
+        _fundVault(USDT, 1_600_000e6);
+        MockToken(WETH).mint(trader, 1e18);
+        ReentrantToken(WETH)
+            .arm(
+                address(propAmm),
+                abi.encodeCall(IPropAMMPullPayment.swapPull, (WETH, USDT, 1e18, 0, trader, block.timestamp))
+            );
+
+        vm.startPrank(trader);
+        MockToken(WETH).approve(address(propAmm), 1e18);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        propAmm.swapPull(WETH, USDT, 1e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+    }
+
+    //------------------------------
     // Oracle
     //------------------------------
 
@@ -1151,6 +1303,24 @@ contract PropAMMPricingTest is Test {
         uint256 out = amm.swap(address(fot), WETH, 100e18, 0, trader, block.timestamp);
         assertGt(out, 99e18, "the vault sold about 100 WETH at par");
         assertEq(fot.balanceOf(vault), 99e18, "and received amountIn less the 1% fee");
+    }
+
+    /// swapPull prices and logs what the vault received, so the taker pays a fee-on-transfer
+    /// tokenIn's fee, not the vault.
+    function test_swapPull_feeOnTransferTokenInIsPricedAtWhatTheVaultReceived() public {
+        (PropAMM amm, FeeOnTransferToken fot) = _feeOnTransferInputPair();
+        fot.mint(trader, 100e18);
+        uint256 expected = amm.quote(address(fot), WETH, 99e18); // 100e18 arrives as 99e18
+
+        vm.startPrank(trader);
+        fot.approve(address(amm), 100e18);
+        vm.expectEmit(true, true, true, true, address(amm));
+        emit IPropAMM.Swapped(trader, address(fot), WETH, 99e18, expected, trader);
+        uint256 out = amm.swapPull(address(fot), WETH, 100e18, 0, trader, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(out, expected);
+        assertEq(fot.balanceOf(vault), 99e18);
     }
 
     /// An instance of its own listing a token that charges 1% per transfer against WETH, its vault
