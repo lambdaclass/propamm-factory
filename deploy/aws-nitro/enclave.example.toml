@@ -47,6 +47,54 @@ port   = 8005
 # cid    = 3
 # port   = 8006
 
+# The backoffice's lookup (GET /api/lookup) asks each exchange's REST API for its markets,
+# whatever the pairs read. Without these an exchange shows as unreachable there, and its
+# symbols are typed by hand. One forward each, and a line each in the hosts file:
+# [[link.forward]]
+# listen = "127.0.0.8:443"    # api.binance.com
+# cid    = 3
+# port   = 8007
+#
+# [[link.forward]]
+# listen = "127.0.0.9:443"    # api.exchange.coinbase.com
+# cid    = 3
+# port   = 8008
+#
+# [[link.forward]]
+# listen = "127.0.0.10:443"   # api.kraken.com
+# cid    = 3
+# port   = 8009
+#
+# [[link.forward]]
+# listen = "127.0.0.11:443"   # www.okx.com
+# cid    = 3
+# port   = 8010
+#
+# [[link.forward]]
+# listen = "127.0.0.12:443"   # api.bybit.com
+# cid    = 3
+# port   = 8011
+#
+# [[link.forward]]
+# listen = "127.0.0.13:443"   # api.kucoin.com
+# cid    = 3
+# port   = 8012
+#
+# [[link.forward]]
+# listen = "127.0.0.14:443"   # api.bitget.com
+# cid    = 3
+# port   = 8013
+#
+# [[link.forward]]
+# listen = "127.0.0.15:443"   # api.gateio.ws
+# cid    = 3
+# port   = 8014
+#
+# [[link.forward]]
+# listen = "127.0.0.16:443"   # api.mexc.com
+# cid    = 3
+# port   = 8015
+
 # Inbound tunnels: a vsock port on the enclave, piped to an address inside: the backoffice
 # (its `backoffice_addr` in the config) and the metrics scrape (`metrics_addr`).
 [[link.accept]]

@@ -347,6 +347,15 @@ The recorder's database takes one as well when `RECORD_DB_URL` is set: a forward
 line pointing the database's name at it (the name its certificate is for, since
 `sslmode=require` checks it), and `vsock-proxy 8006 <database host> 5432`.
 
+So does each exchange the backoffice's lookup (`GET /api/lookup`) asks for its markets:
+the REST APIs of Binance, Coinbase, Kraken, OKX, Bybit, KuCoin, Bitget, Gate and MEXC
+(`api.binance.com`, `api.exchange.coinbase.com`, `api.kraken.com`, `www.okx.com`,
+`api.bybit.com`, `api.kucoin.com`, `api.bitget.com`, `api.gateio.ws`, `api.mexc.com`, all
+on 443), whatever the pairs read. Without a forward and a hosts line, an exchange answers
+the lookup as unreachable and its symbols are typed by hand; the example enclave file and
+hosts file carry them commented out. A venue's live price in the backoffice's preview comes
+from its stream endpoint, which needs a forward too.
+
 Every tunnelled connection holds file descriptors inside the enclave; the image's
 entrypoint raises the limit to the hard one, and the enclave holds at most 144 connections
 at once on each inbound tunnel, the backoffice's included; past that they wait on the host.
