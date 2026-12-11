@@ -21,11 +21,11 @@ What that buys, against someone with root on the host:
   checked inside on every API request. Its page is served from inside too, so the host
   cannot hand an operator a page that acts for them. A `backoffice_addr` without one is
   refused at startup.
-- **The price streams cannot be replaced.** Every connection to a venue, a builder, the RPC
-  node or the key service is TLS opened from inside and verified against the certificates
-  in the image; the host only copies encrypted bytes. A plain `http://` or `ws://` endpoint
-  is refused inside an enclave: at startup, and when the backoffice or a reload would add
-  one.
+- **The price streams cannot be forged or changed.** Every connection to a venue, a
+  builder, the RPC node or the key service is TLS opened from inside and verified against
+  the certificates in the image; the host only copies encrypted bytes. A plain `http://` or
+  `ws://` endpoint is refused inside an enclave: at startup, and when the backoffice or a
+  reload would add one. The host can still delay them (below).
 - **The recorder's rows and its password stay between the run and the database.** Its
   connection to Postgres is TLS opened from inside too, checked the same way against the
   database's host name: `RECORD_DB_URL` must end in `sslmode=require`, and one that does
@@ -45,6 +45,19 @@ What the host can still do:
   from a pauser (see [production.md](production.md), "Add pausers"), or the owner's
   `removeUpdater` or `removePair`. After any restart of the enclave, check the halts on the
   backoffice.
+- Delay any connection it carries, while it watches the market itself. A venue's price is
+  fresh while its frames keep arriving, and the run stamps each one on arrival: the host can
+  hold a stream back for up to 30 seconds while the run goes on quoting the last price, or
+  keep it running steadily behind, and trade against a quote it knows is stale. Only
+  `max_source_lag_ms` sees a stream running behind, and only on a venue that stamps its
+  frames with the exchange's time, which Binance's and MEXC's do not (see the
+  [manual](manual.md), "Late venues"); nothing sees a stream held for less than 30 seconds.
+  Inside an enclave, give every pair venues that stamp their frames, with
+  `max_source_lag_ms` set, and `min_sources` of 2 or more, so a pair whose venues the host
+  delays falls silent rather than quoting on Binance alone; and keep the spread wide enough
+  for what the market moves in that time. The host can also hold back the newer quotes and
+  withdrawals the run sends a builder, which leaves the slot's earlier quote standing for
+  the rest of that slot.
 - Read the log lines and the metrics. They say which pairs run and what they publish, and
   who changed what through the backoffice.
 - Withhold the recorder's rows, by cutting its connection: the dashboards it feeds go
