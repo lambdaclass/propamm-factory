@@ -129,6 +129,102 @@ pub fn render_raw(config: &RawConfig) -> Result<String> {
     Ok(format!("{WRITTEN_HEADER}\n{body}"))
 }
 
+/// Whether a committed config was handed to wherever it is kept between runs ([`persist`]).
+/// Outside an enclave the file is all there is, so it always was. Inside one the host keeps
+/// the sealed copy the next boot starts from, and a config it could not be handed (the link
+/// is down) is applied but lasts only until the restart.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Persisted {
+    /// The file is the only copy (outside an enclave), or, inside one, the sealed config
+    /// was handed to the link to the host while the link was up. The host does not
+    /// acknowledge it: a save made just before the link fails, or while the host has stopped
+    /// reading, can still be lost (docs/enclave.md, "How a run boots").
+    Yes,
+    /// Written and applied here, but not handed to the host.
+    NotToTheHost,
+}
+
+/// What an operator is told after a change [`Persisted::NotToTheHost`]: it stands, and will
+/// not survive a restart.
+pub const NOT_PERSISTED: &str = "Applied, but NOT persisted to the host: the link to the host \
+                                 is down, so this change will be lost at the next restart of \
+                                 the enclave.";
+
+/// Hands the config at `path`, as it now is, to wherever it is kept between runs: nothing to
+/// do outside an enclave, where the file is that place; inside one, sealed to the host
+/// ([`crate::enclave::Host::config_written`]). Called once a change is committed (a halt, or
+/// a change the service accepted, in whole or in part), never for a candidate the service
+/// may still refuse or for a file put back, so the host only ever holds configs that ran.
+/// Never a refusal: a change has to take effect even with the host gone.
+pub(crate) fn persist(path: &Path) -> Persisted {
+    #[cfg(test)]
+    if let Some(persisted) = test_host::persist(path) {
+        return persisted;
+    }
+    match crate::enclave::host() {
+        Some(host) if !host.config_written(path) => Persisted::NotToTheHost,
+        _ => Persisted::Yes,
+    }
+}
+
+/// A stand-in for the host, for the tests of what a change answers inside an enclave: no test
+/// process can raise [`crate::enclave::active`]. Keyed by the config's path, so tests running
+/// side by side each have their own.
+#[cfg(test)]
+pub(crate) mod test_host {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    use super::Persisted;
+
+    struct Host {
+        up: bool,
+        handed: Vec<Vec<u8>>,
+    }
+
+    static HOSTS: Mutex<BTreeMap<PathBuf, Host>> = Mutex::new(BTreeMap::new());
+
+    /// Puts a host behind `path`, its link up or down.
+    pub(crate) fn attach(path: &Path, up: bool) {
+        HOSTS.lock().unwrap().insert(
+            path.to_owned(),
+            Host {
+                up,
+                handed: Vec::new(),
+            },
+        );
+    }
+
+    /// Every config the host behind `path` was handed, in order.
+    pub(crate) fn handed(path: &Path) -> Vec<Vec<u8>> {
+        HOSTS.lock().unwrap()[path].handed.clone()
+    }
+
+    pub(super) fn persist(path: &Path) -> Option<Persisted> {
+        let mut hosts = HOSTS.lock().unwrap();
+        let host = hosts.get_mut(path)?;
+        if !host.up {
+            return Some(Persisted::NotToTheHost);
+        }
+        host.handed.push(std::fs::read(path).unwrap());
+        Some(Persisted::Yes)
+    }
+}
+
+impl Persisted {
+    /// [`NOT_PERSISTED`], when there is something to warn of.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Persisted::Yes => None,
+            Persisted::NotToTheHost => Some(NOT_PERSISTED),
+        }
+    }
+}
+
 /// Write-then-rename into the same directory, so a reload racing this sees the whole old
 /// file or the whole new one. 0600 throughout: it holds the builder API keys.
 pub fn write_raw_atomically(path: &Path, config: &RawConfig) -> Result<()> {
@@ -137,12 +233,13 @@ pub fn write_raw_atomically(path: &Path, config: &RawConfig) -> Result<()> {
     // A round-trip failure here would leave a file the loader cannot read. Cheap to catch
     // now, expensive at the next reload.
     parse_file_settings(&rendered).wrap_err("the rendered config does not parse back")?;
-
     write_bytes_atomically(path, rendered.as_bytes())
 }
 
 /// [`write_raw_atomically`] for bytes already rendered: how a rejected change puts back the
-/// file it replaced, exactly as it was.
+/// file it replaced, exactly as it was. Every config write goes through here: a temporary
+/// file and a rename, readable by this process only. The file only: handing it to the host,
+/// inside an enclave, is [`persist`]'s, once what was written is committed.
 pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
@@ -170,6 +267,15 @@ pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()
             .wrap_err_with(|| format!("failed to flush {}", tmp.display()))?;
     }
+    // On the temporary file, before the rename, which keeps it: a leftover one from an
+    // earlier run is reopened with its own mode, and a chmod after the rename could fail
+    // with the file already replaced, breaking the promise above.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .wrap_err_with(|| format!("failed to chmod 600 {}", tmp.display()))?;
+    }
     fs::rename(&tmp, path).wrap_err_with(|| {
         format!(
             "failed to replace {} with {}",
@@ -177,12 +283,6 @@ pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
             tmp.display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .wrap_err_with(|| format!("failed to chmod 600 {}", path.display()))?;
-    }
     Ok(())
 }
 
@@ -194,8 +294,39 @@ pub fn parse_file_settings(toml_text: &str) -> Result<FileSettings> {
         #[serde(default)]
         settings: FileSettings,
     }
-    let probe: Probe = toml::from_str(toml_text).wrap_err("could not parse TOML")?;
+    let probe: Probe = toml::from_str(toml_text)
+        .map_err(|err| eyre!("could not parse TOML: {}", toml_error_text(&err, toml_text)))?;
     Ok(probe.settings)
+}
+
+/// A TOML parse error as text. toml's own quotes the line of the source the error is on,
+/// which is what an operator wants on their own terminal; inside an enclave the text goes to
+/// the host, and that line can be a builder's `api_key`, so there it is cut to where the
+/// error is and what it says.
+pub fn toml_error_text(err: &toml::de::Error, toml_text: &str) -> String {
+    describe_toml_error(err, toml_text, !crate::enclave::active())
+}
+
+/// [`toml_error_text`], with whether to quote the source given: what the tests drive.
+fn describe_toml_error(err: &toml::de::Error, toml_text: &str, quote_source: bool) -> String {
+    if quote_source {
+        return err.to_string();
+    }
+    let message = err.message().trim_end();
+    match err.span() {
+        Some(span) => {
+            let before = toml_text.get(..span.start).unwrap_or(toml_text);
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit_once('\n')
+                .map_or(before, |(_, last)| last)
+                .chars()
+                .count()
+                + 1;
+            format!("at line {line}, column {column}: {message}")
+        }
+        None => message.to_owned(),
+    }
 }
 
 /// One `[[pairs]]` stanza, as written. See `RawConfig` for why this is serializable.
@@ -1038,7 +1169,7 @@ pub fn parse_raw(toml_text: &str) -> Result<RawConfig> {
         // The pricing keys that used to sit on the pair itself now live in its
         // `[pairs.pricing]` stanza; say so, since serde's "unknown field" names the key
         // and nothing else.
-        let text = err.to_string();
+        let text = toml_error_text(&err, toml_text);
         let moved = [
             "mid",
             "delta",
@@ -1300,11 +1431,12 @@ impl ResolvedPair {
     }
 }
 
-/// Reads the process environment. Passed as `lookup` in production; tests inject their
-/// own closure instead, since `std::env::set_var` is unsafe in edition 2024 and process
-/// env is shared across test threads.
+/// Reads a secret by name: the secrets an enclave was handed, else the process
+/// environment (`secrets.rs`). Passed as `lookup` in production; tests inject their own
+/// closure instead, since `std::env::set_var` is unsafe in edition 2024 and process env is
+/// shared across test threads.
 pub fn env_lookup(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    crate::secrets::lookup(name)
 }
 
 /// Where a run reads updater keys from: [`env_lookup`] in production, a closure in tests,
@@ -1322,7 +1454,7 @@ pub fn resolve_keys<F: Fn(&str) -> Option<String>>(
         .iter()
         .map(|pair| {
             let name = &pair.key_env;
-            let raw = lookup(name).ok_or_else(|| eyre!("{name} is not set in the environment"))?;
+            let raw = lookup(name).ok_or_else(|| eyre!("{name} is not set"))?;
             let secret: SecretKey = raw
                 .strip_prefix("0x")
                 .unwrap_or(&raw)
@@ -1455,7 +1587,8 @@ impl BuildersConfig {
     /// Parses and validates TOML text. Split from `load` so every validation rule is
     /// testable without touching the filesystem.
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).wrap_err("failed to parse TOML")?;
+        let config: Self = toml::from_str(text)
+            .map_err(|err| eyre!("failed to parse TOML: {}", toml_error_text(&err, text)))?;
         ensure!(
             !config.builders.is_empty(),
             "expected at least one [[builder]] entry; builder mode has nothing to quote to \
@@ -1468,8 +1601,14 @@ impl BuildersConfig {
 }
 
 /// Shape only, and deliberately not "there is at least one": whether an empty list is
-/// fatal depends on the mode, which the file does not know.
+/// fatal depends on the mode, which the file does not know. Inside an enclave a builder
+/// must be `wss://` as well: startup, a reload and the backoffice's add all come through
+/// here, so a plaintext builder is refused before it is connected, not at the next start.
 pub fn validate_builders(builders: &[BuilderConfig]) -> Result<()> {
+    validate_builders_in(builders, crate::enclave::active())
+}
+
+fn validate_builders_in(builders: &[BuilderConfig], enclave: bool) -> Result<()> {
     let mut seen = HashSet::new();
     for builder in builders {
         ensure!(
@@ -1492,6 +1631,12 @@ pub fn validate_builders(builders: &[BuilderConfig]) -> Result<()> {
              the scheme must be ws or wss",
             builder.name,
             url.scheme(),
+        );
+        ensure!(
+            !enclave || url.scheme() == "wss",
+            "builder {:?} has a ws:// endpoint; inside an enclave the host carries every \
+             connection, and would read its api_key and its updates: use wss://",
+            builder.name,
         );
         ensure!(
             !builder.api_key.is_empty(),
@@ -2359,6 +2504,49 @@ disable_cross_region = false
         assert!(err.contains("requote_millis"), "{err}");
     }
 
+    /// Inside an enclave a parse error goes to the host, which must not read the config's
+    /// secrets: the line it is on is not quoted, only where it is. A builder's `api_key` with
+    /// its closing quote missing, misspelled, or given twice each put the key on that line.
+    #[test]
+    fn a_parse_error_unquoted_names_the_place_and_not_the_line() {
+        const KEY: &str = "tb_live_9f8e7d6c5b4a3210";
+        let builder = |line: &str| {
+            format!(
+                "{}\n[[builder]]\nname = \"titan\"\nendpoint = \"wss://eu.rpc.titanbuilder.xyz\"\n{line}\n",
+                three_pair_toml()
+            )
+        };
+        for (line, says) in [
+            (format!("api_key = \"{KEY}"), "invalid basic string"),
+            (format!("apikey = \"{KEY}\""), "unknown field `apikey`"),
+            (
+                format!("api_key = \"{KEY}\"\napi_key = \"{KEY}\""),
+                "duplicate key",
+            ),
+        ] {
+            let text = builder(&line);
+            let err = toml::from_str::<RawConfig>(&text).unwrap_err();
+            let quoted = describe_toml_error(&err, &text, true);
+            assert!(quoted.contains(KEY), "toml quotes the line: {quoted}");
+            let cut = describe_toml_error(&err, &text, false);
+            assert!(!cut.contains(KEY), "{cut}");
+            assert!(cut.contains(says), "{cut}");
+            let at = text.lines().position(|l| l.contains(KEY)).unwrap()
+                + 1
+                + usize::from(says == "duplicate key");
+            assert!(cut.starts_with(&format!("at line {at}, column ")), "{cut}");
+        }
+    }
+
+    /// The hint for a pricing key that moved still reads the message once the line is cut.
+    #[test]
+    fn the_moved_pricing_key_hint_survives_the_cut() {
+        let text = "[[pairs]]\nmid = \"1\"\n";
+        let err = toml::from_str::<RawConfig>(text).unwrap_err();
+        let cut = describe_toml_error(&err, text, false);
+        assert!(cut.contains("unknown field `mid`"), "{cut}");
+    }
+
     /// Builders live in the same file as the pairs now. The shape rules that used to run
     /// over `builders.toml` have to run over this list too, or a typo in the merged file
     /// reaches a connect attempt instead of failing at load.
@@ -2389,6 +2577,25 @@ disable_cross_region = false
             let err = parse_err(&text, 18);
             assert!(err.contains(expected), "{case}: {err}");
         }
+    }
+
+    /// Inside an enclave the host carries the connection, so a plaintext builder would hand
+    /// it the api_key: refused wherever a list is checked, not just at startup.
+    #[test]
+    fn inside_an_enclave_a_builder_must_be_wss() {
+        let builder = |endpoint: &str| BuilderConfig {
+            name: "b".into(),
+            endpoint: endpoint.into(),
+            api_key: "k".into(),
+            disable_cross_region: None,
+        };
+        validate_builders_in(&[builder("ws://127.0.0.1:9000/ws")], false)
+            .expect("outside an enclave a local ws:// builder is fine");
+        validate_builders_in(&[builder("wss://eu.example/ws")], true).unwrap();
+        let err = validate_builders_in(&[builder("ws://eu.example:443/ws")], true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("use wss://"), "{err}");
     }
 
     /// Node mode has no builders and must not be forced to declare any: whether an empty

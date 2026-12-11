@@ -104,7 +104,7 @@ impl Tls {
 /// defaults, ring for the crypto (named, so a binary that also enables another provider
 /// cannot make this ambiguous), no client certificates, and HTTP/1.1 only, the protocol
 /// the backoffice's websocket upgrade runs over.
-fn server_config(cert: &Path, key: &Path) -> Result<ServerConfig> {
+pub(crate) fn server_config(cert: &Path, key: &Path) -> Result<ServerConfig> {
     let cert_pem = std::fs::read(cert)
         .wrap_err_with(|| format!("could not read the TLS certificate {}", cert.display()))?;
     let chain = CertificateDer::pem_slice_iter(&cert_pem)

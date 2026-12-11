@@ -1,0 +1,18 @@
+# Appended to /etc/hosts inside the enclave: every host the updater connects to, pointed at
+# the loopback address its [[link.forward]] listens on in enclave.toml.
+127.0.0.2 kms.eu-west-1.amazonaws.com
+127.0.0.3 stream.binance.com
+127.0.0.4 eth-mainnet.g.alchemy.com
+127.0.0.5 eu.rpc.titanbuilder.xyz
+127.0.0.6 www.googleapis.com
+# 127.0.0.7 db.example.com    # the recorder's Postgres, if RECORD_DB_URL is set
+# The backoffice's lookup, if its forwards are in enclave.toml:
+# 127.0.0.8 api.binance.com
+# 127.0.0.9 api.exchange.coinbase.com
+# 127.0.0.10 api.kraken.com
+# 127.0.0.11 www.okx.com
+# 127.0.0.12 api.bybit.com
+# 127.0.0.13 api.kucoin.com
+# 127.0.0.14 api.bitget.com
+# 127.0.0.15 api.gateio.ws
+# 127.0.0.16 api.mexc.com
