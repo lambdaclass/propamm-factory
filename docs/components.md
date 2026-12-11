@@ -71,6 +71,8 @@ reads every capacity before any leg fills, so two instances it lists must not fi
 output token from the same vault: when one instance replaces another, take the old one off the
 router's venue list first.
 
+Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
+
 Sources and tests are in [`contracts/`](../contracts/). `make test` runs the tests, and
 `make mutants` checks the tests themselves: it plants one bug at a time in the contracts and
 fails if any of them goes unnoticed.

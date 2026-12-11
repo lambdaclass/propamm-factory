@@ -126,21 +126,57 @@ MUTANTS = [
             f"{I8}require(recipient != address(0) && recipient != address(this), InvalidRecipient(recipient));\n",
         ),
     ),
-    ("swap: runs while paused", PROPAMM, ("override nonReentrant whenNotPaused returns", "override nonReentrant returns")),
-    ("swap: can be re-entered", PROPAMM, ("override nonReentrant whenNotPaused returns", "override whenNotPaused returns")),
+    (
+        "swap: runs while paused",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"override nonReentrant returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+        ),
+    ),
+    (
+        "swap: can be re-entered",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"override whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+        ),
+    ),
+    (
+        "swapPull: runs while paused",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"override nonReentrant returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+        ),
+    ),
+    (
+        "swapPull: can be re-entered",
+        PROPAMM,
+        (
+            f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"override whenNotPaused returns (uint256 amountOut) {{\n"
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+        ),
+    ),
     (
         "swap: logs Swapped before delivering",
         PROPAMM,
         (
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
-            f"{I8}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, delivered, recipient);\n",
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, realAmountOut, recipient);\n"
-            f"{I8}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n",
