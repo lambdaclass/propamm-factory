@@ -294,8 +294,39 @@ pub fn parse_file_settings(toml_text: &str) -> Result<FileSettings> {
         #[serde(default)]
         settings: FileSettings,
     }
-    let probe: Probe = toml::from_str(toml_text).wrap_err("could not parse TOML")?;
+    let probe: Probe = toml::from_str(toml_text)
+        .map_err(|err| eyre!("could not parse TOML: {}", toml_error_text(&err, toml_text)))?;
     Ok(probe.settings)
+}
+
+/// A TOML parse error as text. toml's own quotes the line of the source the error is on,
+/// which is what an operator wants on their own terminal; inside an enclave the text goes to
+/// the host, and that line can be a builder's `api_key`, so there it is cut to where the
+/// error is and what it says.
+pub fn toml_error_text(err: &toml::de::Error, toml_text: &str) -> String {
+    describe_toml_error(err, toml_text, !crate::enclave::active())
+}
+
+/// [`toml_error_text`], with whether to quote the source given: what the tests drive.
+fn describe_toml_error(err: &toml::de::Error, toml_text: &str, quote_source: bool) -> String {
+    if quote_source {
+        return err.to_string();
+    }
+    let message = err.message().trim_end();
+    match err.span() {
+        Some(span) => {
+            let before = toml_text.get(..span.start).unwrap_or(toml_text);
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit_once('\n')
+                .map_or(before, |(_, last)| last)
+                .chars()
+                .count()
+                + 1;
+            format!("at line {line}, column {column}: {message}")
+        }
+        None => message.to_owned(),
+    }
 }
 
 /// One `[[pairs]]` stanza, as written. See `RawConfig` for why this is serializable.
@@ -1138,7 +1169,7 @@ pub fn parse_raw(toml_text: &str) -> Result<RawConfig> {
         // The pricing keys that used to sit on the pair itself now live in its
         // `[pairs.pricing]` stanza; say so, since serde's "unknown field" names the key
         // and nothing else.
-        let text = err.to_string();
+        let text = toml_error_text(&err, toml_text);
         let moved = [
             "mid",
             "delta",
@@ -1556,7 +1587,8 @@ impl BuildersConfig {
     /// Parses and validates TOML text. Split from `load` so every validation rule is
     /// testable without touching the filesystem.
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).wrap_err("failed to parse TOML")?;
+        let config: Self = toml::from_str(text)
+            .map_err(|err| eyre!("failed to parse TOML: {}", toml_error_text(&err, text)))?;
         ensure!(
             !config.builders.is_empty(),
             "expected at least one [[builder]] entry; builder mode has nothing to quote to \
@@ -2470,6 +2502,49 @@ disable_cross_region = false
         let text = format!("{}\n[settings]\nrequote_millis = 50\n", three_pair_toml());
         let err = format!("{:#}", parse_file_settings(&text).unwrap_err());
         assert!(err.contains("requote_millis"), "{err}");
+    }
+
+    /// Inside an enclave a parse error goes to the host, which must not read the config's
+    /// secrets: the line it is on is not quoted, only where it is. A builder's `api_key` with
+    /// its closing quote missing, misspelled, or given twice each put the key on that line.
+    #[test]
+    fn a_parse_error_unquoted_names_the_place_and_not_the_line() {
+        const KEY: &str = "tb_live_9f8e7d6c5b4a3210";
+        let builder = |line: &str| {
+            format!(
+                "{}\n[[builder]]\nname = \"titan\"\nendpoint = \"wss://eu.rpc.titanbuilder.xyz\"\n{line}\n",
+                three_pair_toml()
+            )
+        };
+        for (line, says) in [
+            (format!("api_key = \"{KEY}"), "invalid basic string"),
+            (format!("apikey = \"{KEY}\""), "unknown field `apikey`"),
+            (
+                format!("api_key = \"{KEY}\"\napi_key = \"{KEY}\""),
+                "duplicate key",
+            ),
+        ] {
+            let text = builder(&line);
+            let err = toml::from_str::<RawConfig>(&text).unwrap_err();
+            let quoted = describe_toml_error(&err, &text, true);
+            assert!(quoted.contains(KEY), "toml quotes the line: {quoted}");
+            let cut = describe_toml_error(&err, &text, false);
+            assert!(!cut.contains(KEY), "{cut}");
+            assert!(cut.contains(says), "{cut}");
+            let at = text.lines().position(|l| l.contains(KEY)).unwrap()
+                + 1
+                + usize::from(says == "duplicate key");
+            assert!(cut.starts_with(&format!("at line {at}, column ")), "{cut}");
+        }
+    }
+
+    /// The hint for a pricing key that moved still reads the message once the line is cut.
+    #[test]
+    fn the_moved_pricing_key_hint_survives_the_cut() {
+        let text = "[[pairs]]\nmid = \"1\"\n";
+        let err = toml::from_str::<RawConfig>(text).unwrap_err();
+        let cut = describe_toml_error(&err, text, false);
+        assert!(cut.contains("unknown field `mid`"), "{cut}");
     }
 
     /// Builders live in the same file as the pairs now. The shape rules that used to run

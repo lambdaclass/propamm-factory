@@ -200,6 +200,11 @@ printf '%s' "$CONFIG_SEAL_KEY" | aws kms encrypt --key-id <key ARN> \
 unset CONFIG_SEAL_KEY
 ```
 
+`seal_config` refuses a config that does not parse, and says why there, where it is safe
+to: inside the enclave a parse error goes to the host's log, which is told only where it
+is, never the line, since that line can hold a builder's API key. A secret that ever
+showed in a log the host keeps is to be taken as read: rotate it.
+
 Every other secret the same way, its own name as the context
 (`--encryption-context secret=UPDATER_KEY_WETH_USDC` for `UPDATER_KEY_WETH_USDC`).
 

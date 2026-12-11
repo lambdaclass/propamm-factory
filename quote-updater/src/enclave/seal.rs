@@ -76,6 +76,23 @@ pub fn open(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The first config is sealed off the host, where a parse error can be shown in full;
+    /// one that does not parse is refused there, so it never reaches the enclave, whose
+    /// only place to say why is the host's log.
+    #[test]
+    fn a_config_that_does_not_parse_is_not_sealed() {
+        let key = "0101010101010101010101010101010101010101010101010101010101010101";
+        let good = b"target = \"0x0000000000000000000000000000000000000001\"\npairs = []\n";
+        let sealed = crate::seal_config(key, good).unwrap();
+        assert!(!sealed.is_empty());
+        let err = crate::seal_config(key, b"[[builder]]\napi_key = \"SECRET\n").unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("not sealed"), "{shown}");
+        // Off the host, the line is quoted: it is the key holder's own terminal.
+        assert!(shown.contains("line 2"), "{shown}");
+        assert!(crate::seal_config(key, &[0xff, 0xfe]).is_err());
+    }
+
     #[test]
     fn a_sealed_config_opens_under_its_key_and_under_nothing_else() {
         let key = parse_key("0x0101010101010101010101010101010101010101010101010101010101010101")
