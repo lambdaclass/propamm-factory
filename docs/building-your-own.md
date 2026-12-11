@@ -234,8 +234,9 @@ What to know:
   pair's lane withdraws its quote at every builder on its next tick, with no reload, no RPC
   call and no other pair's check in the way, and no wait for a change in flight. It is then
   written to the config file as `halted = true` with `halt_reason` beside it, so no later
-  reload undoes it and it survives a restart (a `Latch` trip is cleared by the pair's re-arm
-  and by any restart, so a kill switch is never built on one). A resume is a checked change
+  reload undoes it and it survives a restart (inside an enclave, a restart the host does
+  not boot with an older config: see [enclave.md](enclave.md); a `Latch` trip is cleared by
+  the pair's re-arm and by any restart, so a kill switch is never built on one). A resume is a checked change
   like any other. The file is rewritten in full in the backoffice's canonical form, so
   comments in it are not kept, and both are refused in `--mode node`. The handle's
   `rearm(tokens)` is how a binary brings back a pair its circuit breaker (or any trip)

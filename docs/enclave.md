@@ -36,7 +36,15 @@ What the host can still do:
 
 - Stop the enclave or cut its connections (quoting stops).
 - Restart it with an older sealed config it copied earlier. Only configs that ran reach it:
-  a change is handed to the host once the run has taken it, never one it refused.
+  a change is handed to the host once the run has taken it, never one it refused. But any
+  of them will do, so a restart can undo every change made since that config: a pair halted
+  through the backoffice or an `UpdaterHandle` quotes again, a removed pair comes back, a
+  tightened setting loosens. The sealed config carries no version the enclave could check
+  it against, and nothing in an AWS Nitro enclave outlives a restart to hold one. A stop
+  that has to hold against the host is made on chain, where the host has no key: `pause`
+  from a pauser (see [production.md](production.md), "Add pausers"), or the owner's
+  `removeUpdater` or `removePair`. After any restart of the enclave, check the halts on the
+  backoffice.
 - Read the log lines and the metrics. They say which pairs run and what they publish, and
   who changed what through the backoffice.
 - Withhold the recorder's rows, by cutting its connection: the dashboards it feeds go

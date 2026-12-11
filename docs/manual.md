@@ -1007,7 +1007,8 @@ again.
 **Halting keeps the pair.** The updater treats a halted pair as absent: its quote is
 withdrawn at every builder, as a removal would, but the stanza and every setting stay in the
 file. It stays halted across changes and
-restarts until someone resumes it, with its own `POST /api/pairs/{key_env}/resume` or with
+restarts until someone resumes it (inside an enclave, only the restarts the host does not
+choose the config for: see [enclave.md](enclave.md), "What the host can still do"), with its own `POST /api/pairs/{key_env}/resume` or with
 `POST /api/reload`, which clears the `halted` flag of every pair halted through the API. It
 re-arms nothing: a pair stopped on its circuit breaker is left halted, and the answer names
 it, for its own `POST /api/pairs/{key_env}/rearm`. A halt with a `halt_reason` beside it

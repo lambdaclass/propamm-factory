@@ -499,6 +499,8 @@ impl UpdaterHandle {
     /// `reason` beside it as `halt_reason`. A halt is an intent, not a judgement: no reload
     /// clears it, only [`Self::resume`] (or that pair's own resume in the backoffice, whose
     /// `POST /api/reload` leaves a halt with a reason as it is), and it survives a restart.
+    /// Inside an enclave, only a restart the host does not boot with an older sealed config:
+    /// see docs/enclave.md, "What the host can still do".
     /// A [`crate::guard::Latch`] trip is not that, since the pair's re-arm
     /// ([`Self::rearm`]) clears it.
     ///
