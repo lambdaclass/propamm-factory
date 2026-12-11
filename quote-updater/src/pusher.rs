@@ -177,6 +177,45 @@ async fn run_inner(
     let removed = removed_vars_present();
     ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
 
+    // One ctrl-c listener for the whole process, raised into a value every pair observes
+    // whenever it next looks — including a pair between restarts, which has no future of
+    // its own registered anywhere. See supervisor::Shutdown for what that fixes. Up here,
+    // before the first step that waits on anything, the enclave's boot included (which
+    // waits on the host's boot helper for as long as it takes to come): a shutdown asked for
+    // during startup ends the run there (see `run`), so it has to be heard from the start.
+    // The host's own request to stop is listened for from here too, and heard once the
+    // boot has raised `enclave::active`.
+    let (stop, mut cancel) = shutdown_channel;
+    tasks.spawn(async move {
+        // A binary's own trigger, if it set one, takes the same path as ctrl-c. So does the
+        // host's request to stop, inside an enclave, whichever the binary chose, and still
+        // when ctrl-c cannot be listened for.
+        let trigger = async {
+            match shutdown {
+                Some(signal) => signal.await,
+                None => {
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        // Said out loud rather than left to be discovered by pressing
+                        // ctrl-c: with no handler installed the default kill-on-SIGINT
+                        // disposition still applies, so ctrl-c terminates the process
+                        // abruptly instead of withdrawing each pair's live quote first.
+                        tracing::warn!(
+                            "could not listen for ctrl-c ({err}); a SIGINT will kill the \
+                             process without cancelling live quotes"
+                        );
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = trigger => {}
+            () = crate::enclave::shutdown_requested() => {}
+        }
+        tracing::info!("shutting down");
+        stop.send_replace(true);
+    });
+
     // Inside an enclave the config and every secret come from the host before anything
     // else: the config is opened onto `--config`, and the secrets become what every key,
     // pricer secret and venue key is looked up in. See enclave/.
@@ -439,42 +478,6 @@ async fn run_inner(
                 .map_or(&[][..], |(_, list)| &list.builders[..]),
         ))?;
     }
-
-    // One ctrl-c listener for the whole process, raised into a value every pair observes
-    // whenever it next looks — including a pair between restarts, which has no future of
-    // its own registered anywhere. See supervisor::Shutdown for what that fixes. Up here,
-    // before the first step that waits on anything: a shutdown asked for during startup
-    // ends the run there (see `run`), so it has to be heard from the start.
-    let (stop, mut cancel) = shutdown_channel;
-    tasks.spawn(async move {
-        // A binary's own trigger, if it set one, takes the same path as ctrl-c. So does the
-        // host's request to stop, inside an enclave, whichever the binary chose, and still
-        // when ctrl-c cannot be listened for.
-        let trigger = async {
-            match shutdown {
-                Some(signal) => signal.await,
-                None => {
-                    if let Err(err) = tokio::signal::ctrl_c().await {
-                        // Said out loud rather than left to be discovered by pressing
-                        // ctrl-c: with no handler installed the default kill-on-SIGINT
-                        // disposition still applies, so ctrl-c terminates the process
-                        // abruptly instead of withdrawing each pair's live quote first.
-                        tracing::warn!(
-                            "could not listen for ctrl-c ({err}); a SIGINT will kill the \
-                             process without cancelling live quotes"
-                        );
-                        std::future::pending::<()>().await;
-                    }
-                }
-            }
-        };
-        tokio::select! {
-            () = trigger => {}
-            () = crate::enclave::shutdown_requested() => {}
-        }
-        tracing::info!("shutting down");
-        stop.send_replace(true);
-    });
 
     // Built whether or not it is exported: the handles are threaded into every pair, so a run
     // with no listener records into a registry nobody scrapes rather than carrying an Option
@@ -1382,6 +1385,34 @@ api_key = "k"
             .expect("a shutdown during startup is not held up by the RPC")
             .expect("a service asked to stop before it quoted stops cleanly");
         assert_eq!(outcome, Outcome::Success);
+    }
+
+    /// The same, inside an enclave whose boot helper never comes: the boot waits on the
+    /// link with no bound of its own, and a shutdown asked for meanwhile ends the run there.
+    /// The test link never connects (`kind = "silent"`), so this process never boots and
+    /// never raises `enclave::active` for the tests beside it.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_during_the_enclave_boot_ends_the_run_where_it_is() {
+        use std::time::Duration;
+        let fx = Fixture::spawn("enclave-boot-stop").await;
+        let enclave = fx.config.with_file_name("enclave.toml");
+        std::fs::write(
+            &enclave,
+            "[link]\nkind = \"silent\"\n\n[release]\nkind = \"plain\"\n",
+        )
+        .unwrap();
+        let handle = fx
+            .updater()
+            .start(fx.args(&["--enclave", enclave.to_str().unwrap()]));
+        // Long enough for the run to be waiting on the link.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        handle.shutdown();
+        let outcome = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+            .await
+            .expect("a shutdown during the enclave's boot is not held up by the host")
+            .expect("a run asked to stop before it booted stops cleanly");
+        assert_eq!(outcome, Outcome::Success);
+        assert!(!crate::enclave::active());
     }
 
     /// A batch run stopped before it finished did not do what it was asked: `--check`

@@ -115,6 +115,9 @@ pub enum LinkKind {
         #[serde(default)]
         accept: Vec<Accept>,
     },
+    /// The tests' link, which never connects: a run that stays in its boot.
+    #[cfg(test)]
+    Silent {},
 }
 
 /// Which [`SecretRelease`] this run uses, and its settings.
@@ -133,6 +136,9 @@ pub enum ReleaseKind {
         #[serde(default)]
         endpoint: Option<String>,
     },
+    /// The tests' release, which opens nothing: what the plaintext is, it hands back.
+    #[cfg(test)]
+    Plain {},
 }
 
 /// A loopback address inside, piped to a vsock port on the host, where a proxy dials the
@@ -288,6 +294,8 @@ impl Settings {
                     );
                 }
             }
+            #[cfg(test)]
+            ReleaseKind::Plain {} => {}
         }
         let backoffice = raw.backoffice.map(|b| BackofficeSettings {
             key_secret: b.key_secret,
@@ -326,6 +334,8 @@ impl LinkKind {
             })),
             #[cfg(not(target_os = "linux"))]
             LinkKind::Vsock { .. } => eyre::bail!("[link] kind = \"vsock\" exists on Linux only"),
+            #[cfg(test)]
+            LinkKind::Silent {} => Ok(Box::new(tests::SilentLink)),
         }
     }
 }
@@ -349,6 +359,8 @@ impl ReleaseKind {
                 "[release] kind = \"aws-nitro-kms\" needs a build with the quote-updater \
                  `aws-nitro` feature"
             ),
+            #[cfg(test)]
+            ReleaseKind::Plain {} => Ok(Box::new(tests::PlainRelease)),
         }
     }
 }
@@ -378,14 +390,13 @@ static SHUTDOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel
 /// reach whatever else runs beside it.
 static RELOAD: Notify = Notify::const_new();
 
-/// Resolves once the host has asked the run to stop; never outside an enclave.
+/// Resolves once the host has asked the run to stop; never outside an enclave. May be
+/// listened for before the boot: [`ACTIVE`] is read whenever the request changes, not once,
+/// and is raised before the link that carries the request is read.
 pub async fn shutdown_requested() {
-    if !active() {
-        return std::future::pending().await;
-    }
     let mut asked = SHUTDOWN.subscribe();
     // Err only if the sender is dropped, which a static never is.
-    let _ = asked.wait_for(|asked| *asked).await;
+    let _ = asked.wait_for(|asked| *asked && active()).await;
 }
 
 /// Resolves when the host asks the run to reload; never outside an enclave. Taken beside
@@ -986,9 +997,14 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
             port,
             forward,
             accept,
-        } = &settings.link;
+        } = &settings.link
+        else {
+            panic!("a vsock link");
+        };
         assert_eq!((*port, forward[0].port, accept[0].port), (5000, 8001, 9464));
-        let ReleaseKind::AwsNitroKms { region, .. } = &settings.release;
+        let ReleaseKind::AwsNitroKms { region, .. } = &settings.release else {
+            panic!("an aws-nitro-kms release");
+        };
         assert_eq!(region, "eu-west-1");
         let backoffice = settings.backoffice.unwrap();
         assert_eq!(backoffice.allowed_domains, ["example.com"]);
@@ -1058,7 +1074,16 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
 
     /// A release that answers each ciphertext with the same bytes: what a test's host sends
     /// is already the plaintext, and the boot's own steps are what is under test.
-    struct PlainRelease;
+    pub(super) struct PlainRelease;
+
+    /// A link no boot helper ever connects to: `kind = "silent"`, for a run held in its boot.
+    pub(super) struct SilentLink;
+
+    impl HostLink for SilentLink {
+        fn accept(&self) -> BoxFuture<'_, Result<Stream>> {
+            Box::pin(std::future::pending())
+        }
+    }
 
     impl SecretRelease for PlainRelease {
         fn release<'a>(
