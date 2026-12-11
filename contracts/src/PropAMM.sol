@@ -14,6 +14,7 @@ import {IPrioUpdateRegistry} from "./interfaces/IPrioUpdateRegistry.sol";
 import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
 import {IPropAMMPullPayment} from "./interfaces/IPropAMMPullPayment.sol";
+import {IFacilitator} from "./interfaces/IFacilitator.sol";
 
 error Expired();
 error InsufficientOutput(uint256 expectedOutput, uint256 receivedAmount);
@@ -67,6 +68,22 @@ error UnauthorizedPauser(address account);
 error PauserAlreadyAuthorized(address pauser);
 /// `removePauser` for an account that is not a pauser.
 error PauserNotAuthorized(address pauser);
+/// `addRetailSigner` for the zero address, which no signature recovers to.
+error InvalidRetailSigner();
+/// `addRetailSigner` for a signer the instance already has: the event would record a change that
+/// did not happen.
+error RetailSignerAlreadyAdded(address signer);
+/// `removeRetailSigner` for an address that is not a retail signer.
+error NotRetailSigner(address signer);
+/// `addFacilitator` for an address with no code: nothing there could answer `attestation()`.
+error InvalidFacilitator(address facilitator);
+/// `addFacilitator` for one the instance already has: the event would record a change that did
+/// not happen.
+error FacilitatorAlreadyAdded(address facilitator);
+/// `removeFacilitator` for an address that is not one of the instance's Facilitators.
+error NotFacilitator(address facilitator);
+/// An update whose retail delta is above its `delta`: retail flow never pays more than the rest.
+error RetailDeltaAboveDelta(uint256 retailDelta, uint256 delta);
 
 /// @notice Push payment (see `IPropAMM`) is atomic only inside the caller's transaction: tokens
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
@@ -122,6 +139,16 @@ contract PropAMM is
     event ERC20Withdrawn(address indexed token, address indexed to, uint256 amount);
     event PauserAdded(address indexed pauser);
     event PauserRemoved(address indexed pauser);
+    event RetailSignerAdded(address indexed signer);
+    event RetailSignerRemoved(address indexed signer);
+    event FacilitatorAdded(address indexed facilitator);
+    event FacilitatorRemoved(address indexed facilitator);
+    /// @notice Emitted once per retail swap, before its `Swapped`.
+    /// @param signer The retail signer whose attestation the swap used.
+    /// @param account The account the attestation named.
+    /// @param nonce The nonce the swap spent.
+    /// @param label What the signer asked to have recorded with the fill.
+    event RetailFill(address indexed signer, address indexed account, uint256 nonce, bytes32 label);
 
     /// @dev Fixed-point scale the oracle publishes `mid` in. A `mid` of 1e18 means one whole
     /// token0 is worth one whole token1, whatever decimals the two tokens use, so `_quote`
@@ -138,6 +165,13 @@ contract PropAMM is
     /// by `10**decimals`; 36 keeps both products well inside a word for any realistic `mid`,
     /// where 60 already overflows `PRICE_SCALE * 10**decimals` on every quote.
     uint256 constant MAX_TOKEN_DECIMALS = 36;
+    /// @dev `delta` keeps the low 64 bits of slot 0, which hold any fraction below one.
+    uint256 constant DELTA_MASK = (1 << 64) - 1;
+    /// @dev Where an update carries the retail delta: 32 bits of slot 0. The top bit says there is
+    /// one, so a retail delta of zero can be told from none; the 31 below it are the delta in 1e-6.
+    uint256 constant RETAIL_SHIFT = 184;
+    uint256 constant RETAIL_SET = 1 << 31;
+    uint256 constant RETAIL_SCALE = 1e6;
 
     TokenPair[] public tokenPairs;
 
@@ -152,6 +186,25 @@ contract PropAMM is
     /// @dev Accounts besides the owner that can `pause`, and nothing else. Not enumerable: the
     /// `PauserAdded` / `PauserRemoved` logs are the list.
     mapping(address account => bool) public isPauser;
+
+    /// @dev Retail flow's state, namespaced (ERC-7201) so it does not depend on the order of the
+    /// variables above. Read through `retailSigners`, `retailNonces` and `facilitators`.
+    /// @custom:storage-location erc7201:propamm.storage.Retail
+    struct RetailStorage {
+        mapping(address signer => bool) signers;
+        mapping(address signer => mapping(uint256 word => uint256)) nonces;
+        mapping(address facilitator => bool) facilitators;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant RETAIL_STORAGE_LOCATION =
+        0xad4b548462be47602120b25424457b0f2bd449a5ba68a7b955fe60f3c8607b00;
+
+    function _retail() private pure returns (RetailStorage storage $) {
+        assembly {
+            $.slot := RETAIL_STORAGE_LOCATION
+        }
+    }
 
     constructor() {
         _disableInitializers();
@@ -241,6 +294,7 @@ contract PropAMM is
             abi.decode(answer, (uint256, uint256, uint256, uint256, uint256));
         // The decoder wants every slot the length announces to be present, not only the two read.
         bool wellFormed = offset == 64 && count >= 2 && count <= (answer.length - 96) / 32;
+        delta &= DELTA_MASK;
         return wellFormed && stamp == uint32(block.timestamp) && delta < SPREAD_SCALE && mid != 0;
     }
 
@@ -252,6 +306,9 @@ contract PropAMM is
     /// @inheritdoc IPropAMM
     /// @dev Revert if the contract is paused following the IPropAMM interface's
     /// requirement "MUST revert if the propAMM is inactive for the pair."
+    ///
+    /// Priced as `swap` would price the same call: at the retail delta when a retail signer's
+    /// unspent attestation stands behind it (see `_attested`), and at `delta` otherwise.
     function quote(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
@@ -259,7 +316,8 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 amountOut)
     {
-        return _quote(tokenIn, tokenOut, amountIn);
+        (bool retail,,,,) = _attested();
+        return _quote(tokenIn, tokenOut, amountIn, retail);
     }
 
     /// @inheritdoc IPropAMM
@@ -280,6 +338,13 @@ contract PropAMM is
     /// Not reentrant: `Swapped` is emitted after delivery, as `IPropAMM` specifies, and a token
     /// that called back into `swap` from one of the transfers would otherwise log its nested
     /// swap ahead of the one that contains it. Two swaps one after the other are not nested.
+    ///
+    /// A swap a Facilitator makes with a retail signer's unspent attestation behind it is
+    /// retail flow: it fills at the update's retail delta in place of `delta` (see `_pricing`),
+    /// spends the attestation's nonce and logs a `RetailFill`. Everything else about it is the
+    /// same swap: the same push payment, the same checks and the same `Swapped`. An attestation
+    /// that does not make the swap retail is no error: the swap fills at `delta`, and
+    /// `minAmountOut` is what stands between the taker and a price it did not expect.
     function swap(
         address tokenIn,
         address tokenOut,
@@ -288,12 +353,90 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
-        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));
+        bool retail = _spendAttestation();
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this), retail);
+    }
+
+    /// @notice Whether the call in progress is retail flow, and the attestation that makes it so.
+    /// @dev Retail flow is a call that all of these hold for:
+    ///
+    /// - The caller is one of `facilitators`. Nobody else is asked, so a swap from any other
+    ///   caller costs one storage read more than it did and is priced as it always was.
+    /// - The caller answers `attestation()`: an attestation holds for the call it is making.
+    ///   The Facilitator has checked it against the account that called it and against the
+    ///   order: the pair, the direction, the amount and the expiry (see `IFacilitator`). None
+    ///   of that is checked again here, where the caller is the Facilitator and the account
+    ///   cannot be seen.
+    /// - The signer it reports is one of `retailSigners`. The Facilitator reports whoever
+    ///   signed; whether that signer's word counts is decided here.
+    /// - The attestation's nonce is unspent for that signer.
+    ///
+    /// Asked with a low-level call and read only if it is long enough, so a Facilitator that
+    /// reverts, which is how it says there is no attestation, reads as none.
+    ///
+    /// Whether the flow is retail is the signer's word. Nothing here can check it, which is why
+    /// every fill logs the signer that vouched for it.
+    function _attested()
+        internal
+        view
+        returns (bool retail, address signer, address account, uint256 nonce, bytes32 label)
+    {
+        RetailStorage storage $ = _retail();
+        if (!$.facilitators[msg.sender]) return (false, signer, account, nonce, label);
+        (bool ok, bytes memory answer) = msg.sender.staticcall(abi.encodeCall(IFacilitator.attestation, ()));
+        if (!ok || answer.length < 128) return (false, signer, account, nonce, label);
+        (account, signer, nonce, label) = abi.decode(answer, (address, address, uint256, bytes32));
+        retail = $.signers[signer] && $.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0;
+    }
+
+    /// @notice `_attested` for a swap: says whether it is retail flow, and when it is, spends
+    /// the attestation's nonce and logs the fill.
+    /// @dev Spending the nonce is what makes an attestation good for one swap on this
+    /// instance, whatever part of its amount the swap filled. It is spent before anything is
+    /// priced or moved, and a swap that reverts takes that back with it, so an attestation is
+    /// used up only by a swap that happened.
+    function _spendAttestation() internal returns (bool retail) {
+        address signer;
+        address account;
+        uint256 nonce;
+        bytes32 label;
+        (retail, signer, account, nonce, label) = _attested();
+        if (!retail) return false;
+        _retail().nonces[signer][nonce >> 8] |= 1 << (nonce & 0xff);
+        emit RetailFill(signer, account, nonce, label);
+    }
+
+    /// @notice The addresses whose attestation makes a swap retail (see `_attested`): keys the
+    /// retail venues sign with for swaps they have confirmed are retail. One set for the whole
+    /// instance, whatever the pair.
+    function retailSigners(address signer) external view returns (bool) {
+        return _retail().signers[signer];
+    }
+
+    /// @notice The attestation nonces each signer has spent, 256 to a word: nonce `n` is bit
+    /// `n & 0xff` of word `n >> 8`. Per signer, so one venue cannot spend another's. See
+    /// `retailNonceUsed`.
+    function retailNonces(address signer, uint256 word) external view returns (uint256) {
+        return _retail().nonces[signer][word];
+    }
+
+    /// @notice Whether `signer`'s attestation nonce `nonce` has been spent.
+    function retailNonceUsed(address signer, uint256 nonce) external view returns (bool) {
+        return _retail().nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) != 0;
+    }
+
+    /// @notice The Facilitators this instance believes (see `IFacilitator`): the callers it asks
+    /// whether an attestation stands behind the swap or quote they are making. Believing one is
+    /// taking its word for who signed an attestation and for whom, so it is as much a matter of
+    /// trust as a retail signer is.
+    function facilitators(address facilitator) external view returns (bool) {
+        return _retail().facilitators[facilitator];
     }
 
     /// @inheritdoc IPropAMMPullPayment
     /// @dev Takes `tokenIn` straight from `msg.sender` to the vault, so nothing ever sits on the instance.
     /// Prices and logs what the vault received, so a fee-on-transfer `tokenIn` is supported.
+    /// Never retail flow, whoever calls: a Facilitator pays by push, through `swap`.
     function swapPull(
         address tokenIn,
         address tokenOut,
@@ -302,9 +445,10 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
-        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);
     }
 
+    /// @notice `swap` and `swapPull`, once it is known whether the swap is retail flow.
     /// @dev `payer == address(this)` is push payment: `tokenIn` is already on the instance.
     function _swap(
         address tokenIn,
@@ -313,7 +457,8 @@ contract PropAMM is
         uint256 minAmountOut,
         address recipient,
         uint256 deadline,
-        address payer
+        address payer,
+        bool retail
     ) private returns (uint256) {
         require(deadline >= block.timestamp, Expired());
         require(amountIn != 0, ZeroAmountIn());
@@ -335,7 +480,7 @@ contract PropAMM is
             amountIn = IERC20(tokenIn).balanceOf(vault) - held;
         }
 
-        uint256 realAmountOut = _quote(tokenIn, tokenOut, amountIn);
+        uint256 realAmountOut = _quote(tokenIn, tokenOut, amountIn, retail);
         require(realAmountOut != 0, ZeroAmountOut());
         require(realAmountOut >= minAmountOut, InsufficientOutput(minAmountOut, realAmountOut));
 
@@ -367,6 +512,9 @@ contract PropAMM is
     ///
     /// Answers `(0, 0)` when the fill would pay nothing: a capacity of a wei or so can be worth
     /// less than a wei of tokenOut, and `swap` refuses such a fill, so it is not offered.
+    ///
+    /// Sized and priced as `swap` would price the same call, like `quote`: at the retail delta
+    /// when a retail signer's unspent attestation stands behind it.
     function quoteFillable(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
@@ -374,7 +522,17 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 fillableAmountIn, uint256 amountOut)
     {
-        Pricing memory p = _pricing(tokenIn, tokenOut);
+        (bool retail,,,,) = _attested();
+        return _quoteFillable(tokenIn, tokenOut, amountIn, retail);
+    }
+
+    /// @notice `quoteFillable`, once it is known whether the call is retail flow.
+    function _quoteFillable(address tokenIn, address tokenOut, uint256 amountIn, bool retail)
+        internal
+        view
+        returns (uint256 fillableAmountIn, uint256 amountOut)
+    {
+        Pricing memory p = _pricing(tokenIn, tokenOut, retail);
         uint256 capacity = Math.min(p.vaultBalance, IERC20(tokenOut).allowance(p.vault, address(this)));
         uint256 midCap = _midCap(p, capacity);
 
@@ -452,15 +610,24 @@ contract PropAMM is
     /// @param tokenIn The token being sent.
     /// @param tokenOut The token being received.
     /// @param amountIn The amount of tokens being sent.
+    /// @param retail Whether the call is retail flow, to be quoted at the retail delta.
     /// @return amountOut The amount of tokens that will be received.
-    function _quote(address tokenIn, address tokenOut, uint256 amountIn) internal view returns (uint256 amountOut) {
-        return _amountOut(_pricing(tokenIn, tokenOut), tokenOut, amountIn);
+    function _quote(address tokenIn, address tokenOut, uint256 amountIn, bool retail)
+        internal
+        view
+        returns (uint256 amountOut)
+    {
+        return _amountOut(_pricing(tokenIn, tokenOut, retail), tokenOut, amountIn);
     }
 
     /// @notice Reads what pricing a fill on a pair, in one direction, needs from outside this
     /// contract: the pair's vault and its tokenOut balance, the oracle's `delta`, and `mid`
     /// folded together with both tokens' decimals into one tokenIn-to-tokenOut conversion.
     /// @dev Kept apart from `_amountOut` so `quoteFillable` can price two sizes off one read.
+    ///
+    /// An update may carry a retail delta in slot 0, above `delta`. A `retail` read prices with
+    /// it in place of `delta`; an update that carries none prices retail at `delta`. One above
+    /// `delta` is refused, for retail reads only: the rest are not priced from it.
     ///
     /// A price is good for one block: the registry is asked for the update stamped with this
     /// block's timestamp and no other, and the stamp it answers with is checked as well, so a
@@ -477,7 +644,7 @@ contract PropAMM is
     /// correctly. A token that reports decimals its balances do not follow is priced wrong by
     /// the matching power of ten. Nothing here can tell the two apart: listing a token means
     /// trusting it, its `decimals()` included.
-    function _pricing(address tokenIn, address tokenOut) internal view returns (Pricing memory p) {
+    function _pricing(address tokenIn, address tokenOut, bool retail) internal view returns (Pricing memory p) {
         uint256 pairKey;
         (p.vault, pairKey) = _vaultFor(tokenIn, tokenOut);
 
@@ -487,10 +654,18 @@ contract PropAMM is
         require(slots.length >= 2, InsufficientOracleData(pairKey, slots.length));
 
         // Checked here, once, so `quote`, `swap` and `quoteFillable` refuse an out-of-range
-        // `delta` for the same reason; left to `_amountOut`, the sum with the impact overflows
-        // for a `delta` near 2^256 and panics instead.
-        p.delta = slots[0];
-        require(p.delta < SPREAD_SCALE, SpreadTooWide(p.delta));
+        // `delta` for the same reason. `delta` keeps the low 64 bits of its slot, with the retail
+        // delta above them; refused by the whole slot, so the revert names what the registry holds.
+        p.delta = slots[0] & DELTA_MASK;
+        require(p.delta < SPREAD_SCALE, SpreadTooWide(slots[0]));
+        if (retail) {
+            uint256 field = (slots[0] >> RETAIL_SHIFT) & type(uint32).max;
+            if (field & RETAIL_SET != 0) {
+                uint256 retailDelta = (field ^ RETAIL_SET) * (SPREAD_SCALE / RETAIL_SCALE);
+                require(retailDelta <= p.delta, RetailDeltaAboveDelta(retailDelta, p.delta));
+                p.delta = retailDelta;
+            }
+        }
         uint256 mid = slots[1];
         require(mid != 0, InvalidMid(pairKey));
 
@@ -751,6 +926,50 @@ contract PropAMM is
         } catch {}
         emit UpdaterRevoked(updater, address(registry));
         registry.removeUpdater(updater);
+    }
+
+    /// @notice Adds a retail signer: from here on a swap a Facilitator makes with its attestation
+    /// behind it fills at the retail price.
+    /// @dev Adding a signer is trusting a venue to say which flow is retail. Reverts for one the
+    /// instance already has, so every event records a real change.
+    function addRetailSigner(address signer) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require(signer != address(0), InvalidRetailSigner());
+        require(!$.signers[signer], RetailSignerAlreadyAdded(signer));
+        $.signers[signer] = true;
+        emit RetailSignerAdded(signer);
+    }
+
+    /// @notice Removes a retail signer: every attestation it has signed stops working at once,
+    /// spent or not.
+    /// @dev Its spent nonces are kept, so adding the signer back does not revive an attestation
+    /// that was already used.
+    function removeRetailSigner(address signer) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require($.signers[signer], NotRetailSigner(signer));
+        $.signers[signer] = false;
+        emit RetailSignerRemoved(signer);
+    }
+
+    /// @notice Adds a Facilitator: from here on its swaps and quotes are asked for an attestation.
+    /// @dev Adding one is trusting it to report truthfully who signed an attestation and for
+    /// which account: one that lied could name any retail signer. Reverts for an address with
+    /// no code, which could not answer, and for one the instance already has, so every event
+    /// records a real change.
+    function addFacilitator(address facilitator) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require(facilitator.code.length > 0, InvalidFacilitator(facilitator));
+        require(!$.facilitators[facilitator], FacilitatorAlreadyAdded(facilitator));
+        $.facilitators[facilitator] = true;
+        emit FacilitatorAdded(facilitator);
+    }
+
+    /// @notice Removes a Facilitator: its swaps and quotes are priced like anyone else's.
+    function removeFacilitator(address facilitator) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require($.facilitators[facilitator], NotFacilitator(facilitator));
+        $.facilitators[facilitator] = false;
+        emit FacilitatorRemoved(facilitator);
     }
 
     /// @notice Withdraws ERC20 tokens from the contract to a specified address.

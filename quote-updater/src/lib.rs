@@ -99,6 +99,7 @@ mod quote_id;
 mod quoting;
 mod record;
 mod reload;
+mod retail;
 mod rpc;
 #[cfg(test)]
 mod rpc_mock;

@@ -718,6 +718,7 @@ use eyre::Result;
 
 const IS_UPDATER_SIG: &str = "isUpdater(address,address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
+const RETAIL_SIGNERS_SIG: &str = "retailSigners(address)";
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
 
@@ -977,6 +978,29 @@ pub async fn build_report(
                                 "could not read balanceOf({vault:#x}) on {token:#x}, so the \
                                  vault-balance check did not run for that token"
                             )),
+                        }
+                    }
+                    // A retail delta rides above `delta` in slot 0. A PropAMM that prices
+                    // retail flow reads it there; an older one reads the whole slot as
+                    // `delta` and refuses every quote. `retailSigners` is what a PropAMM with
+                    // retail flow keeps its venues' keys in, so its answering is the sign.
+                    if spec.retail_delta.is_some() {
+                        let calldata = encode_calldata(
+                            RETAIL_SIGNERS_SIG,
+                            &[Value::Address(Address::zero())],
+                        )?;
+                        let answer = call_view(client, config.target, calldata, None, None)
+                            .await
+                            .ok();
+                        if decode_one("r(bool)", answer.as_deref()).is_none() {
+                            row.failures.push(format!(
+                                "this pair sets retail_delta, and retailSigners(0x0) on {:#x} \
+                                 did not answer: either the PropAMM does not price retail \
+                                 flow, and would misread an update published with a retail \
+                                 delta (upgrade it, or remove retail_delta), or the call \
+                                 itself failed",
+                                config.target
+                            ));
                         }
                     }
                 }

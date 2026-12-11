@@ -59,6 +59,8 @@ pub struct UpdateParams {
     pub target: Address,
     pub lane: U256,
     pub chain_id: u64,
+    /// The pair's retail delta, published with every update; `None` for a pair without one.
+    pub retail_delta: Option<crate::retail::RetailDelta>,
 }
 
 /// What each update derives from the latest (parent) block: the timestamp it is stamped
@@ -287,6 +289,9 @@ pub struct ValueSource {
     /// `BuildCtx::landings` feed. A pricer that never asked for it has no reader, and the
     /// report goes nowhere.
     landings: tokio::sync::watch::Sender<Option<crate::pricing::LandingReport>>,
+    /// The pair's retail delta, which every update it publishes carries; `None` for a pair
+    /// that states none.
+    retail_delta: Option<crate::retail::RetailDelta>,
 }
 
 /// What a pricer's build declared, bound to its metric series, and the tasks it started.
@@ -428,7 +433,22 @@ impl ValueSource {
             latch: crate::guard::Latch::new(),
             guards: Arc::new(Mutex::new(Vec::new())),
             landings: tokio::sync::watch::channel(None).0,
+            retail_delta: None,
         }
+    }
+
+    /// The pair's retail delta, for both send paths to publish with its price.
+    pub(crate) fn with_retail_delta(
+        mut self,
+        retail_delta: Option<crate::retail::RetailDelta>,
+    ) -> Self {
+        self.retail_delta = retail_delta;
+        self
+    }
+
+    /// The pair's retail delta, if it states one.
+    pub(crate) fn retail_delta(&self) -> Option<crate::retail::RetailDelta> {
+        self.retail_delta
     }
 
     /// The sender of the build context the pricer took its landing feed from, so the
@@ -773,9 +793,27 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
     }
 }
 
+/// The slots of one update, shared by the send paths and the read-back that checks them:
+/// `[delta, mid]`, with the pair's retail delta above `delta` in slot 0 when it has one (see
+/// [`crate::retail::RetailDelta::pack`]), plus `quote_id` as a third when one is given; the
+/// contract reads the first two and ignores the rest.
+pub(crate) fn update_slots(
+    params: &UpdateParams,
+    delta: U256,
+    mid: U256,
+    quote_id: Option<U256>,
+) -> Result<Vec<U256>> {
+    let slot0 = match params.retail_delta {
+        Some(retail) => retail.pack(delta)?,
+        None => delta,
+    };
+    let mut slots = vec![slot0, mid];
+    slots.extend(quote_id);
+    Ok(slots)
+}
+
 /// updateState(target, lane, ts, slots) calldata, shared by both send paths. The slots are
-/// `[delta, mid]`, plus `quote_id` as a third when one is given; the contract reads the
-/// first two and ignores the rest.
+/// those of [`update_slots`].
 pub fn update_calldata(
     params: &UpdateParams,
     ts: u32,
@@ -783,8 +821,10 @@ pub fn update_calldata(
     mid: U256,
     quote_id: Option<U256>,
 ) -> Result<Vec<u8>> {
-    let mut slots = vec![Value::Uint(delta), Value::Uint(mid)];
-    slots.extend(quote_id.map(Value::Uint));
+    let slots = update_slots(params, delta, mid, quote_id)?
+        .into_iter()
+        .map(Value::Uint)
+        .collect();
     Ok(encode_calldata(
         UPDATE_STATE_SIG,
         &[
@@ -1175,7 +1215,24 @@ mod tests {
             target: Address::from_slice(&[0x22; 20]),
             lane: U256::from(7u64),
             chain_id: 1,
+            retail_delta: None,
         }
+    }
+
+    /// A retail delta rides in slot 0 above `delta` and adds no slot; a quote id still takes
+    /// the third.
+    #[test]
+    fn a_retail_delta_rides_in_slot_0() {
+        let mut params = params();
+        params.retail_delta = Some(crate::retail::RetailDelta::parse("0.000003").unwrap());
+        let (delta, mid, id) = (U256::from(5u64), U256::from(9u64), U256::from(0xABCDu64));
+        let slots = update_slots(&params, delta, mid, None).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0] & U256::from(u64::MAX), delta, "delta");
+        assert_ne!(slots[0] >> 184, U256::zero(), "the retail delta above it");
+        assert_eq!(slots[1], mid);
+        let with_id = update_slots(&params, delta, mid, Some(id)).unwrap();
+        assert_eq!(with_id, [slots[0], mid, id]);
     }
 
     /// The calldata carries target, lane, timestamp and both slots, in that order, and
