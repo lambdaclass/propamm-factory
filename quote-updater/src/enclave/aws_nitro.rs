@@ -73,7 +73,22 @@ async fn decrypt_all(
         .public_key_to_der()
         .wrap_err("encoding the recipient public key")?;
     let document = attestation(public_der)?;
+    let client = kms_client(kms, credentials)?;
 
+    let mut plaintexts = Vec::with_capacity(secrets.len());
+    for (name, ciphertext) in secrets {
+        let envelope = decrypt(&client, kms, credentials, name, ciphertext, &document).await?;
+        plaintexts.push(
+            unwrap_envelope(&envelope, &key)
+                .wrap_err_with(|| format!("opening the envelope of secret {name}"))?,
+        );
+    }
+    Ok(plaintexts)
+}
+
+/// A KMS client in `kms.region` (at `kms.endpoint`, when set) signing with the boot
+/// message's credentials.
+fn kms_client(kms: &AwsNitroKms, credentials: &Credentials) -> Result<Client> {
     let provider = aws_sdk_kms::config::Credentials::new(
         credential(credentials, "access_key_id")?,
         credential(credentials, "secret_access_key")?,
@@ -88,33 +103,67 @@ async fn decrypt_all(
     if let Some(endpoint) = &kms.endpoint {
         config = config.endpoint_url(endpoint);
     }
-    let client = Client::from_conf(config.build());
+    Ok(Client::from_conf(config.build()))
+}
 
-    let mut plaintexts = Vec::with_capacity(secrets.len());
-    for (name, ciphertext) in secrets {
-        let output = client
-            .decrypt()
-            .key_id(&kms.key_id)
-            .encryption_context(ENCRYPTION_CONTEXT_KEY, name)
-            .ciphertext_blob(Blob::new(ciphertext.clone()))
-            .recipient(
-                RecipientInfo::builder()
-                    .key_encryption_algorithm(KeyEncryptionMechanism::RsaesOaepSha256)
-                    .attestation_document(Blob::new(document.clone()))
-                    .build(),
+/// The envelope KMS `Decrypt` answers for secret `name`, sealed to the key in `document`.
+async fn decrypt(
+    client: &Client,
+    kms: &AwsNitroKms,
+    credentials: &Credentials,
+    name: &str,
+    ciphertext: &[u8],
+    document: &[u8],
+) -> Result<Vec<u8>> {
+    let output = client
+        .decrypt()
+        .key_id(&kms.key_id)
+        .encryption_context(ENCRYPTION_CONTEXT_KEY, name)
+        .ciphertext_blob(Blob::new(ciphertext))
+        .recipient(
+            RecipientInfo::builder()
+                .key_encryption_algorithm(KeyEncryptionMechanism::RsaesOaepSha256)
+                .attestation_document(Blob::new(document))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|err| {
+            eyre!(
+                "KMS Decrypt of secret {name}: {}",
+                describe_kms_error(&err, credentials)
             )
-            .send()
-            .await
-            .map_err(|err| eyre!("KMS Decrypt of secret {name}: {err}"))?;
-        let envelope = output
-            .ciphertext_for_recipient()
-            .ok_or_else(|| eyre!("KMS answered without a ciphertext for the recipient"))?;
-        plaintexts.push(
-            unwrap_envelope(envelope.as_ref(), &key)
-                .wrap_err_with(|| format!("opening the envelope of secret {name}"))?,
-        );
+        })?;
+    let envelope = output
+        .ciphertext_for_recipient()
+        .ok_or_else(|| eyre!("KMS answered without a ciphertext for the recipient"))?;
+    Ok(envelope.as_ref().to_vec())
+}
+
+/// `err` and every error under it, each by its `Display`, with every credential's value
+/// cut out. The SDK error's own `Display` names only its kind ("service error"); KMS's
+/// code and message are further down. Not `DisplayErrorContext`, which also appends the
+/// error's `Debug`, and with it the raw HTTP response. KMS may quote the request back: an
+/// `InvalidSignatureException` carries the canonical request, its `x-amz-security-token`
+/// header included. The text goes to the host, through [`super::scrub_urls`].
+fn describe_kms_error(
+    err: &(dyn std::error::Error + 'static),
+    credentials: &Credentials,
+) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
     }
-    Ok(plaintexts)
+    for value in credentials.0.values().filter(|value| !value.is_empty()) {
+        let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        text = text
+            .replace(value.as_str(), "<redacted>")
+            .replace(&encoded, "<redacted>");
+    }
+    text
 }
 
 /// The credential under `name`, or why there is none.
@@ -310,6 +359,167 @@ mod tests {
         );
         // Cut short, it is refused rather than misread.
         assert!(unwrap_envelope(&ber[..ber.len() - 2], &recipient).is_err());
+    }
+
+    /// A KMS that answers every request with `status` and the JSON error `body`, the
+    /// first request's head kept in `seen`.
+    async fn stub_kms(
+        status: &'static str,
+        body: String,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // The head, then as much body as it announces.
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            let mut kept = kept.lock().unwrap();
+                            if kept.is_empty() {
+                                *kept = text[..end].to_string();
+                            }
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.1\r\n\
+                     x-amzn-requestid: 0b5e1d2c\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                stream.shutdown().await.ok();
+            }
+        });
+        (endpoint, seen)
+    }
+
+    #[tokio::test]
+    async fn a_kms_refusal_says_why_and_quotes_no_credential() {
+        const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        const SESSION_TOKEN: &str = "IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQ+t0k3n=";
+        let credentials = Credentials(
+            [
+                ("access_key_id", "ASIAEXAMPLEKEYID0001"),
+                ("secret_access_key", SECRET_KEY),
+                ("session_token", SESSION_TOKEN),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        );
+        // What KMS answers a request it cannot verify: the canonical request it expected,
+        // the session token in it, both as sent and as a query would carry it.
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(SESSION_TOKEN.as_bytes()).collect();
+        let message = format!(
+            "The request signature we calculated does not match the signature you provided. \
+             Check your AWS Secret Access Key and signing method.\n\nThe Canonical String \
+             for this request should have been\n'POST\n/\n\nhost:kms\n\
+             x-amz-security-token:{SESSION_TOKEN}\nx-amz-target:TrentService.Decrypt\n'\n\
+             (X-Amz-Security-Token={encoded})"
+        );
+        let body = serde_json::json!({
+            "__type": "InvalidSignatureException",
+            "message": message,
+        })
+        .to_string();
+        let (endpoint, seen) = stub_kms("400 Bad Request", body).await;
+        let kms = AwsNitroKms {
+            region: "us-east-1".into(),
+            key_id: "arn:aws:kms:us-east-1:111122223333:key/k".into(),
+            endpoint: Some(endpoint),
+        };
+        let client = kms_client(&kms, &credentials).unwrap();
+
+        let err = decrypt(
+            &client,
+            &kms,
+            &credentials,
+            "pk",
+            b"ciphertext",
+            b"document",
+        )
+        .await
+        .unwrap_err();
+        let text = super::super::scrub_urls(&format!("{err:#}"));
+
+        // The request was signed with the session token: the stub saw it, so the test
+        // would catch it coming back.
+        assert!(seen.lock().unwrap().contains(SESSION_TOKEN));
+        assert!(
+            text.starts_with("KMS Decrypt of secret pk: service error"),
+            "{text}"
+        );
+        assert!(text.contains("InvalidSignatureException"), "{text}");
+        assert!(
+            text.contains("does not match the signature you provided"),
+            "{text}"
+        );
+        assert!(text.contains("x-amz-security-token:<redacted>"), "{text}");
+        assert!(text.contains("X-Amz-Security-Token=<redacted>"), "{text}");
+        for secret in [SESSION_TOKEN, &encoded, SECRET_KEY, "ASIAEXAMPLEKEYID0001"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        // KMS's request id, for AWS support; not the raw response, whose headers
+        // DisplayErrorContext's Debug would print.
+        assert!(text.contains("0b5e1d2c"), "{text}");
+        assert!(!text.contains("x-amz-json"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_kms_says_why() {
+        // A port nothing listens on: bound, then let go.
+        let endpoint = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let credentials = Credentials(
+            [("access_key_id", "AKID"), ("secret_access_key", "SECRET")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        );
+        let kms = AwsNitroKms {
+            region: "us-east-1".into(),
+            key_id: "k".into(),
+            endpoint: Some(endpoint),
+        };
+        let client = kms_client(&kms, &credentials).unwrap();
+        let err = decrypt(&client, &kms, &credentials, "pk", b"c", b"d")
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("KMS Decrypt of secret pk: dispatch failure: "),
+            "{text}"
+        );
+        assert!(
+            text.len() > "KMS Decrypt of secret pk: dispatch failure: ".len() + 10,
+            "{text}"
+        );
     }
 
     #[test]
