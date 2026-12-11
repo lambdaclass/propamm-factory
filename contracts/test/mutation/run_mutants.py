@@ -59,8 +59,19 @@ I12 = " " * 12
 # (name, file, (old, new)), or a list of (old, new) where one bug takes more than one edit.
 MUTANTS = [
     # Owner-only functions, open to anyone.
-    ("access: pause", PROPAMM, open_to_anyone("function pause()")),
+    (
+        "access: pause",
+        PROPAMM,
+        drop(f"{I8}require(msg.sender == owner() || isPauser[msg.sender], UnauthorizedPauser(msg.sender));\n"),
+    ),
+    (
+        "access: pause refuses pausers",
+        PROPAMM,
+        ("msg.sender == owner() || isPauser[msg.sender]", "msg.sender == owner()"),
+    ),
     ("access: unpause", PROPAMM, open_to_anyone("function unpause()")),
+    ("access: addPauser", PROPAMM, open_to_anyone("function addPauser(address pauser)")),
+    ("access: removePauser", PROPAMM, open_to_anyone("function removePauser(address pauser)")),
     ("access: addPair", PROPAMM, open_to_anyone("function addPair(address tokenX, address tokenY, address vault)")),
     (
         "access: setPairVault",
@@ -165,6 +176,18 @@ MUTANTS = [
         ),
     ),
     ("pause: isActive stays true", PROPAMM, drop(f"{I8}if (paused()) return false;\n")),
+    (
+        "pause: addPauser for a pauser it already has",
+        PROPAMM,
+        drop(f"{I8}require(!isPauser[pauser], PauserAlreadyAuthorized(pauser));\n"),
+    ),
+    (
+        "pause: removePauser for an account that is not a pauser",
+        PROPAMM,
+        drop(f"{I8}require(isPauser[pauser], PauserNotAuthorized(pauser));\n"),
+    ),
+    ("pause: addPauser grants nothing", PROPAMM, drop(f"{I8}isPauser[pauser] = true;\n")),
+    ("pause: removePauser leaves the pauser in", PROPAMM, drop(f"{I8}isPauser[pauser] = false;\n")),
     # isActive, which makes quote's checks by hand so that it never reverts.
     ("isActive: answers for an unlisted pair", PROPAMM, drop(f"{I8}if (vault == address(0)) return false;\n")),
     (
