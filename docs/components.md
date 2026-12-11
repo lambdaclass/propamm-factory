@@ -71,6 +71,17 @@ reads every capacity before any leg fills, so two instances it lists must not fi
 output token from the same vault: when one instance replaces another, take the old one off the
 router's venue list first.
 
+An update can also carry a retail delta: a smaller spread, paid in place of the published one
+by a swap a venue has vouched for. The venue signs an attestation for the order, and the user
+sends the swap through a `Facilitator` (`contracts/src/Facilitator.sol`), which checks that
+the attestation is for that user and that order and then calls the instance's ordinary
+`swap`. From inside `swap`, and `quote` and `quoteFillable`, the instance asks a caller that
+is one of its Facilitators (`addFacilitator`, `removeFacilitator`) who signed, and prices at
+the retail delta when the signer is one of its retail signers (`addRetailSigner`,
+`removeRetailSigner`) and the attestation's nonce is unspent. Every other call keeps the
+published spread, and `IPropAMM` is unchanged. See [Retail flow](retail-flow.md) for the
+design and "Retail flow" in [the manual](manual.md) for the settings.
+
 Sources and tests are in [`contracts/`](../contracts/). `make test` runs the tests, and
 `make mutants` checks the tests themselves: it plants one bug at a time in the contracts and
 fails if any of them goes unnoticed.
