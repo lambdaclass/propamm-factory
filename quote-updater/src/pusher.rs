@@ -437,6 +437,20 @@ async fn run_inner(
     // The report ends in a newline and the output layer adds one per event.
     let rendered = report.render();
     tracing::info!("{}", rendered.strip_suffix('\n').unwrap_or(&rendered));
+    // A cap the chain is already over: the prices `--check` prints next would not go out,
+    // and a run started now would sit withdrawn from its first block. Said, not refused:
+    // the cap is doing what it was set to.
+    if let Some(cap) = args.flags.max_base_fee_gwei
+        && let Some(fee) = report
+            .base_fee
+            .filter(|fee| *fee > crate::U256::from(cap.wei()))
+    {
+        tracing::warn!(
+            "the base fee is {} gwei, over max_base_fee_gwei ({cap}): no pair quotes until \
+             it is back at or under it",
+            crate::feed::format_scaled(fee, 9)
+        );
+    }
     // Before `--check` branches, so the one surface built to catch a config mistake reports
     // it as well as the run refusing it.
     let collision = colliding_label(&report.rows);
@@ -535,6 +549,7 @@ async fn run_inner(
         price_decimals: args.flags.price_decimals,
         recorder: recorder.clone(),
         quote_id: args.flags.quote_id,
+        max_base_fee: args.flags.max_base_fee_gwei,
     };
 
     // A feed that never delivers aborts the whole process rather than starting the pairs
@@ -868,6 +883,13 @@ async fn run_inner(
             "a pair halted on its circuit breaker, so --once did not publish every \
              pair; see the trip reported above"
         );
+        // Likewise a pair whose block was over the cap: the run did not publish what it was
+        // asked to, so it fails rather than reporting success.
+        ensure!(
+            !(args.flags.once && health.any_gas_paused()),
+            "the base fee was over max_base_fee_gwei, so --once did not publish every pair; \
+             see the pause reported above"
+        );
         finish_recording(recording).await;
         return Ok(Outcome::Success);
     }
@@ -903,7 +925,8 @@ async fn run_inner(
     // concurrent tasks, and latency does not matter on a test path.
     if args.flags.once {
         for live in &lives {
-            push_update(&client, live, &opts, true).await?;
+            let mut gas = crate::gas::GasPause::new(opts.max_base_fee);
+            push_update(&client, live, &opts, true, &mut gas).await?;
         }
         return Ok(Outcome::Success);
     }
@@ -918,6 +941,12 @@ async fn run_inner(
     let mut pushes = 0u64;
     // Lanes whose halt was announced: once, not every tick (see `node::push_update`).
     let mut halted_said = std::collections::BTreeSet::new();
+    // Each lane's base-fee pause, beside it: kept across ticks so its start and end are
+    // each said once. Node mode never reloads, so `lives` is the set for the whole run.
+    let mut gas: Vec<_> = lives
+        .iter()
+        .map(|_| crate::gas::GasPause::new(opts.max_base_fee))
+        .collect();
     loop {
         tokio::select! {
             // A value, not a signal future: recreating this arm on every iteration cannot
@@ -946,7 +975,7 @@ async fn run_inner(
                 // it. All pairs share the tick, so one counter serves them all.
                 let check_runway = pushes.is_multiple_of(RUNWAY_CHECK_BLOCKS);
                 pushes += 1;
-                for live in &lives {
+                for (live, gas) in lives.iter().zip(gas.iter_mut()) {
                     // A tripped lane is halted here too, and there is no reload to re-arm
                     // it: said once, then skipped rather than refused on every tick.
                     if let Some(trip) = live.latch.tripped() {
@@ -962,7 +991,7 @@ async fn run_inner(
                     }
                     // A failed push (RPC blip, stale feed, dropped tx) must not stop the
                     // other pairs or kill the service; the next tick samples fresh values.
-                    if let Err(err) = push_update(&client, live, &opts, check_runway).await {
+                    if let Err(err) = push_update(&client, live, &opts, check_runway, gas).await {
                         tracing::warn!(
                             "[{}] push from {:#x} failed (will retry next tick): {err:#}",
                             live.pair.label,

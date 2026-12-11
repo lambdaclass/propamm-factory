@@ -24,6 +24,11 @@ route:
     # A config change is a record, not a problem: sent once, never re-sent.
     - matchers: ['alertname="PusherConfigChanged"']
       receiver: audit
+    # A base-fee pause past 30 minutes: a ticket, re-sent hourly rather than every 4h, so a
+    # long one stays in view while it lasts.
+    - matchers: ['alertname="PusherGasPaused"']
+      receiver: ticket
+      repeat_interval: 1h
 
 # A symptom with a cause already paging is not sent on its own.
 inhibit_rules:

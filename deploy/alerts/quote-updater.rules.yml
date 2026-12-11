@@ -860,3 +860,28 @@ groups:
             the us_market_hours guard has withdrawn every quote since. Through the backoffice
             API, list the next year's NYSE holidays and early closes in the pair's guard
             stanza and move listed_through; the change applies without a restart.
+
+      # The base-fee cap (`max_base_fee_gwei`) holding the updater off the market. A pause is
+      # configured, not a fault, and short ones are routine when gas spikes, so nothing is
+      # said until one has lasted 30 minutes: by then the vault has been out of the market
+      # long enough that someone may want to raise the cap. Re-sent every hour while it lasts
+      # (its own route in ../alertmanager/alertmanager.yml), and resolved when quoting
+      # resumes, which the ticket receiver posts.
+      #
+      # `max`, not per pair: the cap is one number for the whole updater, so a pause is the
+      # updater's and is said once, not once per pair. It also keeps a pair restarted
+      # mid-pause, whose gauge starts at 0 until its first block, from resetting the `for`.
+      # A block back at or under the cap does reset it: this is 30 minutes of pause without a
+      # break.
+      - alert: PusherGasPaused
+        expr: max(quote_updater_gas_paused) == 1
+        for: 30m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Quoting paused for over 30 minutes: the base fee is over max_base_fee_gwei"
+          description: >-
+            For at least 30 minutes the latest block's base fee has been above
+            max_base_fee_gwei, so the updater has withdrawn every quote and signed nothing.
+            This is the cap doing what it was set to: quoting resumes on its own on the first
+            block back at or under it, and this resolves then. To quote through it, raise
+            max_base_fee_gwei in config.toml and restart the updater.
