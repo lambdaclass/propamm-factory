@@ -171,22 +171,12 @@ MUTANTS = [
         PROPAMM,
         (
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
-            f"{I8}if (payer == address(this)) {{\n"
-            f"{I12}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
-            f"{I8}}} else {{\n"
-            f"{I12}IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);\n"
-            f"{I8}}}\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, delivered, recipient);\n",
             f"{I8}uint256 before = IERC20(tokenOut).balanceOf(recipient);\n"
             f"{I8}emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, realAmountOut, recipient);\n"
-            f"{I8}if (payer == address(this)) {{\n"
-            f"{I12}IERC20(tokenIn).safeTransfer(vault, amountIn);\n"
-            f"{I8}}} else {{\n"
-            f"{I12}IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);\n"
-            f"{I8}}}\n"
             f"{I8}IERC20(tokenOut).safeTransferFrom(vault, recipient, realAmountOut);\n"
             f"{I8}uint256 delivered = IERC20(tokenOut).balanceOf(recipient) - before;\n"
             f"{I8}require(delivered >= minAmountOut, InsufficientOutput(minAmountOut, delivered));\n",

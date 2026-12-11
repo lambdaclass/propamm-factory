@@ -390,7 +390,8 @@ contract PropAMM is
     }
 
     /// @notice ERC-165. `PropAMMRouter` checks for `IPropAMMFillable` here before pricing this
-    /// instance through `quoteFillable`. `IPropAMM` is reported too, for off-chain discovery.
+    /// instance through `quoteFillable`. `IPropAMMPullPayment` is reported for callers that pay
+    /// through `swapPull`, and `IPropAMM` for off-chain discovery.
     function supportsInterface(bytes4 interfaceId) public view override returns (bool) {
         return interfaceId == type(IPropAMMFillable).interfaceId || interfaceId == type(IPropAMM).interfaceId
             || interfaceId == type(IPropAMMPullPayment).interfaceId || super.supportsInterface(interfaceId);
