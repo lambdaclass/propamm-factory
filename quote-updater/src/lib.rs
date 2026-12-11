@@ -103,6 +103,7 @@ mod rpc;
 #[cfg(test)]
 mod rpc_mock;
 mod service;
+mod size_table;
 mod state;
 pub mod stocks;
 mod supervisor;
