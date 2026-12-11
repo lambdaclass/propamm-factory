@@ -100,8 +100,9 @@ quote-updater --config /run/quote-updater/config.toml --enclave /app/enclave.tom
    the run. The link is accepted once. If the boot helper restarts, closes its end, or
    takes no frame for 5 seconds, the link is down for the rest of the run: the run goes on
    quoting, and a change made from then on (a halt included) is still applied, but NOT
-   persisted to the host: the operator is told so, on the log and on the backoffice's
-   banner, and the change is lost at the next restart. The enclave needs a restart to be
+   persisted to the host: the operator is told so in the backoffice's answer to that change
+   (not on the log, which reaches the host over the same link), and the change is lost at
+   the next restart. The enclave needs a restart to be
    reached again.
 
    The host does not acknowledge a config, so "persisted" means handed to the link while
@@ -148,7 +149,9 @@ google = { client_id = "….apps.googleusercontent.com", allowed_domains = ["exa
 ## The boot helper's protocol
 
 The host side is yours to write; this is all it needs, on any platform. Frames in both
-directions are a 4-byte big-endian length followed by JSON.
+directions are a 4-byte big-endian length followed by JSON, at most 8 MiB: the run cuts a
+log line to 64 KiB, and a change whose sealed config would not fit is applied but answered
+as not persisted.
 
 The host sends, once, on connecting:
 

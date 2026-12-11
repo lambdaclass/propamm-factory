@@ -429,13 +429,113 @@ pub fn host() -> Option<&'static Host> {
     if active() { HOST.get() } else { None }
 }
 
+/// The longest log line sent to the host, in bytes; the rest is cut. A line quotes whatever
+/// its error does, a venue's whole answer included, and a frame over the protocol's bound
+/// cannot be sent: this keeps every line far under it, escaped JSON (six bytes for a
+/// control character) included.
+const MAX_LOG_LINE: usize = 64 * 1024;
+
+/// `line`, cut to [`MAX_LOG_LINE`] bytes on a character boundary, saying how much went.
+fn cap_line(line: String) -> String {
+    if line.len() <= MAX_LOG_LINE {
+        return line;
+    }
+    let mut end = MAX_LOG_LINE;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} … ({} bytes cut)", &line[..end], line.len() - end)
+}
+
+/// The kind of a frame the run sends, as the protocol names it.
+fn kind(message: &RunMessage) -> &'static str {
+    match message {
+        RunMessage::Ready { .. } => "ready",
+        RunMessage::Failed { .. } => "failed",
+        RunMessage::Log { .. } => "log",
+        RunMessage::Config { .. } => "config",
+    }
+}
+
+/// Writes one frame [`protocol::encode`] made, taking the link for down if it cannot: the
+/// host's end is gone, or has not taken the frame in [`WRITE_TIMEOUT`].
+async fn deliver<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8], up: &AtomicBool) {
+    let failed = match tokio::time::timeout(WRITE_TIMEOUT, protocol::write_body(writer, body)).await
+    {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(format!("{err:#}")),
+        // Cut off mid-frame, if it had begun: the stream is no longer aligned on a frame, so
+        // nothing more is written to it either way.
+        Err(_) => Some(format!(
+            "the host has not taken a frame in {}s",
+            WRITE_TIMEOUT.as_secs()
+        )),
+    };
+    if let Some(why) = failed {
+        // The host's end is gone or stuck, and the link is never accepted again: the run goes
+        // on without it, quoting does not depend on it, and a save from now on says it was
+        // not persisted (`config_written`).
+        up.store(false, Ordering::SeqCst);
+        // Not `tracing`: the operator layer would route the line back into this channel. A
+        // debug console is the one place left.
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("the channel to the host is down: {why}");
+        }
+    }
+}
+
 impl Host {
+    /// The channel to the host over `writer`, and the task that writes what is sent on it,
+    /// in order, for as long as the link is up.
+    fn start<W>(mut writer: W, seal_key: [u8; seal::KEY_LEN]) -> Self
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (out, mut pending) = mpsc::unbounded_channel();
+        let up = Arc::new(AtomicBool::new(true));
+        let writer_up = Arc::clone(&up);
+        tokio::spawn(async move {
+            while let Some(message) = pending.recv().await {
+                match message {
+                    Outgoing::Frame(frame) if writer_up.load(Ordering::SeqCst) => {
+                        match protocol::encode(&frame) {
+                            Ok(body) => deliver(&mut writer, &body, &writer_up).await,
+                            // Refused before a byte was written, so the stream is still
+                            // aligned and the host still reading: this frame is the run's
+                            // mistake, not the link's. It is dropped, and said, and the link
+                            // stays up for every frame after it.
+                            Err(err) => {
+                                let note = RunMessage::Log {
+                                    stream: "stderr".to_owned(),
+                                    line: format!(
+                                        "a {} frame was not sent to the host: {err:#}",
+                                        kind(&frame)
+                                    ),
+                                };
+                                if let Ok(body) = protocol::encode(&note) {
+                                    deliver(&mut writer, &body, &writer_up).await;
+                                }
+                            }
+                        }
+                    }
+                    Outgoing::Frame(_) => {}
+                    Outgoing::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self { out, seal_key, up }
+    }
+
     /// Sends one log line to the host, every URL in it cut to its scheme and host (see
-    /// [`scrub_urls`]). Never blocks: the channel is unbounded and the writer task drains it.
+    /// [`scrub_urls`]) and the line to [`MAX_LOG_LINE`]. Never blocks: the channel is
+    /// unbounded and the writer task drains it.
     pub fn log(&self, stream: &str, line: &str) {
         let _ = self.out.send(Outgoing::Frame(RunMessage::Log {
             stream: stream.to_owned(),
-            line: scrub_urls(line),
+            line: cap_line(scrub_urls(line)),
         }));
     }
 
@@ -458,6 +558,9 @@ impl Host {
     /// `true` is not an acknowledgement: the host answers none. A config queued just before
     /// the link fails, or in the [`WRITE_TIMEOUT`] before a host that stopped reading is
     /// given up on, is dropped with the link, and the host keeps the one before it.
+    ///
+    /// A config whose frame would be over the protocol's bound is `false` too: it cannot be
+    /// sent, nor handed back at the next boot, so the host keeps the one before it.
     #[must_use]
     pub fn config_written(&self, path: &Path) -> bool {
         let sealed = std::fs::read(path)
@@ -467,10 +570,18 @@ impl Host {
             Err(err) => format!("{err:#}"),
             Ok(_) if !self.up.load(Ordering::SeqCst) => "the link to the host is down".to_owned(),
             Ok(sealed) => {
-                let _ = self.out.send(Outgoing::Frame(RunMessage::Config {
+                let frame = RunMessage::Config {
                     sealed: base64::engine::general_purpose::STANDARD.encode(sealed),
-                }));
-                return true;
+                };
+                // Encoded here as well as by the writer, so a config too large to send is
+                // answered as not kept, rather than as queued and then dropped.
+                match protocol::encode(&frame) {
+                    Ok(_) => {
+                        let _ = self.out.send(Outgoing::Frame(frame));
+                        return true;
+                    }
+                    Err(err) => format!("the sealed config is too large to send: {err:#}"),
+                }
             }
         };
         tracing::warn!(
@@ -580,53 +691,10 @@ where
     }
     let (booted, seal_key) = outcome?;
 
-    let (out, mut pending) = mpsc::unbounded_channel();
-    let up = Arc::new(AtomicBool::new(true));
-    let reader_up = Arc::clone(&up);
-    HOST.set(Host {
-        out,
-        seal_key,
-        up: Arc::clone(&up),
-    })
-    .map_err(|_| eyre!("the channel to the host was set up twice"))?;
-    tokio::spawn(async move {
-        while let Some(message) = pending.recv().await {
-            match message {
-                Outgoing::Frame(frame) if up.load(Ordering::SeqCst) => {
-                    let failed =
-                        match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame))
-                            .await
-                        {
-                            Ok(Ok(())) => None,
-                            Ok(Err(err)) => Some(format!("{err:#}")),
-                            // Cut off mid-frame, if it had begun: the stream is no longer
-                            // aligned on a frame, so nothing more is written to it either way.
-                            Err(_) => Some(format!(
-                                "the host has not taken a frame in {}s",
-                                WRITE_TIMEOUT.as_secs()
-                            )),
-                        };
-                    if let Some(why) = failed {
-                        // The host's end is gone or stuck, and the link is never accepted
-                        // again: the run goes on without it, quoting does not depend on it,
-                        // and a save from now on says it was not persisted
-                        // (`config_written`).
-                        up.store(false, Ordering::SeqCst);
-                        // Not `tracing`: the operator layer would route the line back into
-                        // this channel. A debug console is the one place left.
-                        #[allow(clippy::print_stderr)]
-                        {
-                            eprintln!("the channel to the host is down: {why}");
-                        }
-                    }
-                }
-                Outgoing::Frame(_) => {}
-                Outgoing::Flush(done) => {
-                    let _ = done.send(());
-                }
-            }
-        }
-    });
+    let host = Host::start(writer, seal_key);
+    let reader_up = Arc::clone(&host.up);
+    HOST.set(host)
+        .map_err(|_| eyre!("the channel to the host was set up twice"))?;
     tokio::spawn(async move {
         loop {
             // A frame that arrived whole but does not parse (a kind this build does not know,
@@ -1236,6 +1304,100 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
             std::fs::read_to_string(&config_path).unwrap(),
             "[settings]\nrequote_ms = 30\n"
         );
+    }
+
+    /// A channel to a host at the other end of an in-memory link, without the process-wide
+    /// [`HOST`], which only one test can set: the host's reading end, and the run's reading
+    /// end, kept so the link stays open.
+    fn channel(
+        seal_key: [u8; seal::KEY_LEN],
+    ) -> (
+        Host,
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    ) {
+        let (host_end, run_end) = tokio::io::duplex(1 << 16);
+        let (host_reader, _host_writer) = tokio::io::split(host_end);
+        let (run_reader, run_writer) = tokio::io::split(run_end);
+        // The host's writing half is dropped: only the reading end matters to the writer.
+        (Host::start(run_writer, seal_key), host_reader, run_reader)
+    }
+
+    /// A frame over the protocol's bound is refused before a byte of it is written, so it
+    /// is the run's mistake and not the link's: dropped, said to the host, and every frame
+    /// after it still arrives. A log line quoting a venue's whole answer was once enough to
+    /// take the link down for the rest of the run.
+    #[tokio::test]
+    async fn a_frame_over_the_bound_is_dropped_and_the_link_stays_up() {
+        let key = [5u8; seal::KEY_LEN];
+        let (host, mut host_reader, _run_reader) = channel(key);
+        // Past `log`, which cuts a line long before this.
+        let _ = host.out.send(Outgoing::Frame(RunMessage::Log {
+            stream: "stderr".into(),
+            line: "x".repeat(protocol::MAX_FRAME),
+        }));
+        let RunMessage::Log { line, .. } = next_frame(&mut host_reader).await else {
+            panic!("expected the note on the dropped frame");
+        };
+        assert!(line.contains("a log frame was not sent"), "{line}");
+        assert!(host.up.load(Ordering::SeqCst), "the link stays up");
+        host.log("stdout", "after");
+        assert_eq!(
+            next_frame(&mut host_reader).await,
+            RunMessage::Log {
+                stream: "stdout".into(),
+                line: "after".into(),
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[settings]\n").unwrap();
+        assert!(host.config_written(&path));
+        assert!(matches!(
+            next_frame(&mut host_reader).await,
+            RunMessage::Config { .. }
+        ));
+    }
+
+    /// A log line is cut to [`MAX_LOG_LINE`] bytes, on a character boundary, saying how
+    /// much went; a short one is left as it is.
+    #[tokio::test]
+    async fn a_long_log_line_is_cut_before_it_reaches_the_host() {
+        let (host, mut host_reader, _run_reader) = channel([6u8; seal::KEY_LEN]);
+        // Nine megabytes, with a two-byte character across the cut.
+        let long = format!("{}é{}", "a".repeat(MAX_LOG_LINE - 1), "b".repeat(9 << 20));
+        host.log("stderr", &long);
+        let RunMessage::Log { line, .. } = next_frame(&mut host_reader).await else {
+            panic!("expected the cut line");
+        };
+        let kept = MAX_LOG_LINE - 1;
+        assert_eq!(&line[..kept], &long[..kept]);
+        assert!(
+            line.ends_with(&format!("… ({} bytes cut)", long.len() - kept)),
+            "{}",
+            &line[kept..]
+        );
+        assert!(host.up.load(Ordering::SeqCst));
+        assert_eq!(cap_line("short".into()), "short");
+    }
+
+    /// A config too large for a frame is answered as not persisted, rather than as queued
+    /// and then dropped by the writer, and leaves the link up for the next one.
+    #[tokio::test]
+    async fn a_config_too_large_to_send_is_not_persisted() {
+        let (host, mut host_reader, _run_reader) = channel([7u8; seal::KEY_LEN]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Base64 makes four bytes of three: this seals to a frame over the bound.
+        std::fs::write(&path, "#".repeat(protocol::MAX_FRAME / 4 * 3 + 1)).unwrap();
+        assert!(!host.config_written(&path));
+        assert!(host.up.load(Ordering::SeqCst), "the link stays up");
+        std::fs::write(&path, "[settings]\n").unwrap();
+        assert!(host.config_written(&path));
+        assert!(matches!(
+            next_frame(&mut host_reader).await,
+            RunMessage::Config { .. }
+        ));
     }
 
     /// The next frame the run sent the host, or a failure rather than a hang: the writer

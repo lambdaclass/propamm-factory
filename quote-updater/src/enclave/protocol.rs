@@ -95,15 +95,30 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    write_body(writer, &encode(message)?).await
+}
+
+/// One frame's JSON, refused if it is over [`MAX_FRAME`]: what [`write_frame`] checks before
+/// it writes a byte, so a sender can tell a frame that is too large (the stream still
+/// aligned, nothing written) from a stream that broke.
+pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(message)?;
     ensure!(
         body.len() <= MAX_FRAME,
-        "frame of {} bytes exceeds the protocol's bound",
+        "frame of {} bytes exceeds the protocol's bound of {MAX_FRAME}",
         body.len()
     );
+    Ok(body)
+}
+
+/// Writes a frame [`encode`] made: the length, then the JSON.
+pub async fn write_body<W>(writer: &mut W, body: &[u8]) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = u32::try_from(body.len()).map_err(|_| eyre!("frame too long"))?;
     writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&body).await?;
+    writer.write_all(body).await?;
     writer.flush().await?;
     Ok(())
 }
