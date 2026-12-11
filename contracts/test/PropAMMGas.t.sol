@@ -6,6 +6,8 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
+import {Facilitator} from "../src/Facilitator.sol";
+import {IFacilitator} from "../src/interfaces/IFacilitator.sol";
 import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 
@@ -147,6 +149,56 @@ contract PropAMMGasTest is Test {
         propAmm.swap(WETH, USDT, fill, out, trader, block.timestamp);
         vm.snapshotGasLastCall("swap");
 
+        assertEq(MockToken(USDT).balanceOf(trader), out);
+    }
+
+    /// The same leg as retail flow, through the Facilitator, for the record of what it costs
+    /// over `swap`: taking the input from the caller, recovering the signer, the PropAMM's
+    /// question to the Facilitator, the nonce's fresh storage word, and one more log.
+    function test_gas_swapThroughTheFacilitator() public {
+        (address signer, uint256 key) = makeAddrAndKey("venue");
+        Facilitator facilitator = new Facilitator();
+        vm.startPrank(owner);
+        propAmm.addRetailSigner(signer);
+        propAmm.addFacilitator(address(facilitator));
+        vm.stopPrank();
+        MockPUR(ORACLE).setState(5e14 | (((1 << 31) | 200) << 184), 1600e18);
+
+        // Half of what the vault fills at `delta`: at the retail delta the whole of it would pay
+        // out more than the vault holds.
+        (uint256 fill,) = propAmm.quoteFillable(WETH, USDT, 10_000e18);
+        fill /= 2;
+        IFacilitator.RetailAttestation memory attestation = IFacilitator.RetailAttestation({
+            account: trader,
+            tokenIn: WETH,
+            tokenOut: USDT,
+            maxAmountIn: fill,
+            expiry: block.timestamp,
+            nonce: 1,
+            label: "app"
+        });
+        bytes32 structHash = keccak256(
+            abi.encode(
+                keccak256(
+                    "RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAmountIn,uint256 expiry,uint256 nonce,bytes32 label)"
+                ),
+                attestation
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(key, keccak256(abi.encodePacked("\x19\x01", facilitator.domainSeparator(), structHash)));
+        MockToken(WETH).mint(trader, fill);
+        vm.prank(trader);
+        MockToken(WETH).approve(address(facilitator), fill);
+        uint256 plain = propAmm.quote(WETH, USDT, fill);
+
+        vm.prank(trader);
+        uint256 out = facilitator.swap(
+            address(propAmm), WETH, USDT, fill, 0, trader, block.timestamp, attestation, abi.encodePacked(r, s, v)
+        );
+        vm.snapshotGasLastCall("swap_throughTheFacilitator");
+
+        assertGt(out, plain);
         assertEq(MockToken(USDT).balanceOf(trader), out);
     }
 

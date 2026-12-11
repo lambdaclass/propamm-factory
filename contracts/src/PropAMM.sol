@@ -169,7 +169,7 @@ contract PropAMM is
     /// one, so a retail delta of zero can be told from none; the 31 below it are the delta in 1e-6.
     uint256 constant RETAIL_SHIFT = 184;
     uint256 constant RETAIL_SET = 1 << 31;
-    uint256 constant RETAIL_UNIT = 1e12;
+    uint256 constant RETAIL_SCALE = 1e6;
 
     TokenPair[] public tokenPairs;
 
@@ -633,7 +633,7 @@ contract PropAMM is
         if (retail) {
             uint256 field = (slots[0] >> RETAIL_SHIFT) & type(uint32).max;
             if (field & RETAIL_SET != 0) {
-                uint256 retailDelta = (field ^ RETAIL_SET) * RETAIL_UNIT;
+                uint256 retailDelta = (field ^ RETAIL_SET) * (SPREAD_SCALE / RETAIL_SCALE);
                 require(retailDelta <= p.delta, RetailDeltaAboveDelta(retailDelta, p.delta));
                 p.delta = retailDelta;
             }
