@@ -350,10 +350,16 @@ line pointing the database's name at it (the name its certificate is for, since
 Every tunnelled connection holds file descriptors inside the enclave; the image's
 entrypoint raises the limit to the hard one, and the enclave holds at most 144 connections
 at once on each inbound tunnel, the backoffice's included; past that they wait on the host.
-A backoffice connection gets 10 seconds for its TLS handshake. Neither bounds how many
-connections one client takes: whatever accepts the backoffice's connections on the host
-(the proxy in front of its vsock port) should limit connections and their rate per source
-address, so one address cannot take every slot.
+A backoffice connection gets 10 seconds for its TLS handshake, and nothing after it: a
+connection that completes the handshake and then sends nothing, before any sign-in, keeps
+its slot for as long as its client keeps it open, so 144 of them, from anywhere that reaches
+the port, lock the backoffice out until they close. So whatever accepts the backoffice's
+connections on the host (the proxy in front of its vsock port, and the metrics port's
+likewise) should both limit connections and their rate per source address, so one address
+cannot take every slot, and close a connection that sends nothing for a while (a minute or
+two: an open preview sends twice a second; HAProxy's `timeout client`, nginx's stream
+`proxy_timeout`), so many addresses cannot either. A limit per address alone does not stop
+the second.
 
 ### The image
 
