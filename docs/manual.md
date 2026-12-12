@@ -175,9 +175,9 @@ The venues, and how each spells a market (wrapped tokens are spelled as the unde
 | `kraken` | `ETH/USD` | ticker stream (v2) |
 | `okx` | `ETH-USDC` | tickers stream |
 | `bybit` | `ETHUSDC` | level-1 order book stream |
-| `kucoin` | `ETH-USDC` | level-1 order book stream, socket URL fetched over HTTP first |
+| `kucoin` | `ETH-USDC` | level-1 order book stream, socket URL fetched over HTTP first; the book as it stands is read once over REST on each connection, since the stream sends only changes |
 | `bitget` | `ETHUSDC` | ticker stream |
-| `gate` | `ETH_USDC` | book_ticker stream |
+| `gate` | `ETH_USDC` | book_ticker stream; the book as it stands is read once over REST on each connection, since the stream sends only changes |
 | `mexc` | `ETHUSDC` | REST, polled every second (its stream is protobuf-only) |
 | `ondo` | `AAPLon` | Ondo's own price for one of its stock tokens, polled every second with the key in `ONDO_API_KEY` (docs/stocks.md) |
 

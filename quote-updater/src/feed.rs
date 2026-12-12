@@ -494,7 +494,11 @@ pub fn spawn_feed(
                             url,
                             subscribe,
                             keepalive,
-                        }) => feed.read_stream(&url, &subscribe, &keepalive).await,
+                            snapshot,
+                        }) => {
+                            feed.read_stream(&url, &subscribe, &keepalive, snapshot.as_deref())
+                                .await
+                        }
                         Ok(Connection::Poll {
                             url,
                             headers,
@@ -583,6 +587,7 @@ impl Feed {
         url: &str,
         subscribe: &[String],
         keepalive: &Keepalive,
+        snapshot: Option<&str>,
     ) -> Result<()> {
         let Feed {
             venue, symbol, tx, ..
@@ -604,6 +609,16 @@ impl Feed {
         // in place, and from that moment on it no longer describes a book anyone can trade —
         // so it must be allowed to age out. See the Ping/Pong arm below.
         let mut sample_is_current = false;
+        // The book as it stands, for a venue whose stream says nothing until the book next
+        // changes: on a market that is sitting still that is no first price for as long as
+        // it sits, and a pair that needs this venue to start does not start. Asked for
+        // once the subscribe is out and read alongside the stream, so a slow or failed
+        // answer holds nothing up. It is dropped if the stream has priced the book by the
+        // time it lands, since a change the stream reported is the later word of the two.
+        let seed = self.fetch_snapshot(snapshot);
+        tokio::pin!(seed);
+        let mut seeding = snapshot.is_some();
+        let mut stream_priced = false;
         // On a clock rather than after a silence: a busy stream never goes quiet, and the
         // venues that require a ping would close the socket while frames were still
         // arriving. See PING_INTERVAL. The first ping is one interval out: the subscribe
@@ -623,6 +638,17 @@ impl Feed {
                     ws.send(probe).await.wrap_err("ping failed")?;
                     continue;
                 }
+                quote = &mut seed, if seeding => {
+                    seeding = false;
+                    if let (Some(quote), false) = (quote, stream_priced) {
+                        self.on_quote(
+                            quote_from_book(quote, self.decimals, self.invert),
+                            None,
+                            &mut sample_is_current,
+                        );
+                    }
+                    continue;
+                }
                 // Its own deadline from the last frame, not a check on the ping grid: the
                 // grid is laid down at connect and a frame can land anywhere on it, so a
                 // check that ran only on ticks would hang up to one ping late. A fresh
@@ -636,7 +662,9 @@ impl Feed {
             };
             last_inbound = tokio::time::Instant::now();
             match msg? {
-                Message::Text(text) => self.on_frame(&text, &mut sample_is_current),
+                Message::Text(text) => {
+                    stream_priced |= self.on_frame(&text, &mut sample_is_current);
+                }
                 Message::Close(_) => return Ok(()),
                 // A live socket with no book change means the last mid is still current
                 // (bookTicker emits on every change), so liveness refreshes the sample.
@@ -658,6 +686,41 @@ impl Feed {
 }
 
 impl Feed {
+    /// A stream venue's `snapshot`, read: the book as it stands, or `None` for a venue that
+    /// names none and for a fetch that failed. A failure is said and nothing more: the
+    /// stream is the feed, and its next frame prices the book as it always did.
+    async fn fetch_snapshot(&self, url: Option<&str>) -> Option<Quote> {
+        let url = url?;
+        let Feed {
+            venue,
+            symbol,
+            http,
+            ..
+        } = self;
+        let read = async {
+            let body = http
+                .get(url)
+                .send()
+                .await
+                .wrap_err("request failed")?
+                .error_for_status()
+                .wrap_err("request refused")?
+                .text()
+                .await
+                .wrap_err("body unreadable")?;
+            venue.parse_snapshot(&body)
+        };
+        match read.await {
+            Ok(quote) => Some(quote),
+            Err(err) => {
+                tracing::warn!(
+                    "[{symbol}] {venue}: could not read the book as it stands: {err:#}; the                      first price waits for the book's next change"
+                );
+                None
+            }
+        }
+    }
+
     /// Fetches the resource every `every` for as long as the fetches keep working: a polled
     /// venue's equivalent of one connection. A failed fetch ends the "connection", so the
     /// caller's redial loop reports it and comes back after RECONNECT_DELAY, and the
@@ -709,8 +772,44 @@ impl Feed {
     }
 
     /// One inbound text, from a stream frame or a polled body, through the venue's parser
-    /// and the shared scaling into the channel and the metrics.
-    fn on_frame(&self, text: &str, sample_is_current: &mut bool) {
+    /// and the shared scaling into the channel and the metrics. Whether the text stated a
+    /// price, usable or not: the venue's own word on the book, which a snapshot still on
+    /// its way must not be written over.
+    fn on_frame(&self, text: &str, sample_is_current: &mut bool) -> bool {
+        let Feed {
+            venue,
+            decimals,
+            invert,
+            tx,
+            ..
+        } = self;
+        match venue.parse_stamped(text).map_err(Rejected::malformed) {
+            // A frame that carries no price (an acknowledgement, a heartbeat, a text pong)
+            // is a sign of life and nothing more: the same as a protocol Ping.
+            Ok(None) => {
+                refresh_if_current(tx, *sample_is_current);
+                false
+            }
+            Ok(Some((quote, event))) => {
+                let quote = quote_from_book(quote, *decimals, *invert);
+                self.on_quote(quote, event, sample_is_current);
+                true
+            }
+            Err(err) => {
+                self.on_quote(Err(err), None, sample_is_current);
+                false
+            }
+        }
+    }
+
+    /// A price the venue stated, scaled or refused, into the channel and the metrics.
+    /// `event` is the exchange's own time for it, when it carries one.
+    fn on_quote(
+        &self,
+        quote: std::result::Result<(U256, U256), Rejected>,
+        event: Option<SystemTime>,
+        sample_is_current: &mut bool,
+    ) {
         let Feed {
             venue,
             symbol,
@@ -722,17 +821,6 @@ impl Feed {
             ..
         } = self;
         let (venue, decimals, invert) = (*venue, *decimals, *invert);
-        let parsed = venue.parse_stamped(text).map_err(Rejected::malformed);
-        let (quote, event) = match parsed {
-            // A frame that carries no price (an acknowledgement, a heartbeat, a text pong)
-            // is a sign of life and nothing more: the same as a protocol Ping.
-            Ok(None) => {
-                refresh_if_current(tx, *sample_is_current);
-                return;
-            }
-            Ok(Some((quote, event))) => (quote_from_book(quote, decimals, invert), event),
-            Err(err) => (Err(err), None),
-        };
         match quote {
             Ok((delta, mid)) => {
                 let (at, wall) = (Instant::now(), SystemTime::now());
@@ -2019,5 +2107,132 @@ mod tests {
                 .unwrap()
                 .contains(r#"pair="USDC/USDT",reason="one_sided",venue="binance"} 1"#)
         );
+    }
+
+    /// A stand-in for a venue whose stream speaks only when the book changes, in KuCoin's
+    /// dialect: the `bullet-public` call that hands out the socket, the REST `level1` that
+    /// answers the book as it stands after `snapshot_delay`, and a socket that welcomes,
+    /// sends `first_frame` if there is one, and from then on only answers pings. Returns
+    /// the REST address, which is the endpoint the feed is given.
+    async fn quiet_kucoin(
+        first_frame: Option<&'static str>,
+        snapshot_delay: Duration,
+    ) -> std::net::SocketAddr {
+        use axum::{Router, routing::get, routing::post};
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket_addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = socket.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let _ = ws
+                        .send(Message::text(r#"{"id":"w","type":"welcome"}"#))
+                        .await;
+                    if let Some(frame) = first_frame {
+                        let _ = ws.send(Message::text(frame)).await;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(&msg, Message::Text(text) if text.contains("ping"))
+                            && ws
+                                .send(Message::text(r#"{"id":"1","type":"pong"}"#))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let app = Router::new()
+            .route(
+                "/api/v1/bullet-public",
+                post(move || async move {
+                    format!(
+                        r#"{{"code":"200000","data":{{"token":"t","instanceServers":[{{"endpoint":"ws://{socket_addr}/"}}]}}}}"#
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/market/orderbook/level1",
+                get(move || async move {
+                    tokio::time::sleep(snapshot_delay).await;
+                    r#"{"code":"200000","data":{"time":1704873323416,"bestBid":"0.9998","bestAsk":"1.0000"}}"#
+                }),
+            );
+        let rest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = rest.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(rest, app).await.unwrap() });
+        addr
+    }
+
+    /// A book that is sitting still has a first price. The stream never sends one here, as
+    /// a venue that reports only changes does not while nothing changes, so the sample can
+    /// only have come from the book read once over HTTP. It then stays fresh the way any
+    /// quiet book's does, by the pongs, and it is aged by its fetch: the venue's lag reads
+    /// as unstamped, since the book may have stood for any length of time.
+    #[tokio::test]
+    async fn a_quiet_book_is_priced_from_its_snapshot() {
+        let addr = quiet_kucoin(None, Duration::ZERO).await;
+        let metrics = test_metrics();
+        let connected = Connected::default();
+        let mut rx = spawn_feed(
+            Arc::new(http_client()),
+            VenueId::Kucoin,
+            &format!("http://{addr}"),
+            "ETH-USDC",
+            8,
+            false,
+            adopted(&metrics),
+            None,
+            connected.clone(),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.is_some()))
+            .await
+            .expect("a quiet book had no first price")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.mid, U256::from(99_990_000u64));
+        assert_eq!(metrics.ticks.get(), 1);
+        assert_eq!(metrics.sample_current.get(), 1.0);
+        assert_eq!(connected.price_lag(), Some(PriceLag::Unstamped));
+        // Still the book a ping later: the snapshot is refreshed by liveness like a frame.
+        tokio::time::timeout(
+            PING_INTERVAL * 2,
+            rx.wait_for(|s| s.as_ref().is_some_and(|s| s.at > first.at)),
+        )
+        .await
+        .expect("a pong did not refresh the snapshot's sample")
+        .unwrap();
+    }
+
+    /// A change the stream reported before the snapshot's answer landed is the later word
+    /// on the book, and the answer does not write over it.
+    #[tokio::test]
+    async fn a_snapshot_does_not_write_over_a_price_the_stream_sent_first() {
+        let frame = r#"{"type":"message","topic":"/spotMarket/level1:ETH-USDC","subject":"level1","data":{"asks":["2.0000","1"],"bids":["2.0000","1"],"timestamp":1704873323416}}"#;
+        let addr = quiet_kucoin(Some(frame), Duration::from_millis(500)).await;
+        let metrics = test_metrics();
+        let mut rx = spawn_feed(
+            Arc::new(http_client()),
+            VenueId::Kucoin,
+            &format!("http://{addr}"),
+            "ETH-USDC",
+            8,
+            false,
+            adopted(&metrics),
+            None,
+            Default::default(),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.is_some()))
+            .await
+            .expect("no price from the stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.mid, U256::from(200_000_000u64));
+        // Well past the snapshot's answer.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(rx.borrow().unwrap().mid, U256::from(200_000_000u64));
+        assert_eq!(metrics.ticks.get(), 1, "the late snapshot is not a sample");
     }
 }

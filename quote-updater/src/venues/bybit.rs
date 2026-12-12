@@ -21,6 +21,7 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
             json!({ "op": "subscribe", "args": [format!("orderbook.1.{symbol}")] }).to_string(),
         ],
         keepalive: Keepalive::Text(json!({ "op": "ping" }).to_string()),
+        snapshot: None,
     }
 }
 

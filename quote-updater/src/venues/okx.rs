@@ -24,6 +24,7 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
             .to_string(),
         ],
         keepalive: Keepalive::Text("ping".to_owned()),
+        snapshot: None,
     }
 }
 

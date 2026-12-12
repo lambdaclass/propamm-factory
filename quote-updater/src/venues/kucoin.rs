@@ -9,6 +9,9 @@
 //! every few seconds the stamp reads seconds behind the price and a lateness check on it
 //! measures how long since the last trade rather than how late the price is. `level1`
 //! stamps the book change itself.
+//!
+//! The topic sends nothing on subscribe, only the next change, so the book as it stands is
+//! read once per connection from the REST `orderbook/level1` on the same host.
 
 use std::time::SystemTime;
 
@@ -82,6 +85,41 @@ pub async fn connection(
             .to_string(),
         ],
         keepalive: Keepalive::Text(json!({ "id": "1", "type": "ping" }).to_string()),
+        snapshot: Some(format!(
+            "{}/api/v1/market/orderbook/level1?symbol={symbol}",
+            endpoint.trim_end_matches('/')
+        )),
+    })
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    code: String,
+    data: Option<Best>,
+}
+
+#[derive(Deserialize)]
+struct Best {
+    #[serde(rename = "bestBid")]
+    bid: Option<String>,
+    #[serde(rename = "bestAsk")]
+    ask: Option<String>,
+}
+
+/// The REST `orderbook/level1` body. A side the book does not have is passed on as a zero
+/// price, as in [`parse_stamped`]. A market KuCoin does not list answers `200000` with no
+/// data, which is refused.
+pub fn parse_snapshot(text: &str) -> Result<Quote> {
+    let snapshot: Snapshot = serde_json::from_str(text)
+        .map_err(|err| eyre!(err).wrap_err("not a kucoin level1 answer"))?;
+    let best = match (snapshot.code.as_str(), snapshot.data) {
+        ("200000", Some(best)) => best,
+        (code, _) => return Err(eyre!("kucoin level1 answered {code} without a book")),
+    };
+    let side = |price: Option<String>| price.unwrap_or_else(|| "0".to_owned());
+    Ok(Quote::Book {
+        bid: side(best.bid),
+        ask: side(best.ask),
     })
 }
 
@@ -185,13 +223,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let Connection::Stream { url, subscribe, .. } = connection(
+        let Connection::Stream {
+            url,
+            subscribe,
+            snapshot,
+            ..
+        } = connection(
             &format!("http://{addr}"),
             "ETH-USDC",
             &reqwest::Client::new(),
         )
         .await
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!("streams")
         };
         assert_eq!(url, "wss://ws-api-spot.kucoin.com/?token=tok123");
@@ -200,6 +244,29 @@ mod tests {
         };
         let sub: serde_json::Value = serde_json::from_str(sub).unwrap();
         assert_eq!(sub["topic"], "/spotMarket/level1:ETH-USDC");
+        assert_eq!(
+            snapshot,
+            Some(format!(
+                "http://{addr}/api/v1/market/orderbook/level1?symbol=ETH-USDC"
+            )),
+            "the book as it stands is read from the host the bullet call went to"
+        );
+    }
+
+    #[test]
+    fn reads_the_rest_level1_as_the_book_as_it_stands() {
+        let body = r#"{"code":"200000","data":{"time":1704873323416,"sequence":"1","price":"0.05","size":"1","bestBid":"0.049","bestBidSize":"0.036","bestAsk":"0.08","bestAskSize":"0.18"}}"#;
+        assert_eq!(
+            parse_snapshot(body).unwrap(),
+            Quote::Book {
+                bid: "0.049".into(),
+                ask: "0.08".into()
+            }
+        );
+        // A market that is not listed: the code is success and there is no book.
+        assert!(parse_snapshot(r#"{"code":"200000","data":null}"#).is_err());
+        assert!(parse_snapshot(r#"{"code":"400100","msg":"bad symbol"}"#).is_err());
+        assert!(parse_snapshot("<html>").is_err());
     }
 
     #[test]
