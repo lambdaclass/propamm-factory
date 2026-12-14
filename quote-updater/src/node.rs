@@ -311,7 +311,7 @@ async fn confirm_and_verify(
     let got = decode_return_data("r(uint32,uint256[])", &ret)?;
     // The registry stores the slots as sent, so every one is read back: the pair's retail
     // delta and the quote id too, when there are.
-    let slots = update::update_slots(params, delta, mid, quote_id)?
+    let slots = update::update_slots(params.retail_delta, delta, mid, quote_id)?
         .into_iter()
         .map(Value::Uint)
         .collect();

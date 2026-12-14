@@ -382,10 +382,12 @@ contract PropAMMPricingTest is Test {
         uint256[3] memory deltas = [SPREAD_SCALE, SPREAD_SCALE + 1, type(uint256).max];
         for (uint256 i = 0; i < deltas.length; i++) {
             _setPrice(1600e18, deltas[i]);
+            // `delta` is the slot's low 64 bits, and the revert names it.
+            uint256 delta = deltas[i] & type(uint64).max;
 
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, deltas[i]));
+            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
             propAmm.quote(WETH, USDT, 1e18);
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, deltas[i]));
+            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
             propAmm.swap(WETH, USDT, 1e18, 0, trader, block.timestamp);
         }
     }

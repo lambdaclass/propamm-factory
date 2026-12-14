@@ -311,19 +311,19 @@ MUTANTS = [
         PROPAMM,
         drop(f"{I8}require(slots.length >= 2, InsufficientOracleData(pairKey, slots.length));\n"),
     ),
-    ("price: delta of one or more", PROPAMM, drop(f"{I8}require(p.delta < SPREAD_SCALE, SpreadTooWide(slots[0]));\n")),
+    ("price: delta of one or more", PROPAMM, drop(f"{I8}require(p.delta < SPREAD_SCALE, SpreadTooWide(p.delta));\n")),
     ("price: delta is read with the retail delta above it", PROPAMM, ("p.delta = slots[0] & DELTA_MASK;", "p.delta = slots[0];")),
     ("isActive: reads the retail delta as delta", PROPAMM, drop(f"{I8}delta &= DELTA_MASK;\n")),
     # Retail flow: the price.
     (
         "retail: everyone is priced at the retail delta",
         PROPAMM,
-        (f"{I8}if (retail) {{\n{I12}uint256 field", f"{I8}{{\n{I12}uint256 field"),
+        (f"{I8}if (retail) {{\n{I12}uint256 retailField", f"{I8}{{\n{I12}uint256 retailField"),
     ),
     (
         "retail: a retail delta that is not set is read",
         PROPAMM,
-        ("if (field & RETAIL_SET != 0) {", "{"),
+        ("if (retailField & RETAIL_SET != 0) {", "{"),
     ),
     (
         "retail: a retail delta above delta is priced from",

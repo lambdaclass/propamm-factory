@@ -655,13 +655,13 @@ contract PropAMM is
 
         // Checked here, once, so `quote`, `swap` and `quoteFillable` refuse an out-of-range
         // `delta` for the same reason. `delta` keeps the low 64 bits of its slot, with the retail
-        // delta above them; refused by the whole slot, so the revert names what the registry holds.
+        // delta above them.
         p.delta = slots[0] & DELTA_MASK;
-        require(p.delta < SPREAD_SCALE, SpreadTooWide(slots[0]));
+        require(p.delta < SPREAD_SCALE, SpreadTooWide(p.delta));
         if (retail) {
-            uint256 field = (slots[0] >> RETAIL_SHIFT) & type(uint32).max;
-            if (field & RETAIL_SET != 0) {
-                uint256 retailDelta = (field ^ RETAIL_SET) * (SPREAD_SCALE / RETAIL_SCALE);
+            uint256 retailField = (slots[0] >> RETAIL_SHIFT) & type(uint32).max;
+            if (retailField & RETAIL_SET != 0) {
+                uint256 retailDelta = (retailField ^ RETAIL_SET) * (SPREAD_SCALE / RETAIL_SCALE);
                 require(retailDelta <= p.delta, RetailDeltaAboveDelta(retailDelta, p.delta));
                 p.delta = retailDelta;
             }

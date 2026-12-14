@@ -798,16 +798,16 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
 /// [`crate::retail::RetailDelta::pack`]), plus `quote_id` as a third when one is given; the
 /// contract reads the first two and ignores the rest.
 pub(crate) fn update_slots(
-    params: &UpdateParams,
+    retail_delta: Option<crate::retail::RetailDelta>,
     delta: U256,
     mid: U256,
     quote_id: Option<U256>,
 ) -> Result<Vec<U256>> {
-    let slot0 = match params.retail_delta {
-        Some(retail) => retail.pack(delta)?,
+    let deltas = match retail_delta {
+        Some(retail_delta) => retail_delta.pack(delta)?,
         None => delta,
     };
-    let mut slots = vec![slot0, mid];
+    let mut slots = vec![deltas, mid];
     slots.extend(quote_id);
     Ok(slots)
 }
@@ -821,7 +821,7 @@ pub fn update_calldata(
     mid: U256,
     quote_id: Option<U256>,
 ) -> Result<Vec<u8>> {
-    let slots = update_slots(params, delta, mid, quote_id)?
+    let slots = update_slots(params.retail_delta, delta, mid, quote_id)?
         .into_iter()
         .map(Value::Uint)
         .collect();
@@ -1223,15 +1223,14 @@ mod tests {
     /// the third.
     #[test]
     fn a_retail_delta_rides_in_slot_0() {
-        let mut params = params();
-        params.retail_delta = Some(crate::retail::RetailDelta::parse("0.000003").unwrap());
+        let retail_delta = Some(crate::retail::RetailDelta::parse("0.000003").unwrap());
         let (delta, mid, id) = (U256::from(5u64), U256::from(9u64), U256::from(0xABCDu64));
-        let slots = update_slots(&params, delta, mid, None).unwrap();
+        let slots = update_slots(retail_delta, delta, mid, None).unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0] & U256::from(u64::MAX), delta, "delta");
         assert_ne!(slots[0] >> 64, U256::zero(), "the retail delta above it");
         assert_eq!(slots[1], mid);
-        let with_id = update_slots(&params, delta, mid, Some(id)).unwrap();
+        let with_id = update_slots(retail_delta, delta, mid, Some(id)).unwrap();
         assert_eq!(with_id, [slots[0], mid, id]);
     }
 
