@@ -1229,7 +1229,7 @@ mod tests {
         let slots = update_slots(&params, delta, mid, None).unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0] & U256::from(u64::MAX), delta, "delta");
-        assert_ne!(slots[0] >> 184, U256::zero(), "the retail delta above it");
+        assert_ne!(slots[0] >> 64, U256::zero(), "the retail delta above it");
         assert_eq!(slots[1], mid);
         let with_id = update_slots(&params, delta, mid, Some(id)).unwrap();
         assert_eq!(with_id, [slots[0], mid, id]);

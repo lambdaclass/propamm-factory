@@ -169,7 +169,7 @@ contract PropAMM is
     uint256 constant DELTA_MASK = (1 << 64) - 1;
     /// @dev Where an update carries the retail delta: 32 bits of slot 0. The top bit says there is
     /// one, so a retail delta of zero can be told from none; the 31 below it are the delta in 1e-6.
-    uint256 constant RETAIL_SHIFT = 184;
+    uint256 constant RETAIL_SHIFT = 64;
     uint256 constant RETAIL_SET = 1 << 31;
     uint256 constant RETAIL_SCALE = 1e6;
 

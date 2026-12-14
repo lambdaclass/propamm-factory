@@ -162,9 +162,9 @@ contract PropAMMRetailTest is Test {
     }
 
     /// Slot 0 of an update with a retail delta, as the updater packs it: `delta` at the bottom,
-    /// the retail delta in 1e-6 under its "set" bit from bit 184.
+    /// the retail delta in 1e-6 under its "set" bit from bit 64.
     function _slot0(uint256 delta, uint256 retail) internal pure returns (uint256) {
-        return delta | (((1 << 31) | (retail / 1e12)) << 184);
+        return delta | (((1 << 31) | (retail / 1e12)) << 64);
     }
 
     function _publish(uint256 slot0) internal {
@@ -326,7 +326,7 @@ contract PropAMMRetailTest is Test {
     /// The update the quote updater publishes for `delta = 5 bp` and `retail_delta = 2 bp`: its
     /// first slot, as `quote-updater/src/retail.rs` packs it.
     function test_theUpdaterPacksTheRetailDeltaWhereTheContractReadsIt() public pure {
-        assertEq(_slot0(DELTA, RETAIL), 52656150738264324119803360588545703040436935280240246614682451968);
+        assertEq(_slot0(DELTA, RETAIL), 39614084946481483538682298368);
     }
 
     function test_anUpdateWithoutARetailDeltaPricesRetailAtDelta() public {
@@ -346,7 +346,7 @@ contract PropAMMRetailTest is Test {
 
     /// The bits below the "set" bit are not read without it.
     function test_aRetailDeltaThatIsNotSetIsNotRead() public {
-        _publish(DELTA | (uint256(200) << 184));
+        _publish(DELTA | (uint256(200) << 64));
         assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
     }
 

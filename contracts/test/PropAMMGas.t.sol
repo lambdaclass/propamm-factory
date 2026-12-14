@@ -162,7 +162,7 @@ contract PropAMMGasTest is Test {
         propAmm.addRetailSigner(signer);
         propAmm.addFacilitator(address(facilitator));
         vm.stopPrank();
-        MockPUR(ORACLE).setState(5e14 | (((1 << 31) | 200) << 184), 1600e18);
+        MockPUR(ORACLE).setState(5e14 | (((1 << 31) | 200) << 64), 1600e18);
 
         // Half of what the vault fills at `delta`: at the retail delta the whole of it would pay
         // out more than the vault holds.

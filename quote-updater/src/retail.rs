@@ -15,7 +15,7 @@ use crate::feed::{format_scaled, parse_decimal_scaled};
 /// `delta` keeps the low 64 bits of slot 0, which hold any fraction below one.
 const DELTA_BITS: usize = 64;
 /// Where slot 0 holds the retail delta, as `PropAMM.RETAIL_SHIFT` reads it.
-const RETAIL_SHIFT: usize = 184;
+const RETAIL_SHIFT: usize = 64;
 /// The bit that says a retail delta is there, so one of zero can be told from none.
 const RETAIL_SET: u64 = 1 << 31;
 /// A retail delta is published in millionths, so the fraction it is written as has six
@@ -84,8 +84,7 @@ mod tests {
         let slot0 = retail.pack(delta).unwrap();
         assert_eq!(
             slot0,
-            U256::from_dec_str("52656150738264324119803360588545703040436935280240246614682451968")
-                .unwrap()
+            U256::from_dec_str("39614084946481483538682298368").unwrap()
         );
         assert_eq!(slot0 & U256::from(u64::MAX), delta);
         assert_eq!(slot0 >> RETAIL_SHIFT, U256::from(RETAIL_SET | 200));
