@@ -275,12 +275,11 @@ impl LandingTracker {
 /// failing — so `PusherSignerNearlyDry` went on answering a question nobody had asked since.
 /// A frozen gauge and a healthy one are indistinguishable to a threshold rule, which is the
 /// same trap `Metrics::for_pair`'s eagerly-registered zeros sit in; `NaN` is the same answer,
-/// for the same reason. `PusherSignerNearlyDry` is a `predict_linear` over
-/// `signer_balance_wei`, and one NaN sample anywhere in its window makes the whole range
-/// return nothing, so the page falls silent and `PusherSignerRunwayUnknown` fires instead —
-/// see `deploy/alerts/quote-updater.rules.yml`. Note the silence now outlasts the
-/// outage: the NaN suppresses until it ages out of the window, not just while the read is
-/// failing, which is the cost of asking a regression rather than a threshold.
+/// for the same reason. `PusherSignerNearlyDry` divides `signer_balance_wei` by a burn
+/// rebuilt from the lane's update count, and NaN divided by anything is NaN, never below a
+/// week, so the page falls silent and `PusherSignerRunwayUnknown` fires instead — see
+/// `deploy/alerts/quote-updater.rules.yml`. The silence lasts exactly as long as the reads
+/// keep failing: the rule reads the current balance, so the first good one puts it back.
 ///
 /// That trade is deliberate: losing the page while the balance is unreadable is the point.
 /// `runway_row`'s own warning for this case says it out loud — "this is not a claim that
@@ -570,12 +569,12 @@ mod tests {
         );
         // Stated as the rule sees it, not just as IEEE — though what the rule does changed,
         // so this is no longer a comparison against `preflight::LOW_RUNWAY` and should not be
-        // put back as one. PusherSignerNearlyDry is a `predict_linear` over
-        // `signer_balance_wei`, and a regression does not compare, it fits. The property it
-        // depends on is that an unread balance is not a number at all: one NaN poisons the
-        // whole range and the rule returns nothing, where a future `0.0` here would be fitted
-        // as the key hitting empty — paging hardest at the exact moment nothing has managed
-        // to look at it.
+        // put back as one. PusherSignerNearlyDry divides `signer_balance_wei` by the lane's
+        // burn and asks whether that is under a week. The property it depends on is that an
+        // unread balance is not a number at all: NaN over any burn is NaN and never pages,
+        // where a future `0.0` here would read as a key with no time left at all — paging,
+        // twice over with PusherSignerDry, at the exact moment nothing has managed to look at
+        // it.
         assert!(
             !unread.balance_wei.is_finite(),
             "a balance nothing could read must not be fittable as a real reading"
@@ -617,30 +616,51 @@ mod tests {
         assert_eq!(RUNWAY_CHECK_BLOCKS, 50);
         assert_eq!(BLOCK_TIME_SECS, 12);
 
-        // PusherSignerNearlyDry hangs off the same cadence, for a sharper reason. It is a
-        // `predict_linear` over a 2h window of `signer_balance_wei`, and that gauge is only
-        // rewritten once per runway check — so the cadence decides how many points the
-        // regression actually has. Twelve today. `predict_linear` over a range holding fewer
-        // than two returns no sample at all, so raising RUNWAY_CHECK_BLOCKS would not make
-        // the page more tolerant, it would switch the page off: at 500 blocks the cadence is
-        // 100 minutes and a 2h window holds one reading. Silently, and on a page-severity
-        // rule about a key running out of money, which is why the arithmetic is done here
-        // rather than left to whoever next edits the constant.
-        const RUNWAY_WINDOW_SECS: u64 = 2 * 60 * 60;
-        assert_eq!(
-            RUNWAY_WINDOW_SECS / (RUNWAY_CHECK_BLOCKS * BLOCK_TIME_SECS),
-            12,
-            "the 2h predict_linear window no longer holds 12 balance readings"
+        // PusherSignerNearlyDry prices the lane's updates rather than its wei drain, so a
+        // base-fee spike cannot page it: updates/s × UPDATE_GAS_LIMIT × a fixed reference fee,
+        // against the balance. Both factors are literals in the rule, so both are pinned.
+        // The reference is the one number here an operator may want to move — raise it if
+        // ordinary mainnet fees settle higher, since a reference below what the key really
+        // pays is a page that arrives with less than a week left — and it lives here, beside
+        // the rule it mirrors, the way RUNWAY_WINDOW_SECS did, because nothing else reads it.
+        const REFERENCE_BASE_FEE_WEI: u64 = 1_000_000_000;
+        assert_eq!(UPDATE_GAS_LIMIT, 120_000);
+        assert_eq!(REFERENCE_BASE_FEE_WEI, 1_000_000_000);
+        // The label values are built from the enums that write them, not typed: a fixture
+        // in the promtool tests invents its own labels, so a renamed `result` would pass
+        // every one of those and leave the page dead in production. Through `for:` so the
+        // window, the horizon and the `for` are all in the one match.
+        use crate::metrics::NodePush;
+        let landed = LandingResult::Landed.as_str();
+        let spent = [NodePush::Landed, NodePush::Reverted, NodePush::Mismatch]
+            .map(NodePush::as_str)
+            .join("|");
+        let expr = format!(
+            "        expr: >-
+          quote_updater_signer_balance_wei
+            / (
+                (
+                    sum without (result) (rate(quote_updater_landings_total{{result=\"{landed}\"}}[2h]))
+                  + sum without (result) (rate(quote_updater_node_pushes_total{{result=~\"{spent}\"}}[2h]))
+                )
+                * {UPDATE_GAS_LIMIT} * 1e{exp}
+              )
+            < 7 * 24 * 3600
+        for: 30m
+",
+            exp = REFERENCE_BASE_FEE_WEI.ilog10(),
         );
-        // The window, the horizon and the `for` in one match, through the end of the line.
-        // The `for` is here because it is the part that looks like a debounce and is not:
-        // the balance moves every 10 minutes, so anything under that holds back nothing, and
-        // 30m is what spans three fresh readings.
         assert!(
-            rules.contains(
-                "expr: predict_linear(quote_updater_signer_balance_wei[2h], 7 * 24 * 3600) < 0\n        for: 30m\n"
-            ),
-            "PusherSignerNearlyDry's window, horizon or `for` drifted"
+            rules.contains(&expr),
+            "PusherSignerNearlyDry's counters, gas, reference fee, window, horizon or `for` \
+             drifted; expected:\n{expr}"
+        );
+        // `failed` is the one push outcome left out: it never got a receipt, so nothing says
+        // it paid. If a variant is added, decide which side it is on here.
+        assert_eq!(
+            NodePush::ALL.len(),
+            4,
+            "a new push outcome: does it spend gas?"
         );
         // Matched through the end of the line, so `>= 30` cannot satisfy a check for
         // `>= 3` the way the three prefix matches above would.

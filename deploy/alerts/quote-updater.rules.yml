@@ -205,7 +205,7 @@ groups:
             direction, then rebalance the vault or widen the pair. PusherPoolImbalanced is
             suppressed while this fires.
 
-      # "A week of ETH left", asked of the ETH itself rather than of a count of updates.
+      # "A week of ETH left", asked of the lane's activity rather than of today's gas price.
       #
       # This was `signer_runway_updates < 1000`, and the number it compared was not a
       # duration: `preflight::runway_updates` divides the balance by
@@ -215,63 +215,92 @@ groups:
       # weeks. One threshold cannot mean the same thing on both — and a duration is what an
       # operator reads it as meaning anyway, which is the gap this closes.
       #
-      # `predict_linear` fits the observed drain and extrapolates a week out, so this fires
-      # when the key is seven days from empty at the rate the lane is really spending. The
-      # rate is measured rather than assumed. A top-up inside the window flattens the slope
-      # and the page resolves, which is correct rather than a missed alert: it did get topped
-      # up.
+      # It then became `predict_linear(signer_balance_wei[2h], 1w) < 0`: the measured drain
+      # in wei, extrapolated a week out. That followed the gas price. The cost of an update
+      # is its gas times the base fee, so an hour of congestion at ten times the usual fee
+      # read as a lane spending ten times faster, and seven days of it paged on keys that
+      # were fine — the spike was over long before the key was in any danger. What the page
+      # is for is a lane that lands more than the key can carry, and that is a count of
+      # updates, not a price.
       #
-      # The balance, not the runway, even though the runway is the series with the base fee
-      # already divided into it. Two reasons. `signer_balance_wei` is written on the same
-      # RUNWAY_CHECK_BLOCKS cadence in BOTH modes — `drive`'s check and `push_update`'s — so
-      # this covers node mode, where every push spends gas and a draining key is the least
-      # hypothetical. And a base fee that doubles halves the runway in a single step: a cliff
-      # a linear fit reads as a drain orders of magnitude faster than any real one, paging on
-      # a key nobody has touched.
+      # So the burn is rebuilt from the updates that spent gas, priced at a fixed reference
+      # rather than at the chain's fee:
       #
-      # NaN is load-bearing here rather than incidental. A single NaN sample anywhere in the
-      # range makes `predict_linear` return no sample at all (verified with promtool, which
-      # also confirms an *absent* start behaves differently and does fire). `runway_check`
-      # writes NaN to this gauge whenever eth_getBalance fails, so an RPC that cannot answer
-      # takes the page off the table instead of paging on an hour-old balance — the same trade
-      # the old rule made through +Inf, with PusherSignerRunwayUnknown still covering the gap
-      # it leaves. `quiesce` NaNs it too, so a pair a reload removed cannot latch this.
+      #   updates/s over the last 2h  ×  120000 gas  ×  1 gwei
       #
-      # The cost of that, stated plainly: `adopt_metrics` seeds this gauge to NaN when the
-      # service takes a pair on, so the rule is silent for one window-length after every start
-      # and every reload. Bounding that is half of why the window is 2h. It is a real blind
-      # spot and it is proportionate — what this detects moves over days, and a key does not
-      # drain while the process is restarting.
+      # and the page asks whether the balance covers seven days of that. 120000 is
+      # UPDATE_GAS_LIMIT, the gas every update is sent with; it is a ceiling, and a real
+      # update uses well under it, so this overstates the burn — the safe direction for a
+      # page. 1 gwei is a regular mainnet base fee, standing in for today's. Both are pinned
+      # by the test in landing.rs, the gas against UPDATE_GAS_LIMIT. The trade, stated plainly:
+      # a fee that stays high for days is a real cost this rule does not see, and a key
+      # paying several times the reference for a week drains sooner than this says. The
+      # runway gauge, priced at the live fee, is where that shows, and PusherSignerDry is
+      # the backstop. Raise the reference if ordinary fees settle higher.
       #
-      # The other half: 2h holds 12 readings at the RUNWAY_CHECK_BLOCKS cadence, and that is
-      # what the test in landing.rs pins. `predict_linear` over a window holding fewer than two
-      # points returns nothing, so a slower cadence would not loosen this rule — it would
-      # switch it off, and silently, which is the failure mode that pin exists for.
+      # Which updates spent gas. Builder mode: `landings_total{result="landed"}` — an update
+      # a builder did not put in a block costs nothing, so the ones that landed are the ones
+      # that paid. Node mode sends straight to the RPC, so every push that was mined paid,
+      # whatever it did after: `landed`, `reverted` and `mismatch`. `failed` is a push that
+      # never got a receipt, and is left out; so is a builder-mode `unknown`, a read-back
+      # that failed on an update that may have landed and paid — an undercount only while
+      # the RPC is sick, which PusherLandingUnverified is already paging on. Node mode also
+      # pays a priority fee on top of the base fee; the reference stands for the whole price
+      # there. Both families are bound for every pair at
+      # construction (`Metrics::for_pair`), so the `+` always has both sides; the one a pair
+      # does not use sits at 0. `sum without (result)` rather than `by (pair)`, so the
+      # division matches each scrape target's balance against its own counters.
       #
-      # `for: 30m`, not the 5m this carried as a runway comparison, and not as a debounce: the
-      # balance is only rewritten every 10 minutes, so a 5m `for` was satisfied by re-scrapes
-      # of a single reading and held back nothing at all. 30m spans three fresh ones.
+      # A lane that lands nothing has no burn, and a balance over zero is +Inf, never below a
+      # week; zero over zero is NaN and silent too. A top-up resolves the page at the next
+      # balance read, not when it ages out of a window.
+      #
+      # NaN still does the work it did. `runway_check` writes NaN to the balance whenever
+      # eth_getBalance fails, `adopt_metrics` seeds it NaN when the service takes a pair on,
+      # and `quiesce` NaNs it when a reload removes one; NaN divided by anything is NaN, and
+      # NaN is never below a week, so none of those can page. Unlike under `predict_linear`,
+      # the silence ends with the outage: it is the current balance that is read, not a
+      # window of them. PusherSignerRunwayUnknown covers the gap while it lasts.
+      #
+      # The cost the window carries instead: `rate` divides by the full 2h, so a pair whose
+      # counters are new to Prometheus (first deploy, a pair added by a reload) reads low
+      # until it has 2h of history. It under-warns for that stretch, never over-warns. A
+      # restart is not that case: the series is the same one, and `rate` reads the reset.
+      #
+      # `for: 30m` spans three balance reads (RUNWAY_CHECK_BLOCKS, ~10 minutes apart); the
+      # question is a week out, so half an hour of confirmation costs nothing.
       #
       # preflight::LOW_RUNWAY (1000 updates) deliberately does NOT move with this and no
       # longer mirrors it. Preflight has one balance and one base fee at startup and no rate
       # to extrapolate from, so a count of updates is the only thing it can honestly report.
       - alert: PusherSignerNearlyDry
-        expr: predict_linear(quote_updater_signer_balance_wei[2h], 7 * 24 * 3600) < 0
+        expr: >-
+          quote_updater_signer_balance_wei
+            / (
+                (
+                    sum without (result) (rate(quote_updater_landings_total{result="landed"}[2h]))
+                  + sum without (result) (rate(quote_updater_node_pushes_total{result=~"landed|reverted|mismatch"}[2h]))
+                )
+                * 120000 * 1e9
+              )
+            < 7 * 24 * 3600
         for: 30m
         labels: { severity: page }
         annotations:
-          summary: "{{ $labels.pair }}: signer is under a week from dry at the current burn"
+          summary: "{{ $labels.pair }}: signer is under a week from dry at the current update rate"
           description: >-
-            Extrapolating this key's balance over the last 2 hours puts it at zero inside seven
-            days. A key that runs dry stops one lane while the process still looks healthy.
-            Check quote_updater_signer_runway_updates for how many updates are left at today's
-            base fee, then top the key up — the page clears once a top-up moves the slope.
+            At the rate this lane has landed updates over the last 2 hours, each priced at a
+            fixed 1 gwei rather than today's base fee, this key's balance lasts under seven
+            days. A gas spike alone does not raise this; more updates do. A key that runs dry
+            stops one lane while the process still looks healthy. Top the key up — the page
+            clears at the next balance read. quote_updater_signer_runway_updates has how many
+            updates are left at today's base fee.
 
-      # PusherSignerNearlyDry reads the slope, and a balance already flat at zero has no
-      # slope: it extrapolates to zero, and zero is not below zero, so the page above clears
-      # at the exact moment the key dies. This is the level check for that case. A zero here
-      # is a real reading (a failed eth_getBalance writes NaN, never 0), so one is enough,
-      # and `for: 5m` only rides out a scrape or two.
+      # The level check, for a key already at zero. PusherSignerNearlyDry divides the balance
+      # by the burn, and a key with nothing in it lands nothing, so within 2h of the key
+      # dying the burn is zero too and the ratio is 0/0 — NaN, silent — at the exact moment
+      # the lane is dead. A zero here is a real reading (a failed eth_getBalance writes NaN,
+      # never 0), so one is enough, and `for: 5m` only rides out a scrape or two.
       - alert: PusherSignerDry
         expr: quote_updater_signer_balance_wei <= 0
         for: 5m
@@ -280,8 +309,9 @@ groups:
           summary: "{{ $labels.pair }}: signer has no ETH left"
           description: >-
             The key that signs this pair's updates has a zero balance, so nothing it signs can
-            land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot say
-            this: a balance that is already flat at zero extrapolates to zero, not below it.
+            land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be
+            relied on to say this: a key that lands nothing has no burn to measure, so that
+            page goes quiet once the lane has been dead for two hours.
 
       # The vault being drained while everything "works". Every other page here is about a
       # lane that is not quoting; this one, and PusherVaultLosingValue in the ticket group,
@@ -459,11 +489,10 @@ groups:
       # landing.rs). Something still has to say the runway is unknown, and this is it —
       # otherwise the fix trades a wrong number for a silent gap.
       #
-      # That gap got wider when PusherSignerNearlyDry became a `predict_linear` over a
-      # window: one NaN sample suppresses the whole range, so the page stays silent until
-      # the last failed read ages out — up to 2h after the RPC recovers, not just while it
-      # is sick. This rule is the only thing covering that stretch, which is the reason its
-      # window and this one's should be read together rather than tuned apart.
+      # PusherSignerNearlyDry reads the current balance, not a window of them, so the gap
+      # lasts exactly as long as the reads keep failing: the first good read puts the page
+      # back. (It did not while that rule was a `predict_linear`, when one NaN sample
+      # silenced it for 2h after the RPC recovered.)
       #
       # Keyed on the error counter rather than on the NaN: testing a gauge for NaN in PromQL
       # means `x != x`, which is both obscure and easy to break, while `call="get_balance"`
@@ -484,9 +513,9 @@ groups:
           summary: "{{ $labels.pair }}: signer runway has not been priced in ~30 minutes"
           description: >-
             Three or more balance reads have failed, so quote_updater_signer_balance_wei is
-            NaN and PusherSignerNearlyDry cannot fire for this pair — and will not until the
-            NaN leaves its 2h window, so the silence outlasts the outage. The key may be
-            fine; nothing here knows. Check the RPC endpoint, then the balance by hand.
+            NaN and PusherSignerNearlyDry cannot fire for this pair until a read succeeds
+            again. The key may be fine; nothing here knows. Check the RPC endpoint, then the
+            balance by hand.
 
       # `drive` logs a signing failure, retries forever, and quotes nothing meanwhile, so the
       # lane goes quiet with the cause visible only on stderr. PusherLandingUnverified pages on
