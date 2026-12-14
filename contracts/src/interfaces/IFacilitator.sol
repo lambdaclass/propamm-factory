@@ -14,8 +14,8 @@ pragma solidity ^0.8.35;
 /// contract the user calls, and sees who that is. The propAMM knows which signers it trusts,
 /// and which of their attestations it has already filled.
 ///
-/// A propAMM that knows nothing of any of this is called the same way and fills at its usual
-/// price: nothing about `IPropAMM` changes.
+/// A propAMM that does not price retail flow is called the same way and fills at its usual
+/// price.
 interface IFacilitator {
     /// @notice What a venue signs to mark one order as retail. EIP-712 typed data, under the
     /// domain `(name "Facilitator", version "1", chainId, verifyingContract)` of the Facilitator

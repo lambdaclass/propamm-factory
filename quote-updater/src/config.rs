@@ -683,9 +683,9 @@ fn parse_feeds(raw: &RawPair, price_decimals: u32, at: &str) -> Result<Option<Fe
     }))
 }
 
-/// Refuses a pair whose `max_source_lag_ms` the file parser would refuse, with the same
-/// message: for the backoffice, which checks an edit before writing it. A pair not setting
-/// it is not looked at, so nothing else changes there.
+/// Refuses a pair whose `retail_delta`, `max_source_lag_ms` or `max_source_divergence` the
+/// file parser would refuse, with the same message: for the backoffice, which checks an edit
+/// before writing it. A pair setting none of them is not looked at.
 pub(crate) fn check_source_keys(raw: &RawPair) -> Result<()> {
     if let Some(text) = &raw.retail_delta {
         RetailDelta::parse(text).wrap_err("this pair: invalid retail_delta")?;

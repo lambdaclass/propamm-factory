@@ -78,9 +78,9 @@ the attestation is for that user and that order and then calls the instance's or
 `swap`. From inside `swap`, and `quote` and `quoteFillable`, the instance asks a caller that
 is one of its Facilitators (`addFacilitator`, `removeFacilitator`) who signed, and prices at
 the retail delta when the signer is one of its retail signers (`addRetailSigner`,
-`removeRetailSigner`) and the attestation's nonce is unspent. Every other call keeps the
-published spread, and `IPropAMM` is unchanged. See [Retail flow](retail-flow.md) for the
-design and "Retail flow" in [the manual](manual.md) for the settings.
+`removeRetailSigner`) and the attestation's nonce is unspent. Every other call pays the
+published spread, through the same `IPropAMM` functions. See [Retail flow](retail-flow.md)
+for the design and "Retail flow" in [the manual](manual.md) for the settings.
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
 

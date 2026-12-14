@@ -60,8 +60,8 @@ impl RetailDelta {
     pub(crate) fn pack(self, delta: U256) -> Result<U256> {
         if delta >> DELTA_BITS != U256::zero() {
             bail!(
-                "delta {delta} does not fit in {DELTA_BITS} bits, which is what slot 0 leaves \
-                 it beside a retail delta"
+                "delta {delta} does not fit in its {DELTA_BITS} bits of slot 0, below the retail \
+                 delta"
             );
         }
         let delta_millionths = delta.as_u64() / 10u64.pow(crate::PRICE_DECIMALS - RETAIL_DECIMALS);
@@ -116,7 +116,7 @@ mod tests {
         let wide = U256::one() << DELTA_BITS;
         let err = RetailDelta(200).pack(wide).unwrap_err();
         assert!(
-            format!("{err:#}").contains("does not fit in 64 bits"),
+            format!("{err:#}").contains("does not fit in its 64 bits of slot 0"),
             "{err:#}"
         );
     }

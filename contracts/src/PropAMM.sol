@@ -360,8 +360,8 @@ contract PropAMM is
     /// @notice Whether the call in progress is retail flow, and the attestation that makes it so.
     /// @dev Retail flow is a call that all of these hold for:
     ///
-    /// - The caller is one of `facilitators`. Nobody else is asked, so a swap from any other
-    ///   caller costs one storage read more than it did and is priced as it always was.
+    /// - The caller is one of `facilitators`. Nobody else is asked: a call from any other
+    ///   caller costs one storage read and is priced at `delta`.
     /// - The caller answers `attestation()`: an attestation holds for the call it is making.
     ///   The Facilitator has checked it against the account that called it and against the
     ///   order: the pair, the direction, the amount and the expiry (see `IFacilitator`). None

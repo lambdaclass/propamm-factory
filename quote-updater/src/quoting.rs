@@ -950,8 +950,8 @@ pub async fn run(
     let (stop_tx, stop_rx) = watch::channel(false);
     let (event_tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let identity = QuoteIdentity::new(live.pair.tokens, opts.target);
-    // The four fields the signing path (update_calldata, sign_update_tx) needs, narrowed
-    // so it does not have to be threaded the whole SendOpts.
+    // The fields the signing path (update_calldata, sign_update_tx) needs, narrowed so it
+    // does not have to be threaded the whole SendOpts.
     let params = UpdateParams {
         registry: opts.registry,
         target: opts.target,

@@ -448,9 +448,9 @@ An attestation that does not hold is not an error: the swap fills at `delta`, an
 one that has expired, is for another pair or a smaller amount, names someone else, was signed
 by a key the PropAMM does not list, or has already been used.
 
-`swap`, `quote` and `quoteFillable` are the only entry points, and `IPropAMM` is unchanged:
-called by anyone but a listed Facilitator they answer at `delta` as before, for one more
-storage read. `swapPull` is never retail flow, whoever calls it.
+`swap`, `quote` and `quoteFillable` are the only entry points, and they keep their `IPropAMM`
+signatures: called by anyone but a listed Facilitator, they answer at `delta`, for one storage
+read. `swapPull` is never retail flow, whoever calls it.
 
 The retail delta rides in the update the pair already sends, in its first slot, and adds no
 storage write. The PropAMM has to be one that prices retail flow: `--check` and startup ask
