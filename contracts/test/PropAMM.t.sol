@@ -8,13 +8,13 @@ import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Own
 import {
     PropAMM,
     IdenticalTokens,
-    InvalidOracle,
+    NoUpdater,
     NoVault,
     NotAToken,
-    OracleUnchanged,
     PairAlreadyExists,
     PauserAlreadyAuthorized,
     PauserNotAuthorized,
+    StaleQuote,
     UnsupportedDecimals,
     UnsupportedPair,
     UpdaterAlreadyAuthorized,
@@ -22,8 +22,8 @@ import {
     VaultUnchanged
 } from "../src/PropAMM.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
 /// A contract with code whose every call reverts, `decimals()` included: listed, it could never
 /// be quoted, since `_pricing` reads its decimals on every quote.
@@ -33,97 +33,83 @@ contract NoDecimalsToken {
     }
 }
 
-/// A registry from before `isUpdater(address,address)`: it records keys per caller under another
-/// name, so a call to `isUpdater` reverts on the unknown selector.
-contract LegacyRegistry {
-    mapping(address target => mapping(address updater => bool)) public authorized;
-
-    function addUpdater(address updater) external {
-        authorized[msg.sender][updater] = true;
-    }
-
-    function removeUpdater(address updater) external {
-        authorized[msg.sender][updater] = false;
-    }
-}
-
-/// A registry that logs each change, as the real one does, so a test can see where its log
-/// falls relative to the instance's own. It answers `isUpdater`, which the instance asks before
-/// either change.
-contract LoggingRegistry {
-    event UpdaterAdded(address indexed target, address indexed updater);
-    event UpdaterRemoved(address indexed target, address indexed updater);
-
-    mapping(address target => mapping(address updater => bool)) public isUpdater;
-
-    function addUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = true;
-        emit UpdaterAdded(msg.sender, updater);
-    }
-
-    function removeUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = false;
-        emit UpdaterRemoved(msg.sender, updater);
-    }
-}
-
-contract PropAMMTest is Test {
+contract PropAMMTest is Quotes {
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
-    // The PUR oracle address these tests initialize against. `initialize` calls it straight
-    // away, so tests need code there.
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
-    /// keccak256(token0 ++ token1) over the sorted pair: the registry lane, and the key of
-    /// `pairVaults`.
+    /// keccak256(token0 ++ token1) over the sorted pair: the key of `pairVaults` and of the
+    /// pair's quote.
     uint256 constant USDC_USDT_KEY = uint256(keccak256(abi.encodePacked(USDC, USDT)));
 
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
     address otherVault = makeAddr("other-vault");
     address updater = makeAddr("updater");
+    address secondUpdater = makeAddr("second-updater");
     PropAMM propAmm;
 
     function setUp() public {
-        // Same trick as `make local`'s anvil_setCode: a bare test chain has no code at the
-        // PUR address under test, so initialize's addUpdater calls would go nowhere.
-        vm.etch(ORACLE, address(new MockPUR()).code);
-        // Likewise for the two tokens the pair tests list: `_addPair` refuses a token address
-        // without code.
+        // A bare test chain has no code at the two tokens' addresses, and `_addPair` refuses a
+        // token address without code.
         vm.etch(USDC, address(new MockERC20()).code);
         vm.etch(USDT, address(new MockERC20()).code);
 
-        address[] memory updaters = new address[](1);
-        updaters[0] = updater;
-        propAmm = _deploy(updaters, new PropAMM.PairConfig[](0));
+        propAmm = _deploy(_only(updater), new PropAMM.PairConfig[](0));
     }
 
     //------------------------------
     // initialize
     //------------------------------
 
-    function test_initialize_registersUpdatersWithTheOracle() public view {
-        assertTrue(MockPUR(ORACLE).isUpdater(address(propAmm), updater));
-        // Only the addresses passed in, nothing else.
-        assertFalse(MockPUR(ORACLE).isUpdater(address(propAmm), owner));
+    /// The updaters an instance starts with, and no others.
+    function test_initialize_authorizesItsUpdaters() public {
+        address[] memory updaters = new address[](2);
+        updaters[0] = updater;
+        updaters[1] = secondUpdater;
+        PropAMM instance = _deploy(updaters, new PropAMM.PairConfig[](0));
+        assertTrue(instance.isUpdater(updater));
+        assertTrue(instance.isUpdater(secondUpdater));
+        assertFalse(instance.isUpdater(owner));
     }
 
-    /// The keys an instance starts with are on its own log, like the ones added later. That holds
-    /// for instances created on this implementation; one upgraded from an earlier implementation
-    /// logged its creation keys nowhere of its own, so for it the registry's log is the record.
-    function test_initialize_emitsUpdaterAuthorizedForEachUpdater() public {
+    /// An instance may start with nobody allowed to push quotes; the owner adds updaters later.
+    function test_initialize_acceptsNoUpdaters() public {
+        PropAMM instance = _deploy(new address[](0), _one(USDC, USDT, vault));
+        assertFalse(instance.isUpdater(updater));
+        assertEq(instance.getPairs().length, 1);
+    }
+
+    /// The updaters and pairs an instance starts with are on its own log, like the ones added
+    /// later: each updater, then each pair.
+    function test_initialize_logsEachUpdaterThenEachPair() public {
         // The implementation's CREATE must not be the call the expectation guards.
         address implementation = address(new PropAMM());
-        address[] memory ups = new address[](2);
-        ups[0] = makeAddr("first-updater");
-        ups[1] = makeAddr("second-updater");
+        address[] memory updaters = new address[](2);
+        updaters[0] = updater;
+        updaters[1] = secondUpdater;
         // `_proxy` deploys the proxy with this contract's next CREATE, so the emitter is known.
         address proxy = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
-        vm.expectEmit(true, true, false, true, proxy);
-        emit PropAMM.UpdaterAuthorized(ups[0], ORACLE);
-        vm.expectEmit(true, true, false, true, proxy);
-        emit PropAMM.UpdaterAuthorized(ups[1], ORACLE);
-        PropAMM instance = _proxy(implementation, ups, new PropAMM.PairConfig[](0));
+        vm.expectEmit(true, true, true, true, proxy);
+        emit PropAMM.UpdaterAuthorized(updater);
+        vm.expectEmit(true, true, true, true, proxy);
+        emit PropAMM.UpdaterAuthorized(secondUpdater);
+        vm.expectEmit(true, true, true, true, proxy);
+        emit PropAMM.PairAdded(USDC, USDT, vault);
+        PropAMM instance = _proxy(implementation, updaters, _one(USDC, USDT, vault));
         assertEq(address(instance), proxy, "predicted emitter");
+    }
+
+    /// `initialize` adds updaters the way `addUpdater` does: a duplicate or the zero address is
+    /// refused rather than logged.
+    function test_initialize_refusesADuplicateOrZeroUpdater() public {
+        address implementation = address(new PropAMM());
+        address[] memory twice = new address[](2);
+        twice[0] = updater;
+        twice[1] = updater;
+        vm.expectRevert(abi.encodeWithSelector(UpdaterAlreadyAuthorized.selector, updater));
+        _proxy(implementation, twice, new PropAMM.PairConfig[](0));
+
+        vm.expectRevert(NoUpdater.selector);
+        _proxy(implementation, _only(address(0)), new PropAMM.PairConfig[](0));
     }
 
     function test_initialize_listsThePairsItIsGivenWithTheirVaults() public {
@@ -159,30 +145,6 @@ contract PropAMMTest is Test {
         _proxy(implementation, new address[](0), _one(USDC, USDC, vault));
     }
 
-    /// The registry is no longer baked into the implementation, so `initialize` has to record
-    /// the one it was handed: everything else on the contract reads prices through it.
-    function test_initialize_storesTheOracleItIsGiven() public view {
-        assertEq(address(propAmm.oracle()), ORACLE);
-    }
-
-    /// What `setOracle` and `addUpdater` log later, `initialize` logs for the oracle and updaters
-    /// an instance starts with, in the order it works: the oracle, then each updater as it is
-    /// registered.
-    function test_initialize_logsItsOracleThenEachUpdater() public {
-        address implementation = address(new PropAMM());
-        address[] memory updaters = new address[](2);
-        updaters[0] = updater;
-        updaters[1] = makeAddr("second-updater");
-
-        vm.expectEmit(true, true, true, true);
-        emit PropAMM.OracleChanged(ORACLE);
-        vm.expectEmit(true, true, true, true);
-        emit PropAMM.UpdaterAuthorized(updaters[0], ORACLE);
-        vm.expectEmit(true, true, true, true);
-        emit PropAMM.UpdaterAuthorized(updaters[1], ORACLE);
-        _proxy(implementation, updaters, new PropAMM.PairConfig[](0));
-    }
-
     /// `initialize` runs `__Pausable_init`, and an instance upgraded onto this implementation
     /// without re-running it lands on the same default: open for business.
     function test_initialize_startsUnpaused() public view {
@@ -192,19 +154,6 @@ contract PropAMMTest is Test {
     function test_initialize_startsWithNoPauser() public {
         assertFalse(propAmm.isPauser(owner));
         assertFalse(propAmm.isPauser(makeAddr("pauser")));
-    }
-
-    /// With no updaters nothing else would ever call the oracle at creation, so an address
-    /// without code would only surface later, as an instance that never quotes.
-    function test_initialize_refusesAnOracleWithoutCode() public {
-        // The implementation's CREATE must not be the call expectRevert guards.
-        address implementation = address(new PropAMM());
-        address eoa = makeAddr("eoa-oracle");
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, eoa));
-        new ERC1967Proxy(
-            implementation,
-            abi.encodeCall(PropAMM.initialize, (owner, new address[](0), eoa, new PropAMM.PairConfig[](0)))
-        );
     }
 
     //------------------------------
@@ -392,6 +341,28 @@ contract PropAMMTest is Test {
         propAmm.vaultFor(USDC, USDT);
     }
 
+    /// A pair's quote goes with it, so one listed again in the same block is not priced from it.
+    /// The updaters stay: they belong to the instance, not to the pair.
+    function test_removePair_forgetsItsQuoteButNotTheUpdaters() public {
+        vm.prank(owner);
+        propAmm.addPair(USDC, USDT, vault);
+        _pushQuote(propAmm, updater, USDC, USDT, 5e14, 1e18);
+        MockERC20(USDT).mint(vault, 1e6);
+
+        vm.prank(owner);
+        propAmm.removePair(USDC, USDT);
+        (uint256 header,) = propAmm.latestQuote(USDC_USDT_KEY);
+        assertEq(header, 0, "the quote is cleared");
+        assertTrue(propAmm.isUpdater(updater), "the updater stays");
+
+        // Listed again in the same block: no quote to price from until the updater sends one.
+        vm.prank(owner);
+        propAmm.addPair(USDC, USDT, vault);
+        assertFalse(propAmm.isActive(USDC, USDT));
+        vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, USDC_USDT_KEY, 0));
+        propAmm.quote(USDC, USDT, 1e6);
+    }
+
     function test_removePair_refusesAnUnregisteredPair() public {
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(UnsupportedPair.selector, USDC, USDT));
@@ -421,153 +392,72 @@ contract PropAMMTest is Test {
         propAmm.setPairVault(USDC, USDT, rando);
         vm.expectRevert(notOwner);
         propAmm.removePair(USDC, USDT);
+        vm.expectRevert(notOwner);
+        propAmm.addUpdater(rando);
+        vm.expectRevert(notOwner);
+        propAmm.removeUpdater(updater);
         vm.stopPrank();
     }
 
     //------------------------------
-    // setOracle, addUpdater, removeUpdater, withdrawERC20
+    // Updaters
     //------------------------------
 
-    function test_setOracle_storesTheNewOracleAndEmits() public {
-        address newOracle = makeAddr("new-oracle");
-        // `setOracle` refuses an address without code. Etched before the expectation: a CREATE
-        // between expectEmit and the call it guards would consume the expectation itself.
-        vm.etch(newOracle, address(new MockPUR()).code);
-        vm.expectEmit(true, false, false, true, address(propAmm));
-        emit PropAMM.OracleChanged(newOracle);
+    function test_addUpdater_authorizesAndEmits() public {
+        vm.expectEmit(true, true, true, true, address(propAmm));
+        emit PropAMM.UpdaterAuthorized(secondUpdater);
         vm.prank(owner);
-        propAmm.setOracle(newOracle);
-        assertEq(address(propAmm.oracle()), newOracle);
+        propAmm.addUpdater(secondUpdater);
+        assertTrue(propAmm.isUpdater(secondUpdater));
+        assertTrue(propAmm.isUpdater(updater), "the first one stays");
     }
 
-    /// An oracle without code leaves an instance that can never quote, and `isActive` reverting
-    /// on it.
-    function test_setOracle_refusesAnAddressWithoutCode() public {
-        address eoa = makeAddr("eoa-oracle");
+    /// Adding an updater it already has changes nothing, so it is refused rather than logged.
+    function test_addUpdater_refusesAnUpdaterItHas() public {
         vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, eoa));
-        propAmm.setOracle(eoa);
-        assertEq(address(propAmm.oracle()), ORACLE);
-    }
-
-    /// Naming the registry the instance already reads changes nothing, so it is refused, like
-    /// `setPairVault` to the vault a pair already has: `OracleChanged` reports a move.
-    function test_setOracle_refusesTheOracleItAlreadyHas() public {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(OracleUnchanged.selector, ORACLE));
-        propAmm.setOracle(ORACLE);
-    }
-
-    function test_setOracle_refusesTheZeroAddress() public {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, address(0)));
-        propAmm.setOracle(address(0));
-        assertEq(address(propAmm.oracle()), ORACLE);
-    }
-
-    /// The registry logs its own `UpdaterAdded(target, updater)` / `UpdaterRemoved(target,
-    /// updater)` in the same transaction as the instance's event. Sharing their topic0 with fields
-    /// in other positions would let a consumer filtering by topic alone read one as the other.
-    function test_updaterEvents_doNotShareATopicWithTheRegistrysEvents() public pure {
-        assertTrue(PropAMM.UpdaterAuthorized.selector != keccak256("UpdaterAdded(address,address)"), "added");
-        assertTrue(PropAMM.UpdaterRevoked.selector != keccak256("UpdaterRemoved(address,address)"), "removed");
-    }
-
-    function test_addUpdater_registersWithTheOracleAndEmits() public {
-        address another = makeAddr("another-updater");
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.UpdaterAuthorized(another, ORACLE);
-        vm.prank(owner);
-        propAmm.addUpdater(another);
-        assertTrue(MockPUR(ORACLE).isUpdater(address(propAmm), another));
-    }
-
-    function test_removeUpdater_unregistersFromTheOracleAndEmits() public {
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.UpdaterRevoked(updater, ORACLE);
-        vm.prank(owner);
-        propAmm.removeUpdater(updater);
-        assertFalse(MockPUR(ORACLE).isUpdater(address(propAmm), updater));
-    }
-
-    /// The registry ignores a duplicate add, so the instance must not log one.
-    function test_addUpdater_refusesAKeyTheRegistryAlreadyHas() public {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(UpdaterAlreadyAuthorized.selector, ORACLE, updater));
+        vm.expectRevert(abi.encodeWithSelector(UpdaterAlreadyAuthorized.selector, updater));
         propAmm.addUpdater(updater);
     }
 
-    /// The registry ignores a remove for a key it does not have, so the instance must not log
-    /// a revocation.
-    function test_removeUpdater_refusesAKeyTheRegistryDoesNotHave() public {
-        address stranger = makeAddr("stranger");
+    /// Zero is never an updater: `update` would otherwise take a call with no `from`.
+    function test_addUpdater_refusesTheZeroAddress() public {
         vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(UpdaterNotAuthorized.selector, ORACLE, stranger));
-        propAmm.removeUpdater(stranger);
+        vm.expectRevert(NoUpdater.selector);
+        propAmm.addUpdater(address(0));
+        assertFalse(propAmm.isUpdater(address(0)));
     }
 
-    /// After a move, removeUpdater reaches only the new registry, so it must not
-    /// log a revocation there while the key stays live on the old one.
-    function test_removeUpdater_afterSetOracle_refusesToLogARevocationThatDidNotHappen() public {
-        address other = makeAddr("other-registry");
-        vm.etch(other, address(new MockPUR()).code);
+    function test_removeUpdater_revokesAndEmits() public {
+        vm.expectEmit(true, true, true, true, address(propAmm));
+        emit PropAMM.UpdaterRevoked(updater);
+        vm.prank(owner);
+        propAmm.removeUpdater(updater);
+        assertFalse(propAmm.isUpdater(updater));
+    }
+
+    /// Revoking an account that is not an updater would log a change that did not happen.
+    function test_removeUpdater_refusesAnAccountThatIsNotOne() public {
         vm.startPrank(owner);
-        propAmm.setOracle(other);
-        vm.expectRevert(abi.encodeWithSelector(UpdaterNotAuthorized.selector, other, updater));
+        vm.expectRevert(abi.encodeWithSelector(UpdaterNotAuthorized.selector, secondUpdater));
+        propAmm.removeUpdater(secondUpdater);
+        vm.expectRevert(abi.encodeWithSelector(UpdaterNotAuthorized.selector, address(0)));
+        propAmm.removeUpdater(address(0));
+        vm.stopPrank();
+    }
+
+    /// Rotating a key with no gap: add the new one, switch the updater to it, remove the old one.
+    function test_updaters_rotateWithNoGap() public {
+        vm.startPrank(owner);
+        propAmm.addUpdater(secondUpdater);
         propAmm.removeUpdater(updater);
         vm.stopPrank();
-        assertTrue(MockPUR(ORACLE).isUpdater(address(propAmm), updater), "still live on the old registry");
+        assertTrue(propAmm.isUpdater(secondUpdater));
+        assertFalse(propAmm.isUpdater(updater));
     }
 
-    /// The registry scopes keys to this instance's address, so a key stays live on a registry the
-    /// instance has left; the owner revokes it there without pointing the instance back.
-    function test_removeUpdaterFrom_revokesOnARegistryTheInstanceLeft() public {
-        address other = makeAddr("other-registry");
-        vm.etch(other, address(new MockPUR()).code);
-        vm.startPrank(owner);
-        propAmm.setOracle(other);
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.UpdaterRevoked(updater, ORACLE);
-        propAmm.removeUpdaterFrom(ORACLE, updater);
-        vm.stopPrank();
-        assertFalse(MockPUR(ORACLE).isUpdater(address(propAmm), updater));
-        assertEq(address(propAmm.oracle()), other, "the current oracle is untouched");
-    }
-
-    /// Revoking must never depend on the registry answering `isUpdater`: on one that cannot (an
-    /// older build), the removal is forwarded unchecked, so a compromised key can still be
-    /// revoked.
-    function test_removeUpdaterFrom_revokesOnARegistryWithoutIsUpdater() public {
-        LegacyRegistry legacy = new LegacyRegistry();
-        // A key the instance authorized there before `isUpdater` was part of the interface.
-        vm.prank(address(propAmm));
-        legacy.addUpdater(updater);
-
-        vm.expectEmit(true, true, false, true, address(propAmm));
-        emit PropAMM.UpdaterRevoked(updater, address(legacy));
-        vm.prank(owner);
-        propAmm.removeUpdaterFrom(address(legacy), updater);
-        assertFalse(legacy.authorized(address(propAmm), updater));
-    }
-
-    /// A mistyped or zero registry gets the same named error `setOracle` gives it, not a bare
-    /// revert from decoding nothing.
-    function test_removeUpdaterFrom_refusesARegistryWithoutCode() public {
-        address eoa = makeAddr("eoa-registry");
-        vm.startPrank(owner);
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, eoa));
-        propAmm.removeUpdaterFrom(eoa, updater);
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, address(0)));
-        propAmm.removeUpdaterFrom(address(0), updater);
-        vm.stopPrank();
-    }
-
-    function test_removeUpdaterFrom_refusesAKeyThatRegistryDoesNotHave() public {
-        address stranger = makeAddr("stranger");
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(UpdaterNotAuthorized.selector, ORACLE, stranger));
-        propAmm.removeUpdaterFrom(ORACLE, stranger);
-    }
+    //------------------------------
+    // withdrawERC20
+    //------------------------------
 
     function test_withdrawERC20_movesTheTokensAndEmits() public {
         MockERC20 token = new MockERC20();
@@ -582,75 +472,27 @@ contract PropAMMTest is Test {
         assertEq(token.balanceOf(address(propAmm)), 600);
     }
 
-    /// Each call is refused for not being the owner's, by name. The withdrawal is of a token the
-    /// instance holds, so with the owner check gone it would go through, not revert for want of
-    /// a balance.
-    function test_nonOwnerCannotManageOracleUpdatersOrFunds() public {
+    /// Refused for not being the owner's, by name. The withdrawal is of a token the instance
+    /// holds, so with the owner check gone it would go through, not revert for want of a balance.
+    function test_nonOwnerCannotWithdrawFunds() public {
         MockERC20 token = new MockERC20();
         token.mint(address(propAmm), 1_000);
         address rando = makeAddr("rando");
-        // A real oracle, so the only reason `setOracle` can revert below is the caller. Deployed
-        // up front: a CREATE between expectRevert and the call it guards would consume the expectation.
-        address newOracle = address(new MockPUR());
-        // The exact error, not any revert, so a revert for any other reason cannot pass for
-        // access control.
-        bytes memory notOwner = abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando);
-        vm.startPrank(rando);
-        vm.expectRevert(notOwner);
-        propAmm.setOracle(newOracle);
-        vm.expectRevert(notOwner);
-        propAmm.addUpdater(rando);
-        vm.expectRevert(notOwner);
-        propAmm.removeUpdater(updater);
-        vm.expectRevert(notOwner);
-        propAmm.removeUpdaterFrom(ORACLE, updater);
-        vm.expectRevert(notOwner);
+        vm.prank(rando);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, rando));
         propAmm.withdrawERC20(address(token), rando, 1);
-        vm.stopPrank();
     }
 
     /// The instance logs a change before it calls out to make it, so whatever the callee logs
-    /// (or anything it calls back into) comes after, in the order things happened: the registry's
-    /// own record of an updater follows the instance's, and a token's Transfer follows the
-    /// withdrawal that caused it.
+    /// (or anything it calls back into) comes after, in the order things happened: a token's
+    /// Transfer follows the withdrawal that caused it.
     function test_eventsComeBeforeTheCallsTheyAnnounce() public {
-        address registry = address(new LoggingRegistry());
         MockERC20 token = new MockERC20();
         token.mint(address(propAmm), 1_000);
-        vm.startPrank(owner);
-        propAmm.setOracle(registry);
-
         vm.recordLogs();
-        propAmm.addUpdater(updater);
-        _assertInstanceLoggedFirst(PropAMM.UpdaterAuthorized.selector, registry);
-
-        propAmm.removeUpdater(updater);
-        _assertInstanceLoggedFirst(PropAMM.UpdaterRevoked.selector, registry);
-
+        vm.prank(owner);
         propAmm.withdrawERC20(address(token), owner, 400);
         _assertInstanceLoggedFirst(PropAMM.ERC20Withdrawn.selector, address(token));
-        vm.stopPrank();
-    }
-
-    /// The same at creation: each updater is logged by the instance, then by the registry.
-    function test_initialize_logsEachUpdaterBeforeRegisteringIt() public {
-        address registry = address(new LoggingRegistry());
-        address implementation = address(new PropAMM());
-        address[] memory updaters = new address[](1);
-        updaters[0] = updater;
-
-        vm.recordLogs();
-        address instance = address(
-            new ERC1967Proxy(
-                implementation,
-                abi.encodeCall(PropAMM.initialize, (owner, updaters, registry, new PropAMM.PairConfig[](0)))
-            )
-        );
-
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        uint256 mine = _indexOf(logs, instance, PropAMM.UpdaterAuthorized.selector);
-        uint256 theirs = _indexOf(logs, registry, LoggingRegistry.UpdaterAdded.selector);
-        assertLt(mine, theirs, "the registry logged the updater before the instance did");
     }
 
     //------------------------------
@@ -717,16 +559,18 @@ contract PropAMMTest is Test {
         vm.stopPrank();
     }
 
-    /// Pins the layout: `isPauser` stays at slot 3, right after `oracle`.
-    function test_addPauser_writesSlotThreeAndLeavesTheOracleAlone() public {
+    /// Pins the layout: `isPauser` stays at slot 3, right after the retired registry slot, which
+    /// it leaves alone, and a pauser does not read as an updater.
+    function test_addPauser_writesSlotThreeAndLeavesSlotTwoAlone() public {
         address pauser = makeAddr("pauser");
+        bytes32 slotTwo = vm.load(address(propAmm), bytes32(uint256(2)));
         vm.prank(owner);
         propAmm.addPauser(pauser);
 
         bytes32 entry = keccak256(abi.encode(pauser, uint256(3)));
         assertEq(uint256(vm.load(address(propAmm), entry)), 1);
-        assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(2)))))), ORACLE);
-        assertEq(address(propAmm.oracle()), ORACLE);
+        assertEq(vm.load(address(propAmm), bytes32(uint256(2))), slotTwo);
+        assertFalse(propAmm.isUpdater(pauser));
     }
 
     function test_addAndRemovePauser_workWhilePaused() public {
@@ -802,13 +646,6 @@ contract PropAMMTest is Test {
         assertEq(logs[1].emitter, callee);
     }
 
-    function _indexOf(Vm.Log[] memory logs, address emitter, bytes32 topic0) internal pure returns (uint256) {
-        for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].emitter == emitter && logs[i].topics[0] == topic0) return i;
-        }
-        revert("log not found");
-    }
-
     /// Two tokens that any ordinary address sorts between: one just past the precompiles' range,
     /// one at the highest address there is. Call it before setting an expectation, since it
     /// deploys.
@@ -832,9 +669,7 @@ contract PropAMMTest is Test {
         returns (PropAMM)
     {
         return PropAMM(
-            address(
-                new ERC1967Proxy(implementation, abi.encodeCall(PropAMM.initialize, (owner, updaters, ORACLE, pairs)))
-            )
+            address(new ERC1967Proxy(implementation, abi.encodeCall(PropAMM.initialize, (owner, updaters, pairs))))
         );
     }
 
@@ -844,6 +679,6 @@ contract PropAMMTest is Test {
         returns (PropAMM.PairConfig[] memory pairs)
     {
         pairs = new PropAMM.PairConfig[](1);
-        pairs[0] = PropAMM.PairConfig({token0: tokenX, token1: tokenY, vault: vault_});
+        pairs[0] = _pair(tokenX, tokenY, vault_);
     }
 }

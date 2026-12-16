@@ -1,0 +1,490 @@
+# In-Contract Oracle Proposal
+
+Move price storage and updater permissions out of the external `PrioUpdateRegistry` (`oracle`)
+and into `PropAMM` itself.
+
+v1.0 covers only what `main` has today (`delta`, `mid`, and `quote_id`), plus multi-pair updates:
+one transaction can quote several pairs (`updateMany`). Bigger features like PR #49 (size tables)
+and `feat/retail-flow` (`retail_delta`) plug in later as separate upgrades.
+
+The in-contract oracle is **the standard**, not an extension: every PropAMM stores its own quotes,
+nothing advertises or detects it (no ERC-165 id, no `updateFormat()`), and no implementation reads
+a registry, not even as a fallback for upgraded proxies.
+
+**Status:** the contract side is implemented (`contracts/src/PropAMM.sol`,
+`contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`). The
+`quote-updater` side is not yet.
+
+---
+
+## Why
+
+1. **Less gas for takers.** On every swap or quote, `PropAMM` currently reads `oracle`, makes a
+   cold `staticcall`, and pays a cold `SLOAD` for every slot the registry holds—including
+   `quote_id`, which `PropAMM` does not even use. Reading storage directly saves ~7.5k–9.6k gas
+   on the first call in a transaction (~17–25% off `isActive`, `quote`, and `quoteFillable`).
+2. **Simpler format, free `quote_id`.** `PrioUpdateRegistry` takes the top 5 bytes of slot 0
+   (leaving 216 bits) and forces every update into a `uint256[]` where all slots are stored and
+   returned. Inside `PropAMM`, a normal quote fits in **1 storage slot**, and `quote_id` stays in
+   calldata only (0 `SSTORE`, 0 taker `SLOAD`).
+3. **Updaters live on the instance.** Any updater may quote any pair, as on the registry, but the
+   set is `PropAMM`'s own (`addUpdater`, `removeUpdater`, `isUpdater`), checked once per
+   transaction, `updateMany` included.
+4. **No external registry risk.** Removes `setOracle`, `removeUpdaterFrom`, the raw ABI decoder in
+   `isActive`, and migration headaches like the vulnerable first mainnet registry
+   (`0xDa7AfeeD01fe…8C5F`).
+5. **Block-number freshness.** Checking `block.number` (plus a timestamp cap) works on chains where
+   two blocks share a timestamp and avoids the 2106 `uint32` timestamp wrap.
+
+---
+
+## Check with builders first
+
+Before writing code, confirm with **Titan**, **Quasar**, and **BuilderNet**:
+
+- Will `sendquoteupdate` treat a transaction sent to a `PropAMM` proxy the same as one sent to
+  `PrioUpdateRegistry` (priority ordering, freshness protection, eviction, fees)?
+- Do they allowlist `tx.to` per maker? If yes, every new proxy deployed through `PropAMMFactory`
+  would need onboarding instead of sharing one registry address.
+- Do they enforce strict simulation/opcode limits on custom update transactions? (Our `update`
+  makes zero external calls and is non-payable.)
+- Are any of them planning permissionless lanes that require ERC-8324 (`PrioUpdateRegistry`)?
+- Will they take a multi-pair `updateMany` transaction, and how do priority ordering, replacement
+  and eviction work when one transaction carries several pairs' quotes? Re-pricing one pair means
+  resending and replacing the whole batch.
+
+There is no registry path left: a builder that requires `PrioUpdateRegistry` would mean adding one
+back to the contract. Get the answers before the audit and deploy.
+
+---
+
+## How it works
+
+1. The updater sends a signed `PropAMM.update(pairKey, header, maxTs, ext, meta)` transaction, or
+   `PropAMM.updateMany(pairKeys, headers, maxTs, ext, meta)` for several pairs at once, through the
+   builders (or directly to an RPC in `--mode node`), using the same `quote_address` and
+   `pool_addresses` fields as today.
+2. `PropAMM` checks, once per transaction, that `msg.sender` is an updater and
+   `block.timestamp <= maxTs`; then, for each quote:
+   - `header`'s block number equals `block.number`.
+   - `version`, `flags`, `delta`, `mid`, and the `ext` words its flags call for are valid.
+3. `PropAMM` writes `header` (and `ext` if non-empty) to its own storage. `meta` is ignored—it
+   lives only in calldata.
+4. `isActive`, `quote`, `quoteFillable`, and `swap` read directly from `PropAMM`'s storage.
+
+**Important:** In builder mode, an update only lands if someone trades in that block. Earlier
+blocks' updates may never have landed, so every `update` call must carry the full quote state for
+that block—never a diff from a previous block.
+
+---
+
+## Storage
+
+Slots 0–3 stay where they are so existing UUPS proxies (like `elzorro2`) can upgrade safely, and
+the new state is appended after them:
+
+```solidity
+TokenPair[] public tokenPairs;                                        // slot 0
+mapping(uint256 pairKey => address) public pairVaults;                // slot 1
+address private __DEPRECATED_oracle;                                  // slot 2 (never read; upgraded proxies still hold their registry here)
+mapping(address account => bool) public isPauser;                     // slot 3 (pausers, PR #42)
+mapping(address account => bool) public isUpdater;                    // slot 4
+mapping(uint256 pairKey => PairQuote) internal pairQuotes;            // slot 5
+```
+
+`isUpdater` must never take slot 3: both are `mapping(address => bool)`, so on an instance that
+had added pausers every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays`
+pins every slot, and two mutants (`layout:` in `run_mutants.py`) check the tests notice a reorder.
+
+Plain slots rather than an ERC-7201 namespace: other branches that add state (PR #49,
+`feat/retail-flow`) must append after slot 5 and land in a fixed order.
+
+**Older proxies:** proxies from before commit 86c6b64 have another layout (`__DEPRECATED_vault` at
+slot 0, `pairVaults` at slot 3) and must never be upgraded onto this one; check each proxy's layout
+before upgrading.
+
+```solidity
+struct PairQuote {
+    uint256 header;                          // slot base + 0
+    uint256[4] inlineExt;                    // slots base + 1..4 (no length slot, no keccak)
+    mapping(uint256 => uint256) overflowExt; // rare case: > 4 ext words
+}
+```
+
+Why `uint256[4] inlineExt` instead of `uint256[]`? A dynamic array spends an extra slot on its
+length. Here `flags` tells us how many `ext` words exist, so we skip that slot. When `flags == 0`,
+`inlineExt` is never touched (0 gas). When a feature turns off, old `inlineExt` values are left in
+place—they are never read, and keeping them nonzero makes turning the feature back on cheaper later
+(5,000 vs 22,100 gas).
+
+---
+
+## Update format (v1.0)
+
+### Header word (256 bits)
+
+Calldata and storage use the exact same layout, so `update` writes `header` as-is:
+
+```
+bit 255        208 207     200 199     192 191        128 127                       0
+    ┌─────────────┬───────────┬───────────┬──────────────┬──────────────────────────┐
+    │ blockNumber │  version  │   flags   │    delta     │           mid            │
+    │   48 bits   │  8 bits   │  8 bits   │   64 bits    │         128 bits         │
+    └─────────────┴───────────┴───────────┴──────────────┴──────────────────────────┘
+```
+
+- `mid` (128 bits, at `1e18`): covers prices up to `~3.4e20` whole `token1` per `token0`. Must be
+  nonzero unless `FLAG_WIDE_MID` is set (then it must be `0`).
+- `delta` (64 bits, at `1e18`): must be `< 1e18`.
+- `flags` (8 bits): bitmask of optional features. In v1.0 only bit 0 (`FLAG_WIDE_MID = 0x01`) is
+  valid. Any other bit reverts.
+  - When `FLAG_WIDE_MID` is set, `ext` has 1 word holding the full `uint256 mid` (`!= 0`).
+  - When clear, `ext` must be empty.
+- `version` (8 bits): must be `1` in v1.0. Never moves.
+- `blockNumber` (48 bits): must equal `block.number`.
+
+### `meta` (calldata only)
+
+`meta` is `bytes calldata` and is ignored by the contract. For `quote-updater`:
+- Empty (`0x`) when off.
+- `version (1B) || flags (1B) || payload` when on. Bit `0x01` is the 8-byte big-endian `quote_id`
+  (e.g. `0x0101000000000000abcd`).
+
+---
+
+## Contract changes
+
+### Interface
+
+Every `PropAMM` implements `IPropAMMOracle`. It is not advertised through ERC-165 and there is no
+`updateFormat()`: there is nothing to detect. The header's `version` and `flags` are how the format
+evolves, and `update` reverts `UnsupportedUpdateVersion` / `UnsupportedUpdateFlags` on anything this
+implementation cannot price.
+
+```solidity
+interface IPropAMMOracle {
+    function update(uint256 pairKey, uint256 header, uint64 maxTs, uint256[] calldata ext, bytes calldata meta)
+        external;
+
+    /// Several pairs, all or none. `ext` holds every quote's words, concatenated in `pairKeys`
+    /// order; each header's `flags` say how many are its own.
+    function updateMany(
+        uint256[] calldata pairKeys,
+        uint256[] calldata headers,
+        uint64 maxTs,
+        uint256[] calldata ext,
+        bytes calldata meta
+    ) external;
+
+    /// Never reverts when stale or empty; used by quote-updater to check landings.
+    function latestQuote(uint256 pairKey)
+        external
+        view
+        returns (uint256 header, uint256[] memory ext);
+
+    /// Whether `account` may push quotes, for any pair.
+    function isUpdater(address account) external view returns (bool);
+}
+```
+
+`maxTs` is a `uint64` compared with the full `block.timestamp`, so nothing in the write path wraps in
+2106. `update` and `updateMany` emit no event (same as `PrioUpdateRegistry.updateState`), saving
+~1.5k–2k gas per quote.
+
+### Write path (`update`, `updateMany`)
+
+Both run every quote through one internal `_store`, so the two can't drift apart:
+
+```solidity
+function update(uint256 pairKey, uint256 header, uint64 maxTs, uint256[] calldata ext, bytes calldata)
+    external
+{
+    require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender)); // 1 cold SLOAD
+    require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));
+    uint256 used = _store(pairKey, header, ext, 0);
+    require(used == ext.length, InvalidExtLength(used, ext.length));
+}
+
+function updateMany(uint256[] calldata pairKeys, uint256[] calldata headers, uint64 maxTs, uint256[] calldata ext, bytes calldata)
+    external
+{
+    require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender)); // once for the batch
+    require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));
+    uint256 count = pairKeys.length;
+    require(count != 0 && headers.length == count, InvalidBatch(count, headers.length));
+    uint256 used = 0;
+    for (uint256 i = 0; i < count; i++) {
+        used = _store(pairKeys[i], headers[i], ext, used);
+    }
+    require(used == ext.length, InvalidExtLength(used, ext.length));
+}
+
+/// Checks one quote and stores it, reading its ext words from ext[cursor] on.
+function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256 cursor)
+    internal
+    returns (uint256)
+{
+    uint256 quotedBlock = header >> 208;
+    require(quotedBlock == block.number, WrongBlock(quotedBlock, block.number));
+    uint256 version = uint8(header >> 200);
+    require(version == UPDATE_VERSION, UnsupportedUpdateVersion(version));
+    uint256 flags = uint8(header >> 192);
+    require(flags & ~SUPPORTED_FLAGS == 0, UnsupportedUpdateFlags(flags));
+    uint256 delta = uint64(header >> 128);
+    require(delta < SPREAD_SCALE, SpreadTooWide(delta));
+
+    PairQuote storage q = pairQuotes[pairKey];
+    if (flags & FLAG_WIDE_MID != 0) {
+        require(uint128(header) == 0, InvalidHeader(header));
+        require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+        uint256 wideMid = ext[cursor];
+        require(wideMid != 0, InvalidMid(pairKey));
+        q.inlineExt[0] = wideMid;
+        cursor++;
+    } else {
+        require(uint128(header) != 0, InvalidMid(pairKey));
+    }
+    q.header = header;
+    return cursor;
+}
+```
+
+### Multi-pair updates (`updateMany`)
+
+- **Shape:** parallel `pairKeys` / `headers` arrays and one flat `ext`, rather than an array of
+  `{pairKey, header, ext}` structs: two calldata words per pair instead of five, and `flags`
+  already says which `ext` words belong to which quote.
+- **One `maxTs` and one `meta` per batch:** every quote in it targets the same block.
+- **Auth once:** any updater may quote any pair, so the caller is checked once for the whole
+  batch (one cold `SLOAD`).
+- **Unlisted pairs:** a quote for a pair the instance does not list is stored and never priced
+  (`quote` and `isActive` turn the pair away first). Checking the listing on write would cost a
+  cold `SLOAD` per quote to guard against the updater, which is trusted with every price anyway.
+- **Atomic:** any quote `update` would refuse reverts the whole batch, so storage never holds part
+  of a batch, and "storage never holds malformed quotes" still holds. A pair listed twice keeps
+  its last quote.
+- **Trade-off:** a batch lands or drops as one transaction. Re-pricing one pair means resending
+  the batch, and a stale batch takes every pair in it down for that block. Whether to batch, and
+  which pairs together, is the updater's choice per transaction; single-pair `update` stays.
+
+**Why check both `block.number` and `maxTs`?**
+- Checking only `block.number` breaks on a mainnet missed slot: the next slot 12 seconds later
+  still builds `parent.number + 1`, so a builder could land a 12-second-old quote.
+- Checking only `timestamp` breaks on chains where multiple blocks share a timestamp.
+- Setting `targetBlock = parent.number + 1` and `maxTs = slot_ts` handles both.
+
+### Read path (`isActive` and `_pricing`)
+
+Because `update` rejects invalid quotes before writing, any stored quote whose `blockNumber`
+matches `block.number` is already valid:
+
+- **`isActive`** checks `paused()`, `pairVaults[pairKey] != 0`, `header >> 208 == block.number`
+  (1 `SLOAD`), and `tokenOut.balanceOf(vault) != 0`. No external oracle call, no `_canPriceFrom`.
+- **`_pricing`** reads `header` (1 `SLOAD`), checks `header >> 208 == block.number`, reads
+  `delta`, and reads `mid` from `header` (or `inlineExt[0]` if `FLAG_WIDE_MID` is set). With no
+  fresh quote it reverts `StaleQuote(pairKey, quotedBlock)`.
+
+### Managing updaters
+
+One set per instance; any updater may quote any pair.
+
+- `addUpdater(updater)` (`onlyOwner`): reverts `NoUpdater` on the zero address and
+  `UpdaterAlreadyAuthorized` on a duplicate. Emits `UpdaterAuthorized(updater)`.
+- `removeUpdater(updater)` (`onlyOwner`): reverts `UpdaterNotAuthorized` for an account that is
+  not one. Emits `UpdaterRevoked(updater)`. The quotes it landed this block stay; `pause` stops
+  them pricing within the block.
+- `isUpdater(account)` answers for one address; the events are the full list.
+- `removePair(tokenX, tokenY)` (`onlyOwner`): also clears `pairQuotes[pairKey].header`, so a pair
+  listed again in the same block is not priced from an old quote.
+
+**Rotating a key:** `addUpdater(newKey)` → switch `quote-updater` to `newKey` →
+`removeUpdater(oldKey)`.
+
+---
+
+## Gas
+
+Measured with `forge test` (`contracts/snapshots/PropAMMGasTest.json`): gas inside the call, from
+cold storage, without the transaction's 21,000 base cost or calldata. The "before" column is the
+snapshot on `main` at `cbf2036`, which reads prices through `MockPUR`, so the real registry's
+figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per cold call).
+
+### Taker / router
+
+| Call | Before (registry) | In-contract v1.0 | Saved |
+|---|---|---|---|
+| `isActive` (cold) | 29,383 | **18,336** | 11,047 |
+| `quote` (cold) | 39,174 | **28,166** | 11,008 |
+| `quoteFillable` (cold) | 44,435 | **33,443** | 10,992 |
+| `quote` after `isActive` | 15,674 | **13,166** | 2,508 |
+| `quote` (warm) | 9,174 | **6,666** | 2,508 |
+| `swap` (warm, after `quoteFillable`) | 68,599 | **66,092** | 2,507 |
+
+### Updater
+
+| Call | Gas in the call | Note |
+|---|---|---|
+| `update`, one pair | **13,641** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
+| `update`, wide `mid` | **18,704** | 2 `SSTORE`s |
+| `updateMany`, four pairs | **30,560** | vs 4 × 13,641 = 54,564, plus 3 × 21,000 base saved |
+
+Each extra pair in a batch costs ~5.6k gas (its `SSTORE` and its calldata; auth is paid once),
+against ~34.6k for its own transaction (21,000 base + 13,641).
+
+## Factory v2
+
+`PropAMMFactory` is immutable and takes `oracle` today, so we deploy a new factory (and call
+`disableCreation()` on the old one once v2 is live):
+
+```solidity
+struct PairConfig {
+    address token0;
+    address token1;
+    address vault;
+}
+
+function createPropAMM(address owner, address[] calldata updaters, PropAMM.PairConfig[] calldata pairs)
+    external
+    returns (address propAmm);
+```
+
+`PropAMM.initialize(owner, updaters, pairs)` emits an `UpdaterAuthorized` per updater and a
+`PairAdded` per pair. `computeAddress(creator, owner, updaters, pairs)` predicts the address; the
+salt commits to the updaters and every pair's vault. The factory's event is
+`PropAMMCreated(propAmm, creator, owner)`.
+
+---
+
+## `quote-updater` changes
+
+The updater speaks only the in-contract oracle: the registry path, `--registry` and per-target
+detection go away. A target still on the registry-era implementation must be upgraded first.
+
+- **Preflight (`preflight.rs`):** Check auth with `target.isUpdater(signer)`. A target that does
+  not answer it is not on this implementation: fail, naming the upgrade. (The registry-era
+  implementation has no `isUpdater(address)`; the registry's is `isUpdater(address,address)`.)
+- **Signing (`update.rs`, `quoting.rs`, `node.rs`):** Send tx to `target` instead of `registry`.
+  Set `targetBlock = head.number + 1`, `maxTs = stamp.ts` (advances +12s on missed slots), and put
+  `quote_id` in `meta`. Pairs that share a signer can go out as one `updateMany`.
+- **Landing check (`landing.rs`):** Call `target.latestQuote(pairKey)` at the target block (no
+  `from: target` spoofing needed) and compare `(header, ext)` against signed quotes.
+
+---
+
+## Migrating existing proxies
+
+New proxies from Factory v2 never touch a registry. There is no registry fallback, so an existing
+proxy (like `elzorro2`) stops quoting from its upgrade until its first own quote lands: a few
+blocks if the owner batch and the updater switch are coordinated.
+
+1. **Update builder allowlists** for `tx.to = proxy` (if needed), ahead of time.
+2. **Start the updated `quote-updater`** against the proxy. Its updates revert until the upgrade
+   lands, which costs nothing in builder mode (they are simply not included).
+3. **One owner batch** (a Safe multisend), in this order:
+   - `removeUpdater(key)` for each registry key, while the registry-era implementation can still
+     revoke it: the new implementation has no registry functions.
+   - `upgradeToAndCall(newImpl, "")`. Slot 2 is left holding the old registry's address
+     (`__DEPRECATED_oracle`) and is never read.
+   - `addUpdater(key)` for each updater, on the new implementation. The same key can stay: it is
+     revoked on the registry and authorized on the instance.
+
+   `removeUpdater` and `addUpdater` keep their names and selectors across the upgrade but change
+   meaning: before it they act on the registry, after it on the instance. Their place in the batch
+   decides which.
+4. **Confirm landings** with `latestQuote`.
+
+---
+
+## Future upgrades (PR #49, retail flow, etc.)
+
+`PairQuote` already has `inlineExt[4]` + `overflowExt`, and `header` reserves `flags` bits `1..7`
+and `version`. Future upgrades need **no storage migration** and **no `version` bump**.
+
+Each new feature takes the next `flags` bit and appends its own words to `ext[]` in bit order. When
+a feature is off, it adds 0 words. Old contracts reject unknown flag bits on write.
+
+- **PR #49 — Size tables (`FLAG_SIZE_TABLE = 0x02`):**
+  - Appends `ceil(n / 6)` words to `ext[]`. The first word stores row count `n` (`1..255`) in bits
+    `240..247` and up to 6 × 40-bit rows (`20b end | 20b charge`) in bits `0..239`. Next words hold
+    6 rows each.
+  - 1–6 rows = **2 total slots** (`header` + `inlineExt[0]`), even with `quote_id` on.
+  - Validate row order on write in `update(...)` so `isActive` stays unchanged.
+  - Key `fills[pairKey][side]` by `uint32(block.number)` instead of timestamp.
+  - `SUPPORTED_FLAGS` becomes `0x03`.
+- **Retail flow (`FLAG_RETAIL_DELTA = 0x04`):**
+  - Appends 1 word: `uint64 retailDelta` at `1e18` (`<= delta`) in bits `0..63`.
+  - `_pricing` only reads this word when `msg.sender` is an attested Facilitator, so regular swaps
+    pay **0 extra `SLOAD`s** even when retail flow is enabled.
+  - Completely independent from PR #49—both branches can land in either order.
+- **Asymmetric tables / spreads (`FLAG_ASYM_TABLE = 0x08`):**
+  - Appends a sell-side table; takers only read the side they trade.
+- **Breaking header change (if ever needed):**
+  - Bump `version` (`1 → 2`). During rollout the contract accepts both versions, so old and new
+    updaters both work with zero downtime; a later upgrade drops version 1.
+
+---
+
+## Security & audit notes
+
+- `update(...)` and `updateMany(...)` make **zero external calls** and are non-payable.
+- `updateMany` is atomic: one bad quote reverts the batch.
+- Any updater can price every pair, as on the registry: a leaked updater key can misprice the whole
+  instance until `removeUpdater` (or `pause` within the block).
+- All validation happens on write, so storage never holds malformed quotes and `isActive` cannot
+  disagree with `quote` on quote data, except a wide `mid` too large to scale by a token's decimals
+  (past ~1.15e41), which `isActive` leaves to `quote`.
+- `removePair` wipes the quote header.
+- No registry code is left: an upgraded proxy's slot 2 is never read.
+- Because `PropAMM` holds vault token approvals and was audited before this change (FuzzingLabs,
+  Nov 2026), run a focused diff audit on `update`, `updateMany`, `isUpdater`/`pairQuotes` (slots
+  4–5), the updater functions, the removed registry paths, and Factory v2 before mainnet deploy.
+
+---
+
+## Test vectors
+
+Values: `blockNumber = 24,000,000 (0x0000016e3600)`, `version = 1 (0x01)`,
+`delta = 5 bp = 5e14 (0x0001c6bf52634000)`, `mid = 1600e18 (0x56bc75e2d631000000)`.
+Header bytes: `blockNumber (6B) | version (1B) | flags (1B) | delta (8B) | mid (16B)`.
+
+**v1.0 — Base quote + `quote_id = 0xabcd` (1 slot):**
+```
+header: 0x0000016e360001000001c6bf526340000000000000000056bc75e2d631000000
+ext:    []
+meta:   0x0101000000000000abcd
+```
+
+**v1.0 — Wide mid `10⁴⁰` (`flags = 0x01`, 2 slots):**
+```
+header: 0x0000016e360001010001c6bf5263400000000000000000000000000000000000
+ext[0]: 0x0000000000000000000000000000001d6329f1c35ca4bfabb9f5610000000000
+```
+
+**Future PR #49 (`flags = 0x02`, rejected by v1.0) — 3-row table `10:0, 30:2, rest:5` (2 slots):**
+```
+header: 0x0000016e360001020001c6bf526340000000000000000056bc75e2d631000000
+ext[0]: 0x000300000000000000000000000000000000000001f4493e0000c8186a000000
+```
+
+**Future PR #49 + retail flow (`flags = 0x06`, rejected by v1.0) — table + `retailDelta = 1 bp` (3 slots):**
+```
+header: 0x0000016e360001060001c6bf526340000000000000000056bc75e2d631000000
+ext[0]: 0x000300000000000000000000000000000000000001f4493e0000c8186a000000
+ext[1]: 0x00000000000000000000000000000000000000000000000000005af3107a4000
+```
+
+---
+
+## Rollout steps
+
+1. Confirm direct-update support with Titan, Quasar, and BuilderNet.
+2. ~~Implement v1.0 in `PropAMM` + `PropAMMFactory` v2, unit/fuzz/mutation tests, and gas
+   snapshots.~~ Done. The elzorro2 fork test (`test/fork/InContractOracleUpgrade.t.sol`) still has
+   to be run with `FORK_RPC`.
+3. Update `quote-updater`, `e2e/mocks.py`, `e2e/stocks/run.sh`, `Makefile`, `deploy/alerts`, and
+   `docs/production.md`.
+4. Diff audit on the new contract code.
+5. Per live proxy: start the updated `quote-updater`, then the owner batch (revoke registry keys,
+   upgrade, add updaters), then verify landings.
+6. Deploy Factory v2 and call `disableCreation()` on Factory v1.
+7. Rebase PR #49 (`FLAG_SIZE_TABLE`) and `feat/retail-flow` (`FLAG_RETAIL_DELTA`) on top.

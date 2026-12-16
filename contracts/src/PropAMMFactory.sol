@@ -21,11 +21,12 @@ error CreationIsDisabled();
 /// The factory has an owner of its own, whose one power is to stop creation for good (see
 /// `disableCreation`). It has no say over the instances: each belongs to the owner its creator
 /// names.
+///
+/// Instances store their own quotes (see `PropAMM.update`), so creation names no registry, only
+/// the updaters allowed to push them.
 contract PropAMMFactory is Ownable2Step {
     /// `owner` is indexed so an owner can find every instance created for it, whoever created it.
-    event PropAMMCreated(
-        address indexed propAmm, address indexed creator, address indexed owner, address oracle, address[] updaters
-    );
+    event PropAMMCreated(address indexed propAmm, address indexed creator, address indexed owner);
     /// Emitted once, by `disableCreation`. No `PropAMMCreated` follows it.
     event CreationDisabled();
 
@@ -59,28 +60,26 @@ contract PropAMMFactory is Ownable2Step {
     }
 
     /// Creates a PropAMM owned by `owner`, who need not be the caller: `owner` can manage the
-    /// instance's pairs, their vaults and updaters afterwards, and upgrade it (see PropAMM's
+    /// instance's pairs, their vaults and its updaters afterwards, and upgrade it (see PropAMM's
     /// onlyOwner functions), while the caller keeps no rights over it beyond appearing in
-    /// `propAMMsOf`. Each pair names the vault it fills from.
-    /// `oracle` is the registry the instance reads prices from and registers its updaters with.
-    /// The pairs and their vaults are not in the event: the instance emits one `PairAdded` per
-    /// pair from `initialize`, in this same transaction, and that is the one source of pair state.
+    /// `propAMMsOf`. `updaters` may push quotes for every pair; each pair names the vault it fills
+    /// from. Neither is in the event: the instance emits one `UpdaterAuthorized` per updater and
+    /// one `PairAdded` per pair from `initialize`, in this same transaction, and that is the one
+    /// source of that state.
     /// Reverts with `CreationIsDisabled` once the factory's owner has called `disableCreation`.
-    function createPropAMM(
-        address owner,
-        address oracle,
-        address[] calldata updaters,
-        PropAMM.PairConfig[] calldata pairs
-    ) external returns (address propAmm) {
+    function createPropAMM(address owner, address[] calldata updaters, PropAMM.PairConfig[] calldata pairs)
+        external
+        returns (address propAmm)
+    {
         if (creationDisabled) revert CreationIsDisabled();
         propAmm = address(
-            new ERC1967Proxy{salt: _salt(msg.sender, owner, oracle, updaters, pairs)}(
-                address(implementation), _initData(owner, oracle, updaters, pairs)
+            new ERC1967Proxy{salt: _salt(msg.sender, owner, updaters, pairs)}(
+                address(implementation), _initData(owner, updaters, pairs)
             )
         );
         allPropAMMs.push(propAmm);
         _byCreator[msg.sender].push(propAmm);
-        emit PropAMMCreated(propAmm, msg.sender, owner, oracle, updaters);
+        emit PropAMMCreated(propAmm, msg.sender, owner);
     }
 
     /// The address createPropAMM would deploy to for these inputs, without deploying. `creator` is
@@ -90,14 +89,12 @@ contract PropAMMFactory is Ownable2Step {
     function computeAddress(
         address creator,
         address owner,
-        address oracle,
         address[] calldata updaters,
         PropAMM.PairConfig[] calldata pairs
     ) external view returns (address) {
         bytes32 initCodeHash = keccak256(
             abi.encodePacked(
-                type(ERC1967Proxy).creationCode,
-                abi.encode(address(implementation), _initData(owner, oracle, updaters, pairs))
+                type(ERC1967Proxy).creationCode, abi.encode(address(implementation), _initData(owner, updaters, pairs))
             )
         );
         return address(
@@ -105,7 +102,7 @@ contract PropAMMFactory is Ownable2Step {
                 uint256(
                     keccak256(
                         abi.encodePacked(
-                            bytes1(0xff), address(this), _salt(creator, owner, oracle, updaters, pairs), initCodeHash
+                            bytes1(0xff), address(this), _salt(creator, owner, updaters, pairs), initCodeHash
                         )
                     )
                 )
@@ -114,27 +111,25 @@ contract PropAMMFactory is Ownable2Step {
     }
 
     /// The CREATE2 salt for an instance, committing to the creator and every parameter, the
-    /// oracle and the pairs' vaults included: two creations that differ only in a vault land at
+    /// updaters and the pairs' vaults included: two creations that differ only in a vault land at
     /// different addresses. Shared by createPropAMM and computeAddress so the two can never drift
     /// apart, which would make computeAddress silently predict wrong addresses.
-    function _salt(
-        address creator,
-        address owner,
-        address oracle,
-        address[] calldata updaters,
-        PropAMM.PairConfig[] calldata pairs
-    ) internal pure returns (bytes32) {
-        return keccak256(abi.encode(creator, owner, oracle, updaters, pairs));
+    function _salt(address creator, address owner, address[] calldata updaters, PropAMM.PairConfig[] calldata pairs)
+        internal
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(creator, owner, updaters, pairs));
     }
 
     /// The initialize call the proxy runs on construction. Part of the proxy's init code, so
     /// computeAddress has to build it exactly as createPropAMM does; hence one helper.
-    function _initData(address owner, address oracle, address[] calldata updaters, PropAMM.PairConfig[] calldata pairs)
+    function _initData(address owner, address[] calldata updaters, PropAMM.PairConfig[] calldata pairs)
         internal
         pure
         returns (bytes memory)
     {
-        return abi.encodeCall(PropAMM.initialize, (owner, updaters, oracle, pairs));
+        return abi.encodeCall(PropAMM.initialize, (owner, updaters, pairs));
     }
 
     function propAMMsOf(address creator) external view returns (address[] memory) {
