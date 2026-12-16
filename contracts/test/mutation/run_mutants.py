@@ -238,7 +238,7 @@ MUTANTS = [
         "isActive: prices from a quote of another block",
         PROPAMM,
         (
-            "if (pairQuotes[pairKey].header >> 208 != block.number) return false;",
+            "if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;",
             "if (pairQuotes[pairKey].header == 0) return false;",
         ),
     ),
@@ -247,9 +247,14 @@ MUTANTS = [
         "price: a quote of another block is priced from",
         PROPAMM,
         (
-            "require(header >> 208 == block.number, StaleQuote(pairKey, header >> 208));",
+            "require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));",
             "require(header != 0, StaleQuote(pairKey, header >> 208));",
         ),
+    ),
+    (
+        "price: an unwritten quote is fresh at block zero",
+        PROPAMM,
+        ("return (block.number << 8) | UPDATE_VERSION;", "return block.number << 8;"),
     ),
     (
         "price: a wide mid is read from the header",
@@ -347,8 +352,8 @@ MUTANTS = [
         PROPAMM,
         drop(f"{I8}require(pairVaults[pairKey] != address(0), UnsupportedPair(tokenX, tokenY));\n"),
     ),
-    # Removing a pair takes its quote with it.
-    ("pairs: removePair keeps the quote", PROPAMM, drop(f"{I8}delete pairQuotes[pairKey].header;\n")),
+    # Listing a pair clears a quote stored for it while it was not listed.
+    ("pairs: listing keeps an earlier quote", PROPAMM, drop(f"{I8}delete pairQuotes[pairKey].header;\n")),
     # The in-contract oracle's write path.
     (
         "update: anyone writes",
@@ -417,6 +422,11 @@ MUTANTS = [
     ("update: stores a zero inline mid", PROPAMM, drop(f"{I12}require(uint128(header) != 0, InvalidMid(pairKey));\n")),
     ("update: stores a zero wide mid", PROPAMM, drop(f"{I12}require(wideMid != 0, InvalidMid(pairKey));\n")),
     (
+        "update: every wide mid in a batch is the first",
+        PROPAMM,
+        ("uint256 wideMid = ext[cursor];", "uint256 wideMid = ext[0];"),
+    ),
+    (
         "update: stores an inline mid under the wide flag",
         PROPAMM,
         drop(f"{I12}require(uint128(header) == 0, InvalidHeader(header));\n"),
@@ -476,6 +486,17 @@ MUTANTS = [
     ),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
+    (
+        "layout: the pair list and the vaults trade slots",
+        PROPAMM,
+        [
+            drop(f"{I4}TokenPair[] public tokenPairs;\n"),
+            (
+                f"{I4}address private __DEPRECATED_oracle;\n",
+                f"{I4}TokenPair[] public tokenPairs;\n{I4}address private __DEPRECATED_oracle;\n",
+            ),
+        ],
+    ),
     (
         "layout: the updaters take the pausers' slot",
         PROPAMM,
@@ -552,17 +573,19 @@ def said(run, limit):
     return "\n".join(part.strip()[-limit:] for part in (run.stdout, run.stderr) if part.strip())
 
 
-def failed_tests(report):
-    """The tests a `forge test --json` report marks failed, or None if `report` is not one."""
+def test_results(report):
+    """How many tests a `forge test --json` report says passed, and the ones it marks failed,
+    or None if `report` is not one."""
     try:
-        return [
-            f"{suite} {test}"
+        statuses = [
+            (f"{suite} {test}", result["status"])
             for suite, body in json.loads(report).items()
             for test, result in body["test_results"].items()
-            if result["status"] == "Failure"
         ]
     except (ValueError, LookupError, TypeError, AttributeError):
         return None
+    passed = sum(1 for _, status in statuses if status == "Success")
+    return passed, [name for name, status in statuses if status == "Failure"]
 
 
 def copy_of_the_contracts(into):
@@ -590,13 +613,20 @@ def run_mutant(mutant, workdir, pristine):
         # A fixed seed, so a mutant only a fuzz test catches is caught every run or never. One
         # failed test settles the verdict, so the run stops at the first.
         tests = forge(["test", "--fuzz-seed", "1", "--fail-fast", "--json", *NOT_FORK], workdir)
-        failed = failed_tests(tests.stdout)
-        if tests.returncode == 0 and failed == []:
+        results = test_results(tests.stdout)
+        passed, failed = results if results is not None else (0, None)
+        # Only a run that passed tests can say none of them noticed: an empty or all-skipped
+        # report is an error, not a survivor.
+        if tests.returncode == 0 and failed == [] and passed > 0:
             return name, "survived", ""
         if tests.returncode != 0 and failed:
             return name, "killed", ""
         # Forge failed, not a test. Counted as a kill, this would hide a mutant that survives.
-        report = "printed no test report" if failed is None else f"reported {len(failed)} failed tests"
+        report = (
+            "printed no test report"
+            if failed is None
+            else f"reported {passed} passed and {len(failed)} failed tests"
+        )
         output = (tests.stderr.strip() or tests.stdout.strip())[-1500:]
         return name, "error", f"`forge test` {how_it_ended(tests)} and {report}" + (f":\n{output}" if output else "")
     finally:
@@ -620,11 +650,14 @@ def main(argv):
         first = pathlib.Path(tmp) / "0"
         first.mkdir()
         copy_of_the_contracts(first)
-        # Unmutated, the suite has to pass: otherwise every mutant would look killed.
-        baseline = forge(["test", "--fuzz-seed", "1", *NOT_FORK], first)
-        if baseline.returncode != 0:
+        # Unmutated, the suite has to pass, and run something: otherwise every mutant would look
+        # killed, or none could be told apart from a run that tested nothing.
+        baseline = forge(["test", "--fuzz-seed", "1", "--json", *NOT_FORK], first)
+        results = test_results(baseline.stdout)
+        if baseline.returncode != 0 or results is None or results[1] or results[0] == 0:
             print(
-                f"the tests fail before any mutant is applied (`forge test` {how_it_ended(baseline)}):\n"
+                f"the tests fail or run nothing before any mutant is applied (`forge test` "
+                f"{how_it_ended(baseline)}, {'no test report' if results is None else f'{results[0]} passed'}):\n"
                 + said(baseline, 3000),
                 file=sys.stderr,
             )

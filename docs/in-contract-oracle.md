@@ -258,8 +258,9 @@ function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256
 - **Auth once:** any updater may quote any pair, so the caller is checked once for the whole
   batch (one cold `SLOAD`).
 - **Unlisted pairs:** a quote for a pair the instance does not list is stored and never priced
-  (`quote` and `isActive` turn the pair away first). Checking the listing on write would cost a
-  cold `SLOAD` per quote to guard against the updater, which is trusted with every price anyway.
+  (`quote` and `isActive` turn the pair away first, and `addPair` clears it, so listing the pair
+  later in the same block does not make it live). Checking the listing on write would cost a cold
+  `SLOAD` per quote to guard against the updater, which is trusted with every price anyway.
 - **Atomic:** any quote `update` would refuse reverts the whole batch, so storage never holds part
   of a batch, and "storage never holds malformed quotes" still holds. A pair listed twice keeps
   its last quote.
@@ -278,11 +279,17 @@ function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256
 Because `update` rejects invalid quotes before writing, any stored quote whose `blockNumber`
 matches `block.number` is already valid:
 
-- **`isActive`** checks `paused()`, `pairVaults[pairKey] != 0`, `header >> 208 == block.number`
-  (1 `SLOAD`), and `tokenOut.balanceOf(vault) != 0`. No external oracle call, no `_canPriceFrom`.
-- **`_pricing`** reads `header` (1 `SLOAD`), checks `header >> 208 == block.number`, reads
-  `delta`, and reads `mid` from `header` (or `inlineExt[0]` if `FLAG_WIDE_MID` is set). With no
-  fresh quote it reverts `StaleQuote(pairKey, quotedBlock)`.
+- **`isActive`** checks `paused()`, `pairVaults[pairKey] != 0`, that the header's top 56 bits are
+  `block.number << 8 | UPDATE_VERSION` (1 `SLOAD`), and `tokenOut.balanceOf(vault) != 0`. No
+  external oracle call, no `_canPriceFrom`. Comparing the version too means an unwritten header
+  (all zero) is never fresh, not even at block 0.
+- **`_pricing`** reads `header` (1 `SLOAD`), makes the same freshness check, reads `delta`, and
+  reads `mid` from `header` (or `inlineExt[0]` if `FLAG_WIDE_MID` is set). With no fresh quote it
+  reverts `StaleQuote(pairKey, quotedBlock)`.
+- **The one exception:** a wide `mid` so large that `_pricing` overflows scaling it by a token's
+  decimals (past `2^256 / 10^decimals`) is stored, `isActive` answers true, and `quote` reverts.
+  `update` cannot catch it without calling the tokens' `decimals()`. A router reads the revert as
+  no candidate; `test_update_storesAWideMidTooLargeForTheDecimals` pins it.
 
 ### Managing updaters
 
@@ -294,8 +301,9 @@ One set per instance; any updater may quote any pair.
   not one. Emits `UpdaterRevoked(updater)`. The quotes it landed this block stay; `pause` stops
   them pricing within the block.
 - `isUpdater(account)` answers for one address; the events are the full list.
-- `removePair(tokenX, tokenY)` (`onlyOwner`): also clears `pairQuotes[pairKey].header`, so a pair
-  listed again in the same block is not priced from an old quote.
+- `addPair(tokenX, tokenY, vault)` (`onlyOwner`, and `initialize`): also clears
+  `pairQuotes[pairKey].header`, so a pair listed (or listed again) in a block is not priced from a
+  quote stored before the listing.
 
 **Rotating a key:** `addUpdater(newKey)` → switch `quote-updater` to `newKey` →
 `removeUpdater(oldKey)`.
@@ -313,12 +321,12 @@ figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per c
 
 | Call | Before (registry) | In-contract v1.0 | Saved |
 |---|---|---|---|
-| `isActive` (cold) | 29,383 | **18,336** | 11,047 |
-| `quote` (cold) | 39,174 | **28,166** | 11,008 |
-| `quoteFillable` (cold) | 44,435 | **33,443** | 10,992 |
-| `quote` after `isActive` | 15,674 | **13,166** | 2,508 |
-| `quote` (warm) | 9,174 | **6,666** | 2,508 |
-| `swap` (warm, after `quoteFillable`) | 68,599 | **66,092** | 2,507 |
+| `isActive` (cold) | 29,383 | **18,348** | 11,035 |
+| `quote` (cold) | 39,174 | **28,167** | 11,007 |
+| `quoteFillable` (cold) | 44,435 | **33,444** | 10,991 |
+| `quote` after `isActive` | 15,674 | **13,167** | 2,507 |
+| `quote` (warm) | 9,174 | **6,667** | 2,507 |
+| `swap` (warm, after `quoteFillable`) | 68,599 | **66,093** | 2,506 |
 
 ### Updater
 
@@ -328,8 +336,10 @@ figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per c
 | `update`, wide `mid` | **18,704** | 2 `SSTORE`s |
 | `updateMany`, four pairs | **30,560** | vs 4 × 13,641 = 54,564, plus 3 × 21,000 base saved |
 
-Each extra pair in a batch costs ~5.6k gas (its `SSTORE` and its calldata; auth is paid once),
-against ~34.6k for its own transaction (21,000 base + 13,641).
+Each extra pair in a batch costs ~5.6k gas of execution (its `SSTORE`; auth is paid once) plus its
+calldata (two more words, ~1k gas), against ~34.6k plus calldata for its own transaction (21,000
+base + 13,641). These figures are recorded, not guarded: CI regenerates the snapshot rather than
+failing on a change, so re-measure before quoting them.
 
 ## Factory v2
 
@@ -378,20 +388,28 @@ proxy (like `elzorro2`) stops quoting from its upgrade until its first own quote
 blocks if the owner batch and the updater switch are coordinated.
 
 1. **Update builder allowlists** for `tx.to = proxy` (if needed), ahead of time.
-2. **Start the updated `quote-updater`** against the proxy. Its updates revert until the upgrade
-   lands, which costs nothing in builder mode (they are simply not included).
+2. **If the instance ever moved registries** (`setOracle`), revoke its keys on each earlier one
+   with `removeUpdaterFrom(registry, key)` first: the new implementation has no registry functions
+   at all. (Such keys can no longer price the instance after the upgrade, which never reads a
+   registry; revoking them keeps them from writing lanes anything else might read.)
 3. **One owner batch** (a Safe multisend), in this order:
-   - `removeUpdater(key)` for each registry key, while the registry-era implementation can still
-     revoke it: the new implementation has no registry functions.
+   - `removeUpdater(key)` for each key on the current registry, while the registry-era
+     implementation can still revoke it.
    - `upgradeToAndCall(newImpl, "")`. Slot 2 is left holding the old registry's address
-     (`__DEPRECATED_oracle`) and is never read.
+     (`__DEPRECATED_oracle`) and is never read; slot 3 keeps any pausers.
    - `addUpdater(key)` for each updater, on the new implementation. The same key can stay: it is
      revoked on the registry and authorized on the instance.
 
    `removeUpdater` and `addUpdater` keep their names and selectors across the upgrade but change
    meaning: before it they act on the registry, after it on the instance. Their place in the batch
    decides which.
-4. **Confirm landings** with `latestQuote`.
+4. **Start the updated `quote-updater`** once the batch has landed. Its preflight asks the target
+   `isUpdater(signer)`, which the registry-era implementation does not answer, so it refuses to
+   start before the upgrade. The pair is dark from the upgrade until its first own quote lands.
+5. **Confirm landings** with the updater's per-block read-back (`latestQuote`). It shows the
+   pair's last stored quote, not which transaction stored it: as on the registry, the updater
+   matches the stored `(delta, mid)` against the prices it signed for the block, and its key's
+   nonce settles a price it did not sign.
 
 ---
 
@@ -433,7 +451,7 @@ a feature is off, it adds 0 words. Old contracts reject unknown flag bits on wri
 - All validation happens on write, so storage never holds malformed quotes and `isActive` cannot
   disagree with `quote` on quote data, except a wide `mid` too large to scale by a token's decimals
   (past ~1.15e41), which `isActive` leaves to `quote`.
-- `removePair` wipes the quote header.
+- `addPair` wipes the quote header; an unlisted pair's quote is never read.
 - No registry code is left: an upgraded proxy's slot 2 is never read.
 - Because `PropAMM` holds vault token approvals and was audited before this change (FuzzingLabs,
   Nov 2026), run a focused diff audit on `update`, `updateMany`, `isUpdater`/`pairQuotes` (slots
@@ -484,7 +502,7 @@ ext[1]: 0x00000000000000000000000000000000000000000000000000005af3107a4000
 3. Update `quote-updater`, `e2e/mocks.py`, `e2e/stocks/run.sh`, `Makefile`, `deploy/alerts`, and
    `docs/production.md`.
 4. Diff audit on the new contract code.
-5. Per live proxy: start the updated `quote-updater`, then the owner batch (revoke registry keys,
-   upgrade, add updaters), then verify landings.
+5. Per live proxy: the owner batch (revoke registry keys, upgrade, add updaters), then start the
+   updated `quote-updater`, then verify landings.
 6. Deploy Factory v2 and call `disableCreation()` on Factory v1.
 7. Rebase PR #49 (`FLAG_SIZE_TABLE`) and `feat/retail-flow` (`FLAG_RETAIL_DELTA`) on top.

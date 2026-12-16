@@ -3,6 +3,7 @@ pragma solidity ^0.8.35;
 
 import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {PropAMM, NotAToken, UnauthorizedPauser, UpdaterAlreadyAuthorized} from "../src/PropAMM.sol";
 import {CreationIsDisabled, PropAMMFactory} from "../src/PropAMMFactory.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
@@ -142,8 +143,9 @@ contract PropAMMFactoryTest is Test {
         assertTrue(propAmm != other);
     }
 
-    /// The salt commits to the updater set, so the same creator can deploy one instance per set,
-    /// and the order they list them in is part of that set; computeAddress predicts each.
+    /// The address commits to the updater set, so the same creator can deploy one instance per
+    /// set, and the order they list them in is part of that set; computeAddress predicts each.
+    /// (The initialize call alone already tells the sets apart; this does not check the salt.)
     function test_createPropAMM_differentUpdaterSetsGetDifferentAddresses() public {
         address propAmm = factory.createPropAMM(owner, updaters, pairs);
 
@@ -334,12 +336,11 @@ contract PropAMMFactoryTest is Test {
     function test_nobodyCanReinitializeAFactoryInstance() public {
         PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address rando = makeAddr("rando");
-        PropAMM.PairConfig[] memory theirs = new PropAMM.PairConfig[](1);
-        theirs[0] = PropAMM.PairConfig({token0: USDC, token1: USDT, vault: rando});
 
+        // No pairs, so nothing but the initializer guard can refuse the call.
         vm.startPrank(rando);
-        vm.expectRevert();
-        propAmm.initialize(rando, _rando(rando), theirs);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        propAmm.initialize(rando, _rando(rando), new PropAMM.PairConfig[](0));
         // The migration step `reinitializeV2(address)` is gone: no function answers its selector.
         (bool ok,) = address(propAmm).call(abi.encodeWithSignature("reinitializeV2(address)", rando));
         assertFalse(ok);

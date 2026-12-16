@@ -47,7 +47,9 @@ header names, and only while `block.timestamp <= maxTs`: the block number keeps 
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
 unknown flag, a `delta` below one, a nonzero `mid`, exactly the `ext` its flags call for), so a
-stored quote for this block always prices. `updateMany` checks every quote the same way, and the
+stored quote for this block prices. The one exception is a wide `mid` so large that scaling it by
+a token's decimals overflows: `update` makes no external call, so it cannot read the decimals, and
+`quote` reverts on it while `isActive` answers true. `updateMany` checks every quote the same way, and the
 caller once; one bad quote reverts the whole batch. A quote for a pair the instance does not list
 is stored but never priced.
 
@@ -58,8 +60,8 @@ stored, fresh or not, for the updater to check what landed.
 
 Rotating an updater's key needs no gap: `addUpdater` the new key, switch the updater to it,
 `removeUpdater` the old one. `isUpdater` answers for one address; the `UpdaterAuthorized` and
-`UpdaterRevoked` events are the full list. Removing a pair forgets its quote, so listing it again
-starts clean.
+`UpdaterRevoked` events are the full list. Listing a pair clears any quote stored for it, so a
+pair listed in a block, for the first time or again, prices only from a quote that lands after.
 
 An instance created by an earlier implementation, which read prices from an external registry,
 stops reading it once upgraded to this one: its pairs quote only once their own quotes land. Revoke

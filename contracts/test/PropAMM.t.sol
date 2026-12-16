@@ -343,21 +343,24 @@ contract PropAMMTest is Quotes {
 
     /// A pair's quote goes with it, so one listed again in the same block is not priced from it.
     /// The updaters stay: they belong to the instance, not to the pair.
-    function test_removePair_forgetsItsQuoteButNotTheUpdaters() public {
+    /// Removing a pair leaves the updaters alone, and listing it again in the same block starts
+    /// with no quote: listing clears the one it had.
+    function test_removePair_keepsTheUpdatersAndRelistingStartsClean() public {
         vm.prank(owner);
         propAmm.addPair(USDC, USDT, vault);
         _pushQuote(propAmm, updater, USDC, USDT, 5e14, 1e18);
         MockERC20(USDT).mint(vault, 1e6);
+        assertTrue(propAmm.isActive(USDC, USDT));
 
         vm.prank(owner);
         propAmm.removePair(USDC, USDT);
-        (uint256 header,) = propAmm.latestQuote(USDC_USDT_KEY);
-        assertEq(header, 0, "the quote is cleared");
+        assertFalse(propAmm.isActive(USDC, USDT), "unlisted");
         assertTrue(propAmm.isUpdater(updater), "the updater stays");
 
-        // Listed again in the same block: no quote to price from until the updater sends one.
         vm.prank(owner);
         propAmm.addPair(USDC, USDT, vault);
+        (uint256 header,) = propAmm.latestQuote(USDC_USDT_KEY);
+        assertEq(header, 0, "listing clears the quote");
         assertFalse(propAmm.isActive(USDC, USDT));
         vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, USDC_USDT_KEY, 0));
         propAmm.quote(USDC, USDT, 1e6);

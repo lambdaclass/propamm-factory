@@ -229,7 +229,8 @@ contract PropAMM is
     /// It is not told the swap's size and sizes nothing: a vault holding a wei reads as active,
     /// and the allowance is not read. `quote` and `quoteFillable` answer for an amount. Two
     /// things `quote` reverts on are left to it as well: a token whose `decimals()` has stopped
-    /// answering since it was listed, and a `mid` too large to scale by a token's decimals.
+    /// answering since it was listed, and a wide `mid` too large to scale by a token's decimals
+    /// (`update` makes no external call, so it cannot read them).
     function isActive(address tokenIn, address tokenOut) external view override returns (bool active) {
         if (paused()) return false;
         uint256 pairKey = _pairKey(tokenIn, tokenOut);
@@ -237,7 +238,7 @@ contract PropAMM is
         // The zero address holds a balance of most tokens, so the balance check below would not
         // turn an unlisted pair away.
         if (vault == address(0)) return false;
-        if (pairQuotes[pairKey].header >> 208 != block.number) return false;
+        if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;
 
         // An empty vault fills nothing. Any balance will do: sizing is `quoteFillable`'s job.
         (bool ok, bytes memory ret) = tokenOut.staticcall(abi.encodeCall(IERC20.balanceOf, (vault)));
@@ -410,9 +411,9 @@ contract PropAMM is
     /// a timestamp only the number tells them apart. Makes no external call and logs nothing.
     ///
     /// A quote for a pair the instance does not list is stored and never priced: `quote` and
-    /// `isActive` turn an unlisted pair away before reading its quote. Checking the listing here
-    /// would cost a storage read per quote to protect against the updater, which is trusted with
-    /// every pair's price anyway.
+    /// `isActive` turn an unlisted pair away before reading its quote, and listing the pair
+    /// clears it. Checking the listing here would cost a storage read per quote to protect
+    /// against the updater, which is trusted with every pair's price anyway.
     function update(uint256 pairKey, uint256 header, uint64 maxTs, uint256[] calldata ext, bytes calldata)
         external
         override
@@ -458,7 +459,9 @@ contract PropAMM is
     /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
     /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
     /// is always one it can price from: the version, no flag this implementation cannot price, a
-    /// `delta` below one and a nonzero `mid`. The header is stored as given, block number
+    /// `delta` below one and a nonzero `mid`. A wide `mid` so large that `_pricing` overflows
+    /// scaling it by a token's decimals is the exception: telling would take the tokens'
+    /// `decimals()`, an external call. The header is stored as given, block number and version
     /// included, which is how `_quoteOf` tells this block's quote from an older one.
     /// @return The cursor past this quote's `ext` words.
     function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256 cursor)
@@ -586,9 +589,16 @@ contract PropAMM is
     function _quoteOf(uint256 pairKey) internal view returns (uint256 delta, uint256 mid) {
         PairQuote storage q = pairQuotes[pairKey];
         uint256 header = q.header;
-        require(header >> 208 == block.number, StaleQuote(pairKey, header >> 208));
+        require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));
         delta = uint64(header >> 128);
         mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));
+    }
+
+    /// @notice The top 56 bits of a header `update` stored in this block: its block number and
+    /// version. Compared whole, so an unwritten header (all zero) is never fresh, not even at
+    /// block zero.
+    function _thisBlock() internal view returns (uint256) {
+        return (block.number << 8) | UPDATE_VERSION;
     }
 
     /// @notice Prices `amountIn` against what `_pricing` read.
@@ -733,6 +743,9 @@ contract PropAMM is
         pairKey = _keyOf(token0, token1);
         require(pairVaults[pairKey] == address(0), PairAlreadyExists(token0, token1));
 
+        // A quote stored while the pair was not listed, earlier in this block, must not price
+        // the pair once it is.
+        delete pairQuotes[pairKey].header;
         tokenPairs.push(TokenPair({token0: token0, token1: token1}));
         pairVaults[pairKey] = vault;
         emit PairAdded(token0, token1, vault);
@@ -752,15 +765,12 @@ contract PropAMM is
         emit PairVaultChanged(token0, token1, vault);
     }
 
-    /// @notice Removes a token pair from the list of supported pairs, and forgets its vault and
-    /// its quote.
+    /// @notice Removes a token pair from the list of supported pairs, and forgets its vault.
     /// @dev Reverts for an unregistered pair rather than no-oping: it emits an event indexers act
-    /// on, and an event for a removal that did not happen would be a lie. The quote goes too, so a
-    /// pair listed again in the same block is not priced from it.
+    /// on, and an event for a removal that did not happen would be a lie. Its quote is never read
+    /// while it is unlisted, and listing it again clears it (see `_addPair`).
     function removePair(address tokenX, address tokenY) external onlyOwner {
         (address token0, address token1, uint256 pairKey) = _registeredPair(tokenX, tokenY);
-
-        delete pairQuotes[pairKey].header;
 
         delete pairVaults[pairKey];
         for (uint256 i = 0; i < tokenPairs.length; i++) {

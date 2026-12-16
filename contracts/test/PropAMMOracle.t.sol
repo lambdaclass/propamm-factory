@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.35;
 
-import {Vm} from "forge-std/Test.sol";
+import {Vm, stdError} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {
     PropAMM,
@@ -38,6 +38,8 @@ contract PropAMMOracleTest is Quotes {
     uint256 constant SPREAD_SCALE = 1e18;
     /// Where the updaters and the quotes live: appended after slots 0 to 3, which an upgraded
     /// instance already uses (slot 3 is `isPauser`).
+    uint256 constant PAIRS_SLOT = 0;
+    uint256 constant VAULTS_SLOT = 1;
     uint256 constant PAUSERS_SLOT = 3;
     uint256 constant UPDATERS_SLOT = 4;
     uint256 constant QUOTES_SLOT = 5;
@@ -86,33 +88,35 @@ contract PropAMMOracleTest is Quotes {
     // Layout
     //------------------------------
 
-    /// A quote lands where the layout says: the header at the base of its `PairQuote` in the
-    /// slot-5 mapping, a wide `mid` in `inlineExt[0]` right after it, and the updater's flag in the
-    /// slot-4 mapping. Nothing lands in slots 0 to 2, and a pauser's flag stays in slot 3, which
-    /// an upgraded instance already uses.
+    /// Every slot holds what an upgraded instance already keeps there, and the new state lands
+    /// after it: the pair list at 0, the vaults at 1, the retired registry at 2 (never read),
+    /// the pausers at 3, the updaters at 4 and the quotes at 5, a wide `mid` in `inlineExt[0]`
+    /// right after its header.
     function test_storage_writesWhereTheLayoutSays() public {
         address pauser = makeAddr("pauser");
         vm.prank(owner);
         propAmm.addPauser(pauser);
-        bytes32[3] memory before =
-            [vm.load(address(propAmm), 0), vm.load(address(propAmm), bytes32(uint256(1))), bytes32(0)];
+        vm.store(address(propAmm), bytes32(uint256(2)), bytes32(uint256(uint160(OLD_REGISTRY))));
         (uint256 header, uint256[] memory ext) = _quote(5e14, 1e40);
         vm.prank(updater);
         propAmm.update(wethUsdt, header, _now(), ext, "");
 
+        assertEq(uint256(vm.load(address(propAmm), bytes32(uint256(PAIRS_SLOT)))), 3, "tokenPairs.length");
+        bytes32 firstPair = keccak256(abi.encode(PAIRS_SLOT));
+        assertEq(address(uint160(uint256(vm.load(address(propAmm), firstPair)))), WETH < USDT ? WETH : USDT, "token0");
+        bytes32 vaultSlot = keccak256(abi.encode(wethUsdt, VAULTS_SLOT));
+        assertEq(address(uint160(uint256(vm.load(address(propAmm), vaultSlot)))), vault, "pairVaults");
+        assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(2)))))), OLD_REGISTRY, "slot 2");
+        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(pauser, PAUSERS_SLOT)))), 1, "isPauser");
+        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(updater, PAUSERS_SLOT)))), 0, "pauser");
+        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(updater, UPDATERS_SLOT)))), 1, "isUpdater");
+        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(pauser, UPDATERS_SLOT)))), 0, "updater");
         bytes32 quoteBase = keccak256(abi.encode(wethUsdt, QUOTES_SLOT));
         assertEq(uint256(vm.load(address(propAmm), quoteBase)), header, "header");
         assertEq(uint256(vm.load(address(propAmm), bytes32(uint256(quoteBase) + 1))), 1e40, "inlineExt[0]");
-        bytes32 updaterSlot = keccak256(abi.encode(updater, UPDATERS_SLOT));
-        assertEq(uint256(vm.load(address(propAmm), updaterSlot)), 1, "isUpdater");
-        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(pauser, PAUSERS_SLOT)))), 1, "isPauser");
-        assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(updater, PAUSERS_SLOT)))), 0, "updater");
         assertFalse(propAmm.isUpdater(pauser), "a pauser is not an updater");
         assertFalse(propAmm.isPauser(updater), "an updater is not a pauser");
-
-        assertEq(vm.load(address(propAmm), 0), before[0], "slot 0");
-        assertEq(vm.load(address(propAmm), bytes32(uint256(1))), before[1], "slot 1");
-        assertEq(vm.load(address(propAmm), bytes32(uint256(2))), before[2], "slot 2");
+        assertEq(propAmm.quote(WETH, USDT, 0), 0, "prices with slot 2 set");
     }
 
     //------------------------------
@@ -410,6 +414,8 @@ contract PropAMMOracleTest is Quotes {
         if (header % 4 != 0) header = (header & ~(uint256(type(uint48).max) << 208)) | (vm.getBlockNumber() << 208);
         uint256[] memory ext = new uint256[](withExt ? 1 : 0);
         if (withExt) ext[0] = extWord;
+        // Some WETH in the vault, so the reverse quote below has an output to price.
+        MockToken(WETH).mint(vault, 1);
 
         vm.prank(updater);
         try propAmm.update(wethUsdt, header, _now(), ext, "") {
@@ -420,15 +426,93 @@ contract PropAMMOracleTest is Quotes {
             assertLe(flags, FLAG_WIDE_MID, "flags");
             assertLt(uint64(header >> 128), SPREAD_SCALE, "delta");
             assertGt(mid, 0, "mid");
+            (uint256 stored, uint256[] memory storedExt) = propAmm.latestQuote(wethUsdt);
+            assertEq(stored, header, "stored header");
+            assertEq(storedExt.length, ext.length, "stored ext");
+            if (withExt) assertEq(storedExt[0], extWord, "stored ext word");
             assertTrue(propAmm.isActive(WETH, USDT), "a stored quote is active");
+            // Prices in both directions, short of the documented exception: a `mid` USDT's six
+            // decimals overflow scaling.
+            if (mid <= type(uint256).max / 1e6) {
+                assertEq(propAmm.quote(WETH, USDT, 0), 0, "quote");
+                assertEq(propAmm.quote(USDT, WETH, 0), 0, "reverse quote");
+            }
         } catch {
             assertFalse(propAmm.isActive(WETH, USDT), "a refused quote left something to price from");
         }
     }
 
+    /// The one stored quote that does not price: a wide `mid` too large to scale by a token's
+    /// decimals. `update` cannot read them (it makes no external call), so it stores the quote,
+    /// `isActive` answers true, and `quote` reverts on the overflow, which a router reads as no
+    /// candidate.
+    function test_update_storesAWideMidTooLargeForTheDecimals() public {
+        uint256 header = _header(vm.getBlockNumber(), 1, FLAG_WIDE_MID, 0, 0);
+        uint256[] memory ext = new uint256[](1);
+        ext[0] = type(uint256).max / 1e6 + 1;
+        vm.prank(updater);
+        propAmm.update(wethUsdt, header, _now(), ext, "");
+
+        assertTrue(propAmm.isActive(WETH, USDT));
+        vm.expectRevert(stdError.arithmeticError);
+        propAmm.quote(WETH, USDT, 0);
+    }
+
+    /// A quote stored for a pair before it is listed, in the same block, does not price it once
+    /// listed: listing clears it.
+    function test_addPair_clearsAQuoteStoredBeforeTheListing() public {
+        uint256 key = _keyOf(WBTC, USDT);
+        _pushQuote(propAmm, updater, WBTC, USDT, 5e14, 60_000e18);
+        vm.prank(owner);
+        propAmm.addPair(WBTC, USDT, vault);
+
+        (uint256 header,) = propAmm.latestQuote(key);
+        assertEq(header, 0, "cleared");
+        assertFalse(propAmm.isActive(WBTC, USDT));
+        vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, key, 0));
+        propAmm.quote(WBTC, USDT, 1e8);
+
+        // A quote sent after the listing prices.
+        _pushQuote(propAmm, updater, WBTC, USDT, 5e14, 60_000e18);
+        assertTrue(propAmm.isActive(WBTC, USDT));
+    }
+
+    /// At block zero an unwritten quote's header (zero) names block zero; it is still no quote.
+    function test_quote_anUnwrittenQuoteIsStaleAtBlockZero() public {
+        vm.roll(0);
+        assertFalse(propAmm.isActive(WETH, USDT));
+        vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, wethUsdt, 0));
+        propAmm.quote(WETH, USDT, 1e18);
+
+        _pushQuote(propAmm, updater, WETH, USDT, 5e14, 1600e18);
+        assertTrue(propAmm.isActive(WETH, USDT));
+        assertEq(propAmm.quote(WETH, USDT, 1e18), 1_599_199_840);
+    }
+
     //------------------------------
     // updateMany
     //------------------------------
+
+    /// Each wide quote in a batch takes its own `ext` word, in pair order.
+    function test_updateMany_givesEachWideQuoteItsOwnWord() public {
+        uint256[] memory keys = new uint256[](2);
+        keys[0] = wethUsdt;
+        keys[1] = wethUsdc;
+        uint256[] memory headers = new uint256[](2);
+        headers[0] = _header(vm.getBlockNumber(), 1, FLAG_WIDE_MID, 5e14, 0);
+        headers[1] = _header(vm.getBlockNumber(), 1, FLAG_WIDE_MID, 5e14, 0);
+        uint256[] memory ext = new uint256[](2);
+        ext[0] = 1e40;
+        ext[1] = 2e40;
+
+        vm.prank(updater);
+        propAmm.updateMany(keys, headers, _now(), ext, "");
+
+        (, uint256[] memory first) = propAmm.latestQuote(wethUsdt);
+        (, uint256[] memory second) = propAmm.latestQuote(wethUsdc);
+        assertEq(first[0], 1e40);
+        assertEq(second[0], 2e40);
+    }
 
     /// Several pairs in one call, each priced from its own quote, `ext` words taken in pair order:
     /// a wide `mid` between two inline ones.
