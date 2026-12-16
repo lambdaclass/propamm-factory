@@ -13,8 +13,12 @@ import run_mutants
 BASELINE = {"S a": ("Success", None), "S b": ("Success", 256)}
 
 
-def result(status, runs=None):
-    return {"status": status, "kind": {"Fuzz": {"runs": runs}} if runs is not None else {"Unit": {"gas": 1}}}
+def result(status, runs=None, reason=None):
+    kind = {"Fuzz": {"runs": runs}} if runs is not None else {"Unit": {"gas": 1}}
+    return {"status": status, "reason": reason, "kind": kind}
+
+
+INTERRUPTED = result("Skipped", reason="interrupted")
 
 
 def report(results, suite="S"):
@@ -51,6 +55,12 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.verdict(1, {"setUp()": result("Skipped")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Failure"), "c": result("Success")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Failure"), "b": result("Skipped")}), "error")
+        # `--fail-fast` cuts the tests still running when one fails short, and forge 1.9
+        # reports them skipped as "interrupted": the failure settles it.
+        self.assertEqual(self.verdict(1, {"a": result("Failure"), "b": INTERRUPTED}), "killed")
+        self.assertEqual(self.verdict(1, {"setUp()": result("Failure"), "b": INTERRUPTED}), "killed")
+        self.assertEqual(self.verdict(1, {"a": result("Success"), "b": INTERRUPTED}), "error")
+        self.assertEqual(self.verdict(0, {"a": result("Success"), "b": INTERRUPTED}), "error")
         self.assertEqual(self.verdict(-9, {"a": result("Failure")}), "error")
         self.assertEqual(self.verdict(101, {"a": result("Failure")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Success")}), "error")
@@ -60,6 +70,7 @@ class Verdicts(unittest.TestCase):
         statuses = lambda results: run_mutants.test_statuses(report(results))
         self.assertIsNone(run_mutants.baseline_error(0, statuses({"a": result("Success")})))
         self.assertIsNotNone(run_mutants.baseline_error(0, statuses({"a": result("Success"), "b": result("Skipped")})))
+        self.assertIsNotNone(run_mutants.baseline_error(0, statuses({"a": result("Success"), "b": INTERRUPTED})))
         self.assertIsNotNone(run_mutants.baseline_error(0, statuses({})))
         self.assertIsNotNone(run_mutants.baseline_error(0, None))
         self.assertIsNotNone(run_mutants.baseline_error(1, statuses({"a": result("Success")})))

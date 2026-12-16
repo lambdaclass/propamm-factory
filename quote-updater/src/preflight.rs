@@ -118,14 +118,13 @@ pub fn unreadable_symbols(rpc_failed: bool, allow_mismatch: bool) -> Result<Stri
     }
 }
 
-/// What the code at the target address says about whether the target-side checks — the
-/// registered-pair and vault-balance reads in `build_report` — can run at all.
+/// What the code at the target address says about it: updates are sent to the target, so
+/// only a contract can be one (see `target_finding`).
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TargetKind {
     /// Ordinary contract code: run the target-side checks.
     Contract,
-    /// No code. A target need not be a contract at all — any address can be one, it only
-    /// has to call `addUpdater` — so this skips rather than fails.
+    /// No code: a mistyped or not-yet-deployed address, which fails the report.
     ///
     /// Note this is *not* what a run against a mainnet fork with an anvil account as its
     /// target hits: on a real mainnet fork that address (anvil index 1) carries a 7702
@@ -143,11 +142,11 @@ pub enum TargetKind {
 /// This is what retires the "has code ⇒ is a PropAMM" assumption, rather than patching
 /// the branches where it happened to blow up. A delegated EOA has code but is not a
 /// contract, and calling `pairVaults(uint256)` on it reaches whatever it delegates to:
-/// today that reverts or returns undecodable data, but a delegate whose fallback returns
-/// 32 zero bytes decodes cleanly as the zero address and would read as "lane is not a
-/// registered pair", refusing to start a run against a perfectly good config. That is reachable, not
-/// theoretical — the e2e target (`TARGET` in `e2e/common.py`) is anvil account 1, whose private key is
-/// public, so anyone can re-delegate it at any time.
+/// today that reverts or returns undecodable data, and a delegate whose fallback returns
+/// 32 zero bytes, or a nonzero word, would answer `pairVaults` and `isUpdater` as a PropAMM
+/// never would. That is reachable, not theoretical — the e2e target (`TARGET` in
+/// `e2e/common.py`) is anvil account 1, whose private key is public, so anyone can
+/// re-delegate it at any time.
 pub fn classify_target(code: Option<&[u8]>) -> TargetKind {
     match code {
         None => TargetKind::Unknown,
@@ -170,8 +169,8 @@ pub enum TargetFinding {
     /// is not one confirms nothing.
     Failure(String),
     /// Its code could not be read. That says nothing against the target, and a reload must
-    /// not be refused on a timeout: every pair's `isUpdater` still has to confirm its key
-    /// there.
+    /// not be refused on a timeout: every pair's checks still run there, and `isUpdater`
+    /// still has to confirm its key.
     Warning(String),
 }
 
@@ -180,14 +179,14 @@ pub enum TargetFinding {
 /// The three reasons are not interchangeable: `Unknown` means the RPC failed and the target
 /// may be a perfectly good PropAMM, `DelegatedEoa` means it has code that is not its own,
 /// and `Eoa` means there is no code at all, which is what a mistyped or not-yet-deployed
-/// address looks like. Each skips the target-side checks and says so.
+/// address looks like. The last two skip the target-side checks and say so.
 pub fn target_finding(target: Address, kind: TargetKind) -> Option<TargetFinding> {
     let skipped = "the target-side checks (registered pair, vault balance) were skipped";
     match kind {
         TargetKind::Contract => None,
         TargetKind::Unknown => Some(TargetFinding::Warning(format!(
-            "could not read code at target {target:#x}, so {skipped} because the RPC failed, \
-             not because the target is not a contract"
+            "could not read code at target {target:#x}: the RPC failed, which says nothing \
+             against the target, so its pairs were checked there all the same"
         ))),
         TargetKind::DelegatedEoa => Some(TargetFinding::Failure(format!(
             "target {target:#x} is an EIP-7702 delegated EOA — its code is the 23-byte \
@@ -870,7 +869,9 @@ pub async fn build_report(
         Some(TargetFinding::Warning(warning)) => warnings.push(warning),
         None => {}
     }
-    let target_has_code = target_kind == TargetKind::Contract;
+    // Only a target that is definitely not a contract skips them: code that could not be
+    // read says nothing against the target, so its pairs are still checked there.
+    let check_target = matches!(target_kind, TargetKind::Contract | TargetKind::Unknown);
 
     // `symbol()` is read per pair, and pairs share tokens — all three in the example config
     // quote against USDC, so an uncached read fetches the same answer three times. Memoised
@@ -968,7 +969,7 @@ pub async fn build_report(
         // Both checks below can fail to run against a target that *is* a contract — an RPC
         // blip, a response that does not decode. A check that did not run is not a check
         // that passed, so each such path warns rather than leaving the row looking clean.
-        if target_has_code {
+        if check_target {
             // One read answers both questions: pairVaults(lane) is the account this lane fills
             // from, and a pair is registered exactly when that is nonzero. It is the same slot
             // the pusher's `vaultFor` read resolves on the run path.
@@ -1496,12 +1497,13 @@ mod tests {
         };
         assert!(unknown.contains("RPC failed"));
         assert!(delegated.contains("7702"));
-        for failure in [&eoa, &unknown, &delegated] {
+        for failure in [&eoa, &delegated] {
             assert!(
                 failure.contains("skipped") && failure.contains(&format!("{target:#x}")),
                 "every failure must name the skip and the target: {failure}"
             );
         }
+        assert!(unknown.contains(&format!("{target:#x}")), "{unknown}");
         assert_ne!(eoa, unknown);
         assert_ne!(eoa, delegated);
     }
@@ -1815,6 +1817,36 @@ mod tests {
         }
     }
 
+    /// Code that could not be read says nothing against the target, so its pair checks still
+    /// run there: a pair it does not list fails the report however the code read went.
+    #[tokio::test]
+    async fn an_unreadable_target_still_has_its_pairs_checked() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let config = one_pair_config(false);
+        rpc.set_failing("eth_getCode", true);
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        rpc.set_vault(Address::zero());
+        let report = build_report(&client, &config, lookup, &crate::kinds::Kinds::shipped())
+            .await
+            .unwrap();
+        assert!(
+            !report.ok(),
+            "an unlisted pair passed: {:?}",
+            report.warnings
+        );
+        assert!(
+            report.rows[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("not a registered pair")),
+            "{:?}",
+            report.rows[0].failures
+        );
+    }
+
     /// `isUpdater` confirms an updater only with a clean ABI bool: exactly one word, zero or
     /// one. Anything else answering there is not a PropAMM, whatever its first word holds.
     #[tokio::test]
@@ -1827,8 +1859,11 @@ mod tests {
             w[31] = last;
             w
         };
+        let mut high = word(1);
+        high[0] = 1;
         for (ret, authorized) in [
             (word(1), Some(true)),
+            (high, None),
             (word(0), Some(false)),
             (word(2), None),
             ([word(0x20), word(1)].concat(), None),

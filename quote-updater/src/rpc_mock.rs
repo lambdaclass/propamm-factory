@@ -54,14 +54,16 @@ struct State {
     latest_quote: (U256, Vec<U256>),
     /// The block parameter of every `latestQuote` call so far, as sent.
     latest_quote_blocks: Vec<serde_json::Value>,
+    /// The block parameter of every `eth_getTransactionCount` so far, as sent.
+    nonce_blocks: Vec<serde_json::Value>,
     /// What `vaultFor(address,address)` answers for any pair.
     vault: Address,
     /// What `balanceOf(address)` answers per holder, for any token. Unset holders read zero.
     balances: HashMap<Address, U256>,
     /// What an ERC-20's `symbol()` answers, per token. Unset tokens revert.
     symbols: HashMap<Address, String>,
-    /// What the target's `getPairs()` answers, once set; until then it gets the `latestQuote`
-    /// answer every unknown call does, which does not decode as a pair list.
+    /// What the target's `getPairs()` answers, once set; until then it is an unknown call,
+    /// answered with an error.
     target_pairs: Option<Vec<(Address, Address)>>,
     /// What an ERC-20's `decimals()` answers, per token. Unset tokens answer 18.
     decimals: HashMap<Address, u32>,
@@ -101,6 +103,7 @@ impl MockRpc {
             is_updater: encode_calldata("r(bool)", &[Value::Bool(true)]).unwrap()[4..].to_vec(),
             latest_quote: (U256::zero(), Vec::new()),
             latest_quote_blocks: Vec::new(),
+            nonce_blocks: Vec::new(),
             vault: Address::zero(),
             balances: HashMap::new(),
             symbols: HashMap::new(),
@@ -271,6 +274,11 @@ impl MockRpc {
         self.state.lock().unwrap().latest_quote_blocks.clone()
     }
 
+    /// The block parameter of every `eth_getTransactionCount` so far, as sent.
+    pub(crate) fn nonce_blocks(&self) -> Vec<serde_json::Value> {
+        self.state.lock().unwrap().nonce_blocks.clone()
+    }
+
     /// What `eth_getCode` answers from now on, for any address.
     pub(crate) fn set_code(&self, code: &str) {
         self.state.lock().unwrap().code = code.to_owned();
@@ -398,6 +406,9 @@ impl State {
                 }));
             }
         }
+        if method == "eth_getTransactionCount" {
+            self.nonce_blocks.push(params[1].clone());
+        }
         self.answer(method, params).ok_or_else(|| {
             serde_json::json!({
                 "code": -32601,
@@ -426,7 +437,9 @@ impl State {
                 }),
             })
             .unwrap(),
-            "eth_getTransactionCount" => serde_json::json!(format!("{:#x}", self.nonce)),
+            "eth_getTransactionCount" => {
+                serde_json::json!(format!("{:#x}", self.nonce))
+            }
             "eth_getBalance" => serde_json::json!(format!("{:#x}", U256::exp10(20))),
             // Any address is a contract here unless `set_code` says otherwise: preflight
             // refuses a target that is not one, and a test that runs the whole startup needs

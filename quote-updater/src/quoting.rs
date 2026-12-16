@@ -61,6 +61,17 @@ const HALT_REPORT_GRACE: Duration = Duration::from_millis(500);
 /// only when no block comes for a long while.
 const MAX_SIGNED_PER_BLOCK: usize = 4096;
 
+/// Adds `quote` to the prices signed for the block. With no block coming at all (an RPC
+/// outage, a halted chain) the set would take every price move for as long as that lasted,
+/// so a new price past the bound starts it over, and the key's nonce attributes an older
+/// one instead (see `verify_landed`).
+fn record_signed(signed: &mut HashSet<(U256, U256)>, quote: (U256, U256)) {
+    if !signed.contains(&quote) && signed.len() >= MAX_SIGNED_PER_BLOCK {
+        signed.clear();
+    }
+    signed.insert(quote);
+}
+
 /// How long an update may go unanswered before its connection is judged dead and
 /// redialed, whatever the socket says. Measured on the oldest unanswered update.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1432,14 +1443,7 @@ async fn drive(
                     {
                         Ok(raw_tx) => {
                             gate.published(quote);
-                            // With no block coming at all (an RPC outage, a halted chain)
-                            // the set would take every price move for as long as that
-                            // lasted. Past the bound, the key's nonce attributes an older
-                            // price instead (see `verify_landed`).
-                            if signed.len() >= MAX_SIGNED_PER_BLOCK {
-                                signed.clear();
-                            }
-                            signed.insert(quote);
+                            record_signed(&mut signed, quote);
                             block_quote_id = quote_id;
                             // Set only here, after a successful sign and send: a failed
                             // attempt retries next tick with the same quote (see
@@ -2188,6 +2192,26 @@ mod tests {
     // ---- Whole-pair runs: the real `run` against a mock RPC and mock builders ----
 
     /// A source that never moves, for tests where only the block matters.
+    /// A block's signed prices are bounded: a price already there costs nothing, and only a
+    /// new one past the bound starts the set over.
+    #[test]
+    fn the_signed_prices_are_bounded_and_a_repeat_keeps_them() {
+        let quote = |n: usize| (U256::from(5), U256::from(n + 1));
+        let mut signed = HashSet::new();
+        for n in 0..MAX_SIGNED_PER_BLOCK {
+            record_signed(&mut signed, quote(n));
+        }
+        assert_eq!(signed.len(), MAX_SIGNED_PER_BLOCK);
+        record_signed(&mut signed, quote(0));
+        assert_eq!(
+            signed.len(),
+            MAX_SIGNED_PER_BLOCK,
+            "a repeat must not clear the set"
+        );
+        record_signed(&mut signed, quote(MAX_SIGNED_PER_BLOCK));
+        assert_eq!(signed, HashSet::from([quote(MAX_SIGNED_PER_BLOCK)]));
+    }
+
     fn fixed_values() -> ValueSource {
         ValueSource::fixed_for_tests(U256::from(5u64), U256::exp10(18), 6)
     }

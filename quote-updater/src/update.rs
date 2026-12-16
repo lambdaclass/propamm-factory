@@ -200,20 +200,29 @@ pub fn encode_quote(block: u64, delta: U256, mid: U256) -> Result<EncodedQuote> 
 }
 
 /// A stored quote read back (`latestQuote`), as `(block, delta, mid)`; `None` for anything
-/// this updater would not have signed: another version, a flag it does not set, an inline
-/// `mid` beside `FLAG_WIDE_MID`, or `ext` other than its flags call for.
+/// `encode_quote` would not have produced: another version, a flag it does not set, an inline
+/// `mid` beside `FLAG_WIDE_MID`, `FLAG_WIDE_MID` on a mid that fits inline, a spread of a
+/// whole unit, or `ext` other than its flags call for.
 pub fn decode_quote(header: U256, ext: &[U256]) -> Option<(u64, U256, U256)> {
     let block = (header >> BLOCK_SHIFT).low_u64();
     let version = (header >> VERSION_SHIFT).low_u64() & 0xff;
     let flags = (header >> FLAGS_SHIFT).low_u64() & 0xff;
     let delta = (header >> DELTA_SHIFT) & U256::from(u64::MAX);
     let inline = header & U256::from(u128::MAX);
-    if version != u64::from(UPDATE_VERSION) {
+    if version != u64::from(UPDATE_VERSION)
+        || delta >= crate::config::spread_scale(crate::PRICE_DECIMALS)
+    {
         return None;
     }
     let mid = match (flags, ext) {
         (0, []) if !inline.is_zero() => inline,
-        (f, [mid]) if f == u64::from(FLAG_WIDE_MID) && inline.is_zero() && !mid.is_zero() => *mid,
+        (f, [mid])
+            if f == u64::from(FLAG_WIDE_MID)
+                && inline.is_zero()
+                && *mid > U256::from(u128::MAX) =>
+        {
+            *mid
+        }
         _ => return None,
     };
     Some((block, delta, mid))
@@ -1396,6 +1405,13 @@ mod tests {
         assert_eq!(decode_quote(wide.header, &[]), None);
         assert_eq!(decode_quote(wide.header | U256::one(), &wide.ext), None);
         assert_eq!(decode_quote(wide.header, &[U256::zero()]), None);
+        // The wide flag on a mid that fits inline: PropAMM stores it, and this updater never
+        // signs it.
+        assert_eq!(decode_quote(wide.header, &[U256::from(u128::MAX)]), None);
+        assert_eq!(decode_quote(wide.header, &[U256::exp10(19)]), None);
+        // A spread of a whole unit, which PropAMM refuses and this updater never signs.
+        let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
+        assert_eq!(decode_quote(base.header | (unit << DELTA_SHIFT), &[]), None);
     }
 
     /// The calldata is `update(lane, header, maxTs, ext, meta)` and reads back through that

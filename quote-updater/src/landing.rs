@@ -54,9 +54,10 @@ pub(crate) enum Landing {
     Landed,
     /// A transaction was quoted for the block and the pair's quote is not for it.
     Missed,
-    /// The pair holds a quote for the block, its price is none of the ones this process
-    /// signed for it, and this pair's key landed nothing in the block: another key wrote it.
-    /// The instance lets every updater quote every pair, so any other pair's key can.
+    /// The pair holds a quote for the block that is not this process's: a price it did not
+    /// sign while this pair's key landed nothing in the block, or a shape it never signs.
+    /// Another key wrote it: the instance lets every updater quote every pair, so any other
+    /// pair's key can.
     Foreign,
     /// The read-back itself failed, so inclusion is unknown. Never counted as landed: an
     /// unverifiable state must not render as a healthy one.
@@ -469,7 +470,24 @@ mod tests {
         assert_eq!(update::decode_quote(unsignable, &other.ext), None);
         rpc.set_latest_quote(unsignable, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
+        // The same for the one such shape PropAMM stores: the wide flag on a mid that fits
+        // inline.
+        let narrow_wide = (U256::from(101) << 208)
+            | (U256::from(1) << 200)
+            | (U256::from(1) << 192)
+            | (delta << 128);
+        rpc.set_latest_quote(narrow_wide, vec![U256::exp10(19)]);
+        assert_eq!(read().await, Landing::Foreign);
         rpc.set_nonce(0);
+        // The key's nonce is read at the block too, never at `latest` or `pending`.
+        assert!(!rpc.nonce_blocks().is_empty());
+        assert!(
+            rpc.nonce_blocks()
+                .iter()
+                .all(|block| *block == serde_json::json!("0x65")),
+            "{:?}",
+            rpc.nonce_blocks()
+        );
 
         rpc.set_failing("eth_call", true);
         assert_eq!(read().await, Landing::Unknown);

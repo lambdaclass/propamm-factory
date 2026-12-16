@@ -595,12 +595,20 @@ def campaign(kind):
     return None
 
 
+def status_of(result):
+    """A test's status, with forge's skip of a test `--fail-fast` cut short (reported as
+    `Skipped` for the reason `interrupted`) told apart from a skip."""
+    if result["status"] == "Skipped" and result.get("reason") == "interrupted":
+        return "Interrupted"
+    return result["status"]
+
+
 def test_statuses(report):
     """Each test a `forge test --json` report names, with its status and its campaign's runs,
     or None if `report` is not one."""
     try:
         return {
-            f"{suite} {test}": (result["status"], campaign(result.get("kind")))
+            f"{suite} {test}": (status_of(result), campaign(result.get("kind")))
             for suite, body in json.loads(report).items()
             for test, result in body["test_results"].items()
         }
@@ -630,8 +638,8 @@ def verdict(returncode, statuses, baseline):
         return "survived"
     # A kill is forge's own exit for a failed test, failed by a test the baseline passed. Forge
     # names a suite's `setUp` only when it fails, so a failed `setUp` of a suite the baseline
-    # passed counts as one of its tests. A crash, a signal, or a suite the baseline never ran
-    # is not a kill.
+    # passed counts as one of its tests, and the tests the failure interrupted are neither
+    # passes nor skips. A crash, a signal, or a suite the baseline never ran is not a kill.
     suites = {name.rsplit(" ", 1)[0] for name in baseline}
     ran = lambda name, status: name in baseline or (
         name.endswith(" setUp()") and name.rsplit(" ", 1)[0] in suites and status == "Failure"
@@ -641,7 +649,7 @@ def verdict(returncode, statuses, baseline):
         and statuses
         and all(ran(name, status) for name, (status, _) in statuses.items())
         and any(status == "Failure" for status, _ in statuses.values())
-        and all(status in ("Failure", "Success") for status, _ in statuses.values())
+        and all(status in ("Failure", "Success", "Interrupted") for status, _ in statuses.values())
     ):
         return "killed"
     return None

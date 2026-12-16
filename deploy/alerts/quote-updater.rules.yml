@@ -101,8 +101,8 @@ groups:
       # block carries the same block number: the price is the only thing that tells two
       # writers apart, and this counter is the one place it is compared.
       #
-      # Counted only when this pair's own key landed nothing in that block (its nonce there
-      # says so). The loop a restart or a reload replaced signed for the same block with the
+      # Counted when this pair's own key landed nothing in that block (its nonce there says
+      # so), or when the quote is in a shape this updater never signs. The loop a restart or a reload replaced signed for the same block with the
       # same key, and so does a second updater left running; either one's update landing is
       # a landing, not this. The lane is read back on blocks the pair was not quoting for
       # too, which is when another key's price is the only one in it.
