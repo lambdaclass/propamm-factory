@@ -155,8 +155,9 @@ impl DeviationGuard {
     /// `diff/reference` is compared with `threshold_scaled/scale` without dividing: no
     /// intermediate rounding, and the comparison stays exact.
     ///
-    /// In U512 because mids may use all 216 bits their slot allows and the scale reaches
-    /// 10^59, whose product wraps a U256: a guard must not fail open on arithmetic.
+    /// In U512 because a mid may use all 256 bits (a wide one travels in its own word) and
+    /// the scale reaches 10^59, whose product wraps a U256: a guard must not fail open on
+    /// arithmetic.
     /// Strictly greater: exactly at the threshold does not trip.
     fn beyond(&self, diff: U256, reference: U256, threshold: U256) -> bool {
         diff.full_mul(self.scale) > threshold.full_mul(reference)
@@ -662,8 +663,8 @@ mod tests {
         assert_eq!(g.last_deviation().unwrap().reference, "100");
     }
 
-    /// Regression test for the overflow found in design review: a mid may use all 216 bits
-    /// its slot allows and the scale reaches 10^59, so diff × scale wraps a U256 (and
+    /// Regression test for the overflow found in design review: a mid may use all 256 bits
+    /// and the scale reaches 10^59, so diff × scale wraps a U256 (and
     /// panics in debug). full_mul (U512) keeps the guard total.
     #[test]
     fn the_deviation_check_survives_216_bit_mids() {

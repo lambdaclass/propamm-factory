@@ -5,10 +5,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use ethrex_rpc::{
-    clients::eth::EthClient,
-    types::block_identifier::{BlockIdentifier, BlockTag},
-};
+use ethrex_rpc::clients::eth::EthClient;
 use eyre::{Result, WrapErr, ensure, eyre};
 use url::Url;
 
@@ -16,8 +13,8 @@ use crate::{
     RUNWAY_CHECK_BLOCKS, backoffice,
     cli::{
         Args, Mode, apply_file_settings, refuse_backoffice_in_node_mode,
-        refuse_breakers_in_node_mode, removed_vars_error, removed_vars_present,
-        should_serve_metrics, validate_mode,
+        refuse_breakers_in_node_mode, removed_registry_error, removed_vars_error,
+        removed_vars_present, should_serve_metrics, validate_mode,
     },
     config, exporter, head, metrics,
     node::push_update,
@@ -166,6 +163,9 @@ async fn run_inner(
     // it would have authenticated must not start.
     let removed = removed_vars_present();
     ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+    if let Some(error) = removed_registry_error() {
+        eyre::bail!(error);
+    }
 
     // The one time the config is read from the file. From here on the run's configuration is
     // the shared config built from it, which the backoffice API and an `UpdaterHandle`
@@ -333,7 +333,7 @@ async fn run_inner(
                 !list.is_empty() || backoffice_bound,
                 "no builders configured in {source}; builder mode has nothing to quote to \
                  without at least one [[builder]] entry (see config.example.toml), or pass \
-                 --mode node to submit updateState transactions to --rpc-url instead"
+                 --mode node to submit update transactions to --rpc-url instead"
             );
             Some((source, Arc::new(config::BuildersConfig { builders: list })))
         }
@@ -407,33 +407,19 @@ async fn run_inner(
         );
     }
     let client = EthClient::new(url).wrap_err("failed to create RPC client")?;
-    let code = client
-        .get_code(args.flags.registry, BlockIdentifier::Tag(BlockTag::Latest))
-        .await
-        .wrap_err("failed to connect to RPC")?;
-    ensure!(
-        !code.is_empty(),
-        "no code at registry {:#x}",
-        args.flags.registry
-    );
-    // Once per process, for both send paths: see SendOpts::chain_id.
+    // Once per process, for both send paths: see SendOpts::chain_id. The first RPC call, so
+    // also the one that says the endpoint is unreachable.
     let chain_id: u64 = client
         .get_chain_id()
         .await
-        .wrap_err("failed to read the chain id")?
+        .wrap_err("failed to connect to RPC: could not read the chain id")?
         .try_into()
         .map_err(|_| eyre!("chain id does not fit a u64"))?;
 
     // Printed on every run, not just --check: the operator sees exactly which lanes, which
     // orientations and which keys are about to publish, before anything is sent.
-    let report = preflight::build_report(
-        &client,
-        &config,
-        args.flags.registry,
-        |name: &str| key_lookup(name),
-        &kinds,
-    )
-    .await?;
+    let report =
+        preflight::build_report(&client, &config, |name: &str| key_lookup(name), &kinds).await?;
     // The report ends in a newline and the output layer adds one per event.
     let rendered = report.render();
     tracing::info!("{}", rendered.strip_suffix('\n').unwrap_or(&rendered));
@@ -524,7 +510,6 @@ async fn run_inner(
     record_config(recorder.as_ref(), &shared.snapshot(), "startup");
 
     let opts = SendOpts {
-        registry: args.flags.registry,
         target,
         chain_id,
         no_pin: args.flags.no_pin,
@@ -727,7 +712,6 @@ async fn run_inner(
             reload_metrics: metrics.register_reload()?,
             endpoints: endpoints.clone(),
             price_decimals: args.flags.price_decimals,
-            registry: args.flags.registry,
             histories,
             readers,
             recorder: recorder.clone(),

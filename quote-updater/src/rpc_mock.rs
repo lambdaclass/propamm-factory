@@ -45,15 +45,16 @@ struct State {
     /// Block `n` is stamped `genesis + BLOCK_TIME_SECS * n`.
     genesis: u64,
     nonce: u64,
-    /// The timestamp `eth_call` (the registry's `getState`) reports for any lane.
-    stored_ts: u32,
+    /// What the target's `latestQuote` answers for any pair: its header and `ext`. Zero, an
+    /// unwritten quote, until `set_latest_quote`.
+    latest_quote: (U256, Vec<U256>),
     /// What `vaultFor(address,address)` answers for any pair.
     vault: Address,
     /// What `balanceOf(address)` answers per holder, for any token. Unset holders read zero.
     balances: HashMap<Address, U256>,
     /// What an ERC-20's `symbol()` answers, per token. Unset tokens revert.
     symbols: HashMap<Address, String>,
-    /// What the target's `getPairs()` answers, once set; until then it gets the `getState`
+    /// What the target's `getPairs()` answers, once set; until then it gets the `latestQuote`
     /// answer every unknown call does, which does not decode as a pair list.
     target_pairs: Option<Vec<(Address, Address)>>,
     /// What an ERC-20's `decimals()` answers, per token. Unset tokens answer 18.
@@ -90,7 +91,7 @@ impl MockRpc {
             head,
             genesis: now - 2 - BLOCK_TIME_SECS * head,
             nonce: 0,
-            stored_ts: 0,
+            latest_quote: (U256::zero(), Vec::new()),
             vault: Address::zero(),
             balances: HashMap::new(),
             symbols: HashMap::new(),
@@ -252,6 +253,10 @@ impl MockRpc {
     }
 
     /// What `vaultFor` answers from now on.
+    pub(crate) fn set_latest_quote(&self, header: U256, ext: Vec<U256>) {
+        self.state.lock().unwrap().latest_quote = (header, ext);
+    }
+
     pub(crate) fn set_vault(&self, vault: Address) {
         self.state.lock().unwrap().vault = vault;
     }
@@ -390,15 +395,14 @@ impl State {
             .unwrap(),
             "eth_getTransactionCount" => serde_json::json!(format!("{:#x}", self.nonce)),
             "eth_getBalance" => serde_json::json!(format!("{:#x}", U256::exp10(20))),
-            // Any address is a contract here: preflight refuses a target or registry with no
-            // code, and a test that runs the whole startup needs both to pass that check.
+            // Any address is a contract here: preflight reads a target with no code as one it
+            // cannot check, and a test that runs the whole startup needs it to pass.
             "eth_getCode" => serde_json::json!("0x6001600052"),
-            // A view call, dispatched on the selector. Served: the registry's isUpdater
-            // (always yes) and the PropAMM's pairVaults, which preflight reads; vaultFor and
-            // an ERC-20's balanceOf, which the volatile inventory reads; and anything else
-            // is the registry's getState — the stored timestamp and an empty slot array —
-            // which is what the quote loop reads. All as the bare ABI encoding (no
-            // selector) an eth_call returns.
+            // A view call, dispatched on the selector. Served: the PropAMM's isUpdater
+            // (always yes) and pairVaults, which preflight reads; vaultFor and an ERC-20's
+            // balanceOf, which the volatile inventory reads; and the PropAMM's latestQuote,
+            // which the quote loop reads back, and which anything else is answered with too.
+            // All as the bare ABI encoding (no selector) an eth_call returns.
             "eth_call" => {
                 // Our own client (`ethrex_rpc`'s `EthClient`) sends the calldata under
                 // "input"; some other clients say "data" for the same field, so both are
@@ -461,7 +465,7 @@ impl State {
                 // pairVaults takes a uint256, which `selector` does not build.
                 let pair_vaults =
                     encode_calldata("pairVaults(uint256)", &[Value::Uint(U256::zero())]).unwrap();
-                let encoded = if data.starts_with(&selector("isUpdater(address,address)", 2)) {
+                let encoded = if data.starts_with(&selector("isUpdater(address)", 1)) {
                     encode_calldata("r(bool)", &[Value::Bool(true)]).unwrap()
                 } else if data.starts_with(&pair_vaults[..4])
                     || data.starts_with(&selector("vaultFor(address,address)", 2))
@@ -469,17 +473,18 @@ impl State {
                     encode_calldata("r(address)", &[Value::Address(self.vault)]).unwrap()
                 } else if data.starts_with(&selector("balanceOf(address)", 1)) && data.len() >= 36 {
                     // The holder is the last 20 bytes of the one 32-byte argument. A shorter
-                    // payload falls through to the getState answer instead of panicking here,
+                    // payload falls through to the latestQuote answer instead of panicking here,
                     // inside the state lock, which would poison it for every later test call.
                     let holder = Address::from_slice(&data[16..36]);
                     let balance = self.balances.get(&holder).copied().unwrap_or_default();
                     encode_calldata("r(uint256)", &[Value::Uint(balance)]).unwrap()
                 } else {
+                    let (header, ext) = &self.latest_quote;
                     encode_calldata(
-                        "r(uint32,uint256[])",
+                        "r(uint256,uint256[])",
                         &[
-                            Value::Uint(U256::from(self.stored_ts)),
-                            Value::Array(Vec::new()),
+                            Value::Uint(*header),
+                            Value::Array(ext.iter().copied().map(Value::Uint).collect()),
                         ],
                     )
                     .unwrap()

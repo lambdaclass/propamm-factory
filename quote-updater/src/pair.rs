@@ -951,7 +951,6 @@ pub(crate) async fn collect_prices(
 /// pair-specific.
 #[derive(Clone)]
 pub(crate) struct SendOpts {
-    pub(crate) registry: Address,
     pub(crate) target: Address,
     /// Fetched once at startup: the chain a signer signs for cannot change under a running
     /// process, and leaving it unset costs an eth_chainId inside every signing.
@@ -2084,7 +2083,6 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
                 rows: Vec::new(),
@@ -2164,7 +2162,6 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
                 rows: Vec::new(),
@@ -2247,7 +2244,6 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
                 rows: Vec::new(),

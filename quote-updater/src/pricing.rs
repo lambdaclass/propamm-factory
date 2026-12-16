@@ -846,7 +846,7 @@ impl Diagnostics {
 }
 
 /// The core's own bounds on any pricer's output: a spread below one whole unit that fits
-/// the 216 bits its storage slot leaves it, and a nonzero mid. Every kind goes through it;
+/// the quote header's 64 bits, and a nonzero mid. Every kind goes through it;
 /// the pair's band (`min_mid`/`max_mid`) is the operator's bound
 /// on the mid and is checked after it. Severity only goes up: this can withdraw a quote,
 /// never publish one.
@@ -870,7 +870,7 @@ pub(crate) fn backstop(
             ),
         ));
     }
-    crate::ensure_fits_216_bits(out.delta)
+    crate::ensure_fits_header(out.delta)
         .map_err(|err| Unusable::new(UnusableKind::DeltaOverflow, format!("{err:#}")))?;
     if out.mid.is_zero() {
         return Err(Unusable::new(

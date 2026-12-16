@@ -94,11 +94,6 @@ disable_cross_region = false
 # after).
 # quote_id = false
 
-# The PrioUpdateRegistry. Defaults to the mainnet deployment PropAMM reads from since
-# 2026-09-15; the first one (0xDa7AfeeD01fe…8C5F) has a known vulnerability, do not point
-# this back at it.
-# registry = "0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81"
-
 # Decimal places the published mid and delta are scaled by. PropAMM reads both at 1e18, so
 # 18 is the default and the only value accepted: at any other scale every price is off by a
 # power of ten, and the updater refuses to start. There is nothing to set here.

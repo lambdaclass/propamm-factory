@@ -82,7 +82,7 @@ pub const MAX_UNACKED: usize = 8;
 /// Signed once, centrally, and never per builder: every builder receives byte-identical
 /// transaction bytes, so the same nonce and the same hash mean at most one inclusion
 /// however many builders hold the quote. Signing per builder (each with its own nonce)
-/// would let two builders both win and land two updateState calls in one block.
+/// would let two builders both win and land two update calls in one block.
 pub struct Quote {
     /// Raw signed transaction (type byte + RLP). Empty withdraws the quote.
     pub raw_tx: Vec<u8>,
@@ -703,7 +703,7 @@ fn ensure_any_connected(path: &str, total: usize, live: usize) -> Result<()> {
     ensure!(
         live > 0,
         "no builder connected ({total} configured); check the endpoints and API keys in \
-         {path}, or pass --mode node to send updateState transactions to --rpc-url instead"
+         {path}, or pass --mode node to send update transactions to --rpc-url instead"
     );
     Ok(())
 }
@@ -724,10 +724,10 @@ pub async fn join_tasks(tasks: Vec<(String, JoinHandle<()>)>) -> Vec<String> {
 
 /// What a block was quoting, for its log line.
 pub enum Quoted {
-    Slots {
+    Price {
         delta: U256,
         mid: U256,
-        ts: u32,
+        max_ts: u64,
         /// The last signed quote's id, when `quote_id` is on.
         quote_id: Option<u64>,
     },
@@ -879,15 +879,15 @@ impl BlockSummary {
     /// The two lines a block prints: what was quoted, then how each builder answered.
     pub fn render(&self, quoted: &Quoted) -> String {
         let header = match quoted {
-            Quoted::Slots {
+            Quoted::Price {
                 delta,
                 mid,
-                ts,
+                max_ts,
                 quote_id,
             } => {
                 let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
                 format!(
-                    "quoting block {}: slots = [{delta}, {mid}] at timestamp {ts}{id}",
+                    "quoting block {}: delta {delta}, mid {mid}, maxTs {max_ts}{id}",
                     self.block_number
                 )
             }
@@ -953,7 +953,6 @@ pub async fn run(
     // The four fields the signing path (update_calldata, sign_update_tx) needs, narrowed
     // so it does not have to be threaded the whole SendOpts.
     let params = UpdateParams {
-        registry: opts.registry,
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
@@ -1531,9 +1530,9 @@ async fn drive(
                     break;
                 }
                 // The slot this quote was stamped for has passed with no block in it.
-                // The next block will carry the following slot's timestamp, and the
-                // registry accepts an update only in a block stamped exactly as it is,
-                // so what the builders hold can no longer land: re-stamp for the slot
+                // The next block will carry the following slot's timestamp, past the
+                // `maxTs` the update carries, so what the builders hold can no longer
+                // land: re-stamp for the slot
                 // still ahead and re-sign. The block number is unchanged — a missed slot
                 // does not skip one — so the same target and nonce stay right.
                 _ = &mut missed_slot => {
@@ -1632,10 +1631,10 @@ async fn drive(
             }
         }
         let rendered = match (gate.quoted(), gate.withdrawn_reason()) {
-            (Some((delta, mid)), _) => Quoted::Slots {
+            (Some((delta, mid)), _) => Quoted::Price {
                 delta,
                 mid,
-                ts: stamp.ts,
+                max_ts: stamp.ts,
                 quote_id: block_quote_id,
             },
             (None, Some(reason)) => Quoted::Withdrawn(reason.to_owned()),
@@ -1657,7 +1656,7 @@ async fn drive(
                 pair: label.to_string(),
                 block: target_block,
                 outcome: match &rendered {
-                    Quoted::Slots { delta, mid, .. } => crate::observe::BlockOutcome::Quoted {
+                    Quoted::Price { delta, mid, .. } => crate::observe::BlockOutcome::Quoted {
                         delta: *delta,
                         mid: *mid,
                     },
@@ -1700,7 +1699,6 @@ async fn drive(
                 &live.metrics,
                 opts,
                 params.lane,
-                stamp.ts,
                 target_block,
                 &signed,
                 (signer_address, nonce),
@@ -1769,12 +1767,11 @@ async fn drive(
             // key priced this lane, and a fill at that price came out of this pair's vault.
             if landing == Landing::Foreign {
                 tracing::warn!(
-                    "[{label}] block {target_block}: the lane holds a price stamped for \
-                     this block that this updater did not sign, and signer \
-                     {signer_address:#x} landed nothing in it, so another updater key of \
-                     {:#x} wrote the lane. Read the lane at that block, find the key in the \
-                     registry's UpdaterAdded log for this target, revoke it \
-                     (removeUpdater), and check the vault",
+                    "[{label}] block {target_block}: the pair holds a quote for this \
+                     block that this updater did not sign, and signer {signer_address:#x} \
+                     landed nothing in it, so another updater key of {:#x} wrote it. Read \
+                     latestQuote at that block, find the key among the target's \
+                     UpdaterAuthorized logs, revoke it (removeUpdater), and check the vault",
                     opts.target
                 );
             }
@@ -2248,7 +2245,6 @@ mod tests {
             observers: Default::default(),
         };
         let opts = SendOpts {
-            registry: Address::from_slice(&[0x11; 20]),
             target: Address::from_slice(&[0x77; 20]),
             chain_id: 1,
             no_pin: false,
@@ -2424,9 +2420,9 @@ mod tests {
         pair.shutdown().await;
     }
 
-    /// With `quote_id` on, the bytes every builder receives carry a third slot: the
-    /// instant they were signed, in UNIX nanoseconds. Off, which is the default, they carry
-    /// the two slots the contract reads and nothing else.
+    /// With `quote_id` on, every update a builder receives carries in `meta` the instant it
+    /// was signed, in UNIX nanoseconds. Off, which is the default, `meta` is empty. Either
+    /// way the quote is the same, for the block after the head and sent to the target.
     #[tokio::test]
     async fn with_quote_id_on_every_update_carries_its_signing_instant() {
         let rpc = MockRpc::spawn(100).await;
@@ -2435,11 +2431,16 @@ mod tests {
         let pair = spawn_pair_opts(&rpc, &[&b], fixed_values(), false, true);
         assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");
         let after = unix_nanos();
-        let slots = crate::update::stamped_slots(&b.received()[0].tx);
-        assert_eq!(slots.len(), 3, "{slots:?}");
-        assert_eq!(slots[0], U256::from(5u64));
-        assert_eq!(slots[1], U256::exp10(18));
-        let signed_at = slots[2].as_u64();
+        let update = crate::update::stamped(&b.received()[0].tx);
+        assert_eq!(update.to, Address::from_slice(&[0x77; 20]));
+        assert_eq!(update.block, 101);
+        assert_eq!(
+            (update.delta, update.mid),
+            (U256::from(5u64), U256::exp10(18))
+        );
+        assert_eq!(update.meta.len(), 10, "{:?}", update.meta);
+        assert_eq!(update.meta[..2], [1, 1], "meta version 1, quote id flag");
+        let signed_at = u64::from_be_bytes(update.meta[2..].try_into().unwrap());
         assert!(
             before <= signed_at && signed_at <= after,
             "{before} <= {signed_at} <= {after}"
@@ -2449,10 +2450,12 @@ mod tests {
         let plain = mock::spawn(mock::Behaviour::Ack).await;
         let pair = spawn_pair(&rpc, &[&plain], fixed_values());
         assert!(plain.wait_for(1, Duration::from_secs(5)).await, "no quote");
+        let update = crate::update::stamped(&plain.received()[0].tx);
         assert_eq!(
-            crate::update::stamped_slots(&plain.received()[0].tx),
-            [U256::from(5u64), U256::exp10(18)]
+            (update.delta, update.mid),
+            (U256::from(5u64), U256::exp10(18))
         );
+        assert_eq!(update.meta, Vec::<u8>::new());
         pair.shutdown().await;
     }
 
@@ -2463,11 +2466,11 @@ mod tests {
             .as_nanos() as u64
     }
 
-    /// An update is stamped one block time after its parent, and the registry accepts
-    /// it only in a block carrying exactly that timestamp. When that slot passes with
-    /// no block, the next block will carry the slot after it — so the quote standing at
-    /// the builders can never land, and nothing here would notice until the head moved,
-    /// a whole block later. The loop must re-stamp for the slot that is still ahead.
+    /// An update's `maxTs` is one block time after its parent, and PropAMM takes it only in
+    /// a block no later than that. When that slot passes with no block, the next block will
+    /// carry the slot after it — so the quote standing at the builders can never land, and
+    /// nothing here would notice until the head moved, a whole block later. The loop must
+    /// re-stamp for the slot that is still ahead, for the same block.
     #[tokio::test]
     async fn a_missed_slot_is_requoted_with_the_next_slots_timestamp() {
         let rpc = MockRpc::spawn(100).await;
@@ -2480,12 +2483,12 @@ mod tests {
         let pair = spawn_pair(&rpc, &[&b], fixed_values());
         assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");
 
-        let missed = u32::try_from(parent_ts + crate::update::BLOCK_TIME_SECS).unwrap();
-        let next_slot = u32::try_from(parent_ts + 2 * crate::update::BLOCK_TIME_SECS).unwrap();
+        let missed = parent_ts + crate::update::BLOCK_TIME_SECS;
+        let next_slot = parent_ts + 2 * crate::update::BLOCK_TIME_SECS;
         let restamped = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(update) = b.received().iter().find(|update| {
-                    !update.tx.is_empty() && crate::update::stamped_ts(&update.tx) == next_slot
+                    !update.tx.is_empty() && crate::update::stamped(&update.tx).max_ts == next_slot
                 }) {
                     return update.block_number;
                 }
@@ -2496,8 +2499,17 @@ mod tests {
         .expect("the quote was never re-stamped for the slot after the missed one");
         // Same target block: a missed slot does not change the next block's number.
         assert_eq!(restamped, 101);
-        // And the first quote really did carry the slot that was then missed.
-        assert_eq!(crate::update::stamped_ts(&b.received()[0].tx), missed);
+        // And the first quote really did carry the slot that was then missed, and both quote
+        // the one block.
+        let first = crate::update::stamped(&b.received()[0].tx);
+        assert_eq!((first.max_ts, first.block), (missed, 101));
+        let last = b
+            .received()
+            .iter()
+            .rev()
+            .find(|u| !u.tx.is_empty())
+            .map(|u| crate::update::stamped(&u.tx).block);
+        assert_eq!(last, Some(101));
         pair.shutdown().await;
     }
 
@@ -2743,7 +2755,7 @@ mod tests {
     /// The correctness property of the whole fan-out: every builder gets the same signed
     /// transaction, so the same nonce and the same hash make at most one inclusion
     /// possible however many builders hold it. Signing per builder would let two win the
-    /// same block and produce two updateState calls.
+    /// same block and produce two update calls.
     #[tokio::test]
     async fn every_builder_receives_byte_identical_transaction_bytes() {
         let a = mock::spawn(mock::Behaviour::Ack).await;
@@ -3491,24 +3503,24 @@ mod tests {
             },
         ));
 
-        let rendered = summary.render(&Quoted::Slots {
+        let rendered = summary.render(&Quoted::Price {
             delta: U256::from(500_000_000_000_000u64),
             mid: U256::exp10(18),
-            ts: 1_755_000_012,
+            max_ts: 1_755_000_012,
             quote_id: None,
         });
         assert!(rendered.contains("quoting block 21500431"), "{rendered}");
-        assert!(rendered.contains("at timestamp 1755000012"), "{rendered}");
+        assert!(rendered.contains("maxTs 1755000012"), "{rendered}");
         assert!(!rendered.contains("quote_id"), "{rendered}");
         // With the setting on, the header names the id, in the hex the chain shows it in.
-        let with_id = summary.render(&Quoted::Slots {
+        let with_id = summary.render(&Quoted::Price {
             delta: U256::from(500_000_000_000_000u64),
             mid: U256::exp10(18),
-            ts: 1_755_000_012,
+            max_ts: 1_755_000_012,
             quote_id: Some(0xDEAD_BEEF_0000_0001),
         });
         assert!(
-            with_id.contains("at timestamp 1755000012 quote_id 0xdeadbeef00000001"),
+            with_id.contains("maxTs 1755000012 quote_id 0xdeadbeef00000001"),
             "{with_id}"
         );
         // Configuration order, not arrival order: quasar acked first but titan is listed
@@ -3569,10 +3581,10 @@ mod tests {
             },
         ));
         let line = summary
-            .render(&Quoted::Slots {
+            .render(&Quoted::Price {
                 delta: U256::zero(),
                 mid: U256::one(),
-                ts: 1,
+                max_ts: 1,
                 quote_id: None,
             })
             .lines()
@@ -3924,13 +3936,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4157,13 +4167,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4304,13 +4312,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4545,13 +4551,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4674,13 +4678,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4847,13 +4849,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -4873,7 +4873,7 @@ mod tests {
             base_fee_per_gas: Some(1_000_000_000),
         };
         // An absurd first head, which the loop takes as its parent and targets past.
-        let phantom = (1u64 << 60) + 1;
+        let phantom = (1u64 << 40) + 1;
         let (heads, mut head) = watch::channel(head_at(phantom - 1));
         let (stop, cancel) = shutdown_channel();
         // Every block the builder tasks were told to cancel, and every one they were told
@@ -5003,13 +5003,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,
@@ -5129,13 +5127,11 @@ mod tests {
             observers: Default::default(),
         };
         let params = UpdateParams {
-            registry: Address::from_slice(&[0x77; 20]),
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
         };
         let opts = SendOpts {
-            registry: params.registry,
             target: params.target,
             chain_id: 31337,
             no_pin: false,

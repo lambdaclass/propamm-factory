@@ -269,7 +269,7 @@ pub fn duplicate_updater_failures(rows: &[Row]) -> Vec<(usize, String)> {
 
 /// The failure to record about a pair's authorization, or `None` when it is authorized.
 ///
-/// `authorized` is `Some(false)` only when the registry actually answered "no"; `None`
+/// `authorized` is `Some(false)` only when the target actually answered "no"; `None`
 /// means the `isUpdater` call failed or did not decode, so the check did not run. The two
 /// must not share a message: `Some(false)`'s remedy is `addUpdater`, and giving that remedy
 /// for an unreadable answer sends the operator to spend a mainnet transaction authorizing a
@@ -289,9 +289,10 @@ pub fn authorization_failure(
         )),
         None => Some(format!(
             "could not check whether {updater:#x} is an authorized updater: the \
-             isUpdater({target:#x}, {updater:#x}) call on the registry failed or did not \
-             return a bool. This is the RPC endpoint, not the authorization — do not call \
-             addUpdater until the check runs"
+             isUpdater({updater:#x}) call on {target:#x} failed or did not return a bool. \
+             This is the RPC endpoint, or a target that does not store its own quotes (a \
+             registry-era PropAMM has no isUpdater(address)), not the authorization — do not \
+             call addUpdater until the check runs"
         )),
     }
 }
@@ -440,7 +441,6 @@ fn window_cell(breaker: Option<crate::breaker::BreakerConfig>) -> String {
 
 pub struct Report {
     pub target: Address,
-    pub registry: Address,
     /// `None` when the base fee could not be read, which makes every runway unknown
     /// rather than unlimited: a zero base fee and an unreadable one must not render the
     /// same way, since only one of them means every key is truly infinitely funded.
@@ -472,7 +472,6 @@ impl Report {
     pub fn render(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "target    {:#x}", self.target);
-        let _ = writeln!(out, "registry  {:#x}", self.registry);
         let _ = writeln!(
             out,
             "base fee  {}",
@@ -716,7 +715,7 @@ use ethrex_rpc::{
 };
 use eyre::Result;
 
-const IS_UPDATER_SIG: &str = "isUpdater(address,address)";
+const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
@@ -798,7 +797,6 @@ fn symbol_from(ret: &[u8]) -> Option<String> {
 pub async fn build_report(
     client: &EthClient,
     config: &Config,
-    registry: Address,
     lookup: impl Fn(&str) -> Option<String>,
     kinds: &crate::kinds::Kinds,
 ) -> Result<Report> {
@@ -901,10 +899,7 @@ pub async fn build_report(
                 let updater = signer.address();
                 row.updater = Some(updater);
 
-                let calldata = encode_calldata(
-                    IS_UPDATER_SIG,
-                    &[Value::Address(config.target), Value::Address(updater)],
-                )?;
+                let calldata = encode_calldata(IS_UPDATER_SIG, &[Value::Address(updater)])?;
                 // Concurrently: the authorization answer and the balance are independent
                 // reads, so paying their latency one after the other is pure waste on a
                 // remote endpoint.
@@ -913,7 +908,7 @@ pub async fn build_report(
                 // return a clean bool, so it did not confirm authorization. Kept distinct
                 // from a confirmed "no" — see `authorization_failure`.
                 let (answer, balance) = tokio::join!(
-                    call_view(client, registry, calldata, None, None),
+                    call_view(client, config.target, calldata, None, None),
                     crate::bounded(
                         client.get_balance(updater, BlockIdentifier::Tag(BlockTag::Latest))
                     ),
@@ -1003,7 +998,6 @@ pub async fn build_report(
 
     Ok(Report {
         target: config.target,
-        registry,
         base_fee,
         warnings,
         rows,
@@ -1839,7 +1833,6 @@ mod tests {
         // run then refuses to start.
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows,
@@ -1875,7 +1868,6 @@ mod tests {
     fn a_healthy_report_still_shows_every_signer_address() {
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![
@@ -1903,7 +1895,6 @@ mod tests {
         unset.updater = None;
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![unset],
@@ -2109,7 +2100,6 @@ mod tests {
         row.warnings.push(warning);
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(base_fee),
             warnings: Vec::new(),
             rows: vec![row],
@@ -2184,7 +2174,6 @@ mod tests {
         let good = row("USDC/USDT", Some(true), Some(10_000));
         let report = Report {
             target: Address::zero(),
-            registry: Address::zero(),
             base_fee: None,
             warnings: Vec::new(),
             rows: vec![good, bad],
@@ -2250,7 +2239,6 @@ mod tests {
     fn a_clean_report_is_ok_and_lists_every_pair() {
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![
@@ -2284,7 +2272,6 @@ mod tests {
         without.vault = None;
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![with_vault, without],
@@ -2316,7 +2303,6 @@ mod tests {
 
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![unauthorized, unfunded, unset],
@@ -2337,7 +2323,6 @@ mod tests {
         warned.warnings.push("vault holds no USDC".to_owned());
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
             rows: vec![warned],
@@ -2352,7 +2337,6 @@ mod tests {
         // since in both cases runway genuinely is not known.
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: None,
             warnings: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), None)],
@@ -2371,7 +2355,6 @@ mod tests {
         // stay distinguishable from an RPC failure: same runway value, different base_fee.
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::zero()),
             warnings: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), Some(u64::MAX))],
@@ -2383,7 +2366,6 @@ mod tests {
     fn render_shows_the_base_fee_value_or_unknown() {
         let readable = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: Some(U256::from(1_500_000_000u64)),
             warnings: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), Some(4_100))],
@@ -2403,7 +2385,6 @@ mod tests {
     fn check_shows_a_guards_column_only_when_some_pair_has_one() {
         let plain = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: None,
             warnings: Vec::new(),
             rows: vec![
@@ -2435,7 +2416,6 @@ mod tests {
     fn report_level_warnings_are_rendered() {
         let report = Report {
             target: Address::from_low_u64_be(0x1234),
-            registry: Address::from_low_u64_be(0xda7a),
             base_fee: None,
             warnings: vec!["could not read the base fee".to_owned()],
             rows: vec![row("WETH/USDC", Some(true), None)],
