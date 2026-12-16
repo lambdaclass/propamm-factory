@@ -62,7 +62,7 @@ target = "0x0000000000000000000000000000000000000000"
 [settings]
 
 # Where updates go. "builder" (the default) signs each pair's per-block update and streams
-# it to every [[builder]] below; "node" submits updateState transactions over rpc_url
+# it to every [[builder]] below; "node" submits update transactions over rpc_url
 # instead, which is what the local anvil targets use.
 mode = "builder"
 
@@ -438,7 +438,7 @@ max_deviation = "0.002"
 # `max_deviation` arms this pair's price circuit breaker; see the WETH/USDC and USDC/USDT
 # pairs above. Tripping stops the lane for good until a human intervenes: it withdraws its
 # quote and stops, and only its re-arm brings it back. Builder mode only — node mode sends
-# updateState straight to the RPC and has no live quote to withdraw, so a config that arms
+# update straight to the RPC and has no live quote to withdraw, so a config that arms
 # a breaker is refused under `--mode node` rather than quietly running unprotected. It
 # applies to a `symbol` pair only: a fixed `mid` cannot deviate, and setting one is an
 # error. It is a *fraction*, not a percentage: 0.02 is 2%, and a value of 1 or more is

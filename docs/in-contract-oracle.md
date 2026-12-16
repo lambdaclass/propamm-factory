@@ -12,9 +12,11 @@ nothing advertises or detects it (no ERC-165 id, no `updateFormat()`), and no im
 a registry, not even as a fallback for upgraded proxies.
 
 **Status:** implemented: the contracts (`contracts/src/PropAMM.sol`,
-`contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`) and
-`quote-updater`, which sends single-pair `update` and reads quotes back with `latestQuote`.
-Not yet done: the builder confirmations below, the diff audit, and any deployment.
+`contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`),
+`quote-updater`, which sends single-pair `update` and reads quotes back with `latestQuote`, and
+the tooling around them (the e2e and stocks mocks, the `Makefile` local stack, the alert rules
+and the operator docs). Not yet done: the builder confirmations below, the elzorro2 fork test
+run, the diff audit, and any deployment.
 
 ---
 
@@ -566,8 +568,8 @@ ext[1]: 0x00000000000000000000000000000000000000000000000000005af3107a4000
 2. ~~Implement v1.0 in `PropAMM` + `PropAMMFactory` v2, unit/fuzz/mutation tests, and gas
    snapshots.~~ Done. The elzorro2 fork test (`test/fork/InContractOracleUpgrade.t.sol`) still has
    to be run with `FORK_RPC`.
-3. Update `quote-updater`, `e2e/mocks.py`, `e2e/stocks/run.sh`, `Makefile`, `deploy/alerts`, and
-   `docs/production.md`.
+3. ~~Update `quote-updater`, `e2e/mocks.py`, `e2e/stocks/run.sh`, `Makefile`, `deploy/alerts`,
+   and `docs/production.md`.~~ Done.
 4. Diff audit on the new contract code.
 5. Per live proxy: the owner batch (revoke registry keys, upgrade, add updaters), then start the
    updated `quote-updater`, then verify landings.
