@@ -11,9 +11,10 @@ The in-contract oracle is **the standard**, not an extension: every PropAMM stor
 nothing advertises or detects it (no ERC-165 id, no `updateFormat()`), and no implementation reads
 a registry, not even as a fallback for upgraded proxies.
 
-**Status:** the contract side is implemented (`contracts/src/PropAMM.sol`,
-`contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`). The
-`quote-updater` side is not yet.
+**Status:** implemented: the contracts (`contracts/src/PropAMM.sol`,
+`contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`) and
+`quote-updater`, which sends single-pair `update` and reads quotes back with `latestQuote`.
+Not yet done: the builder confirmations below, the diff audit, and any deployment.
 
 ---
 
@@ -286,10 +287,13 @@ matches `block.number` is already valid:
 - **`_pricing`** reads `header` (1 `SLOAD`), makes the same freshness check, reads `delta`, and
   reads `mid` from `header` (or `inlineExt[0]` if `FLAG_WIDE_MID` is set). With no fresh quote it
   reverts `StaleQuote(pairKey, quotedBlock)`.
-- **The one exception:** a wide `mid` so large that `_pricing` overflows scaling it by a token's
-  decimals (past `2^256 / 10^decimals`) is stored, `isActive` answers true, and `quote` reverts.
-  `update` cannot catch it without calling the tokens' `decimals()`. A router reads the revert as
-  no candidate; `test_update_storesAWideMidTooLargeForTheDecimals` pins it.
+- **Not caught on write:** `_pricing` multiplies `mid` by `10^d`, `d` being `token1`'s
+  decimals, in either direction. A wide `mid` past `2^256 / 10^d` (~1.16e41 at the 36-decimal
+  maximum, ~1.16e71 for a 6-decimal `token1`) is stored, `isActive` answers true, and every
+  `quote` reverts. `update` cannot catch it without calling the tokens' `decimals()`, and
+  `isActive` does not call them either, so a token whose `decimals()` stops answering after it
+  is listed also leaves `isActive` true while `quote` reverts. A router reads either revert as no
+  candidate; `test_update_storesAWideMidTooLargeForTheDecimals` pins the first.
 
 ### Managing updaters
 
@@ -364,8 +368,9 @@ taker's, above.
 ### One batch or one update per pair
 
 In builder mode a pair's update lands only in a block that swaps that pair, and is dropped
-otherwise. A batch lands whole whenever any pair in it is swapped. Steady `updateMany` with a quote
-id, as above:
+otherwise. The estimate below assumes a batch lands whole whenever any pair in it is swapped; how
+builders treat a multi-pair transaction is not confirmed. Steady `updateMany` with a quote id, as
+above:
 
 | Pairs in the batch | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|---|---|
@@ -381,8 +386,10 @@ only when the blocks that swap any of its pairs swap more of them, on average, t
 | 8 | 2.25 | 26% |
 | 16 | 3.67 | 23% |
 
-With eight pairs each swapped in 10% of blocks, the batch costs 60% more gas per block (46.8k
-against 29.2k); at 50% each, 44% less (81.9k against 145.8k). Beyond gas, a batch re-signs every
+The last column also assumes the pairs are swapped independently and equally often. With eight
+pairs each swapped in 10% of blocks, the batch costs 60% more gas per block (46.8k against 29.2k);
+at 50% each, 44% less (81.9k against 145.8k). Swaps that come together favor the batch: if the
+eight are always swapped in the same 10% of blocks, it averages 8.2k against 29.2k. Beyond gas, a batch re-signs every
 pair whenever one is re-priced, drops every pair when one goes stale or is withdrawn, needs one key
 across the pairs (which breaks the updater's landing attribution), and lands as one transaction
 whose builder treatment is not yet confirmed. `quote-updater` sends single-pair `update`.
@@ -425,10 +432,11 @@ detection go away. A target still on the registry-era implementation must be upg
   sends single-pair `update`: see [Gas](#one-batch-or-one-update-per-pair) for when a batch would
   pay, and the landing check below for why a shared key would break attribution.
 - **Landing check (`landing.rs`):** Call `target.latestQuote(pairKey)` at the target block (no
-  `from: target` spoofing needed) and compare `(header, ext)` against signed quotes. A price it
-  did not sign counts as its own landing when its key's nonce passed the one it signed with by
-  that block: sound only while the key signs for this pair alone. One case it cannot tell apart,
-  as on the registry: its own update and another key's both landing in the block, the other last.
+  `from: target` spoofing needed) and compare `(header, ext)` against signed quotes. As on the
+  registry, the updater counts a quote for the block as its own landing when its `(delta, mid)` is one it
+  signed, or when its key's nonce moved past the one it signed with. That is a reading, not a
+  proof: another key writing a price it signed, a reverted transaction of its own that spent the
+  nonce, or another updater landing after it in the same block all read as its landing.
 
 ---
 
@@ -459,12 +467,12 @@ blocks if the owner batch and the updater switch are coordinated.
    `isUpdater(signer)`, which the registry-era implementation does not answer, so it refuses to
    start before the upgrade. The pair is dark from the upgrade until its first own quote lands.
 5. **Confirm landings** with the updater's per-block read-back (`latestQuote`). It shows the
-   pair's last stored quote, not which transaction stored it: as on the registry, the updater
-   matches the stored `(delta, mid)` against the prices it signed for the block, and a price it
-   did not sign counts as its own landing only when its key's nonce moved past the one it signed
-   with. That holds because the key signs for this pair alone; it cannot tell its own update from
-   another updater's landing after it in the same block. To settle one block for certain, look up
-   the receipts of the transaction hashes the updater signed for it.
+   pair's last stored quote, not which transaction stored it. As on the registry, the updater counts a quote for the block as its own landing when its `(delta, mid)` is one it
+   signed, or when its key's nonce moved past the one it signed with. That is a reading, not a
+   proof: another key writing a price it signed, a reverted transaction of its own that spent the
+   nonce, or another updater landing after it in the same block all read as its landing.
+   To settle a block, look for a successful receipt, in that block, of a transaction the updater
+   signed for it.
 
 ---
 
@@ -505,8 +513,9 @@ a feature is off, it adds 0 words. Old contracts reject unknown flag bits on wri
   instance until `removeUpdater` (or `pause` within the block).
 - All validation happens on write, so storage never holds malformed quotes: when `isActive` says
   yes, `quote` prices from this block's quote. A trade can still be refused for its size or impact,
-  as from any quote at that price, and a wide `mid` too large to scale by a token's decimals (past
-  ~1.15e41) reverts every trade, which `isActive` leaves to `quote`.
+  as from any quote at that price. Two things revert every trade while `isActive` says yes: a wide
+  `mid` too large to scale by `token1`'s decimals, and a token whose `decimals()` stopped
+  answering after it was listed (see the read path).
 - `addPair` wipes the quote header; an unlisted pair's quote is never priced from. `latestQuote`
   does not check the listing, so it returns a removed pair's last quote until the pair is listed
   again.

@@ -409,52 +409,64 @@ contract PropAMMOracleTest is Quotes {
         vm.stopPrank();
     }
 
-    /// Whatever header and `ext` arrive, either `update` refuses them or the pair prices from
-    /// exactly the `delta` and `mid` they carry. Three runs in four put the block, version, flags
-    /// and `delta` in range, two of those with the `ext` the flags call for and one with a `mid`
-    /// small enough that a 1,000 USDT fill is in reach, so every branch below runs.
-    function testFuzz_update_storesOnlyWhatPrices(uint256 header, uint256 extWord, bool withExt, uint8 mode) public {
-        if (mode % 4 != 0) {
-            uint256 flags = uint8(header >> 192) & FLAG_WIDE_MID;
+    /// What `update` stores is a quote in range, stored exactly and active, and a refusal leaves
+    /// nothing to price from. Runs in mode 0 send an arbitrary header; mode 3 one with every
+    /// field in range but an arbitrary `ext` and inline `mid`; modes 1 and 2 a valid quote, which
+    /// `update` must take. Mode 2's inline `mid` is near the fixture's price, and a 1,000 USDT
+    /// fill is checked against `mid` less `delta`. Pricing from a wide `mid` is pinned by
+    /// `test_quote_pricesAtTheTopOfThePriceDomain` and
+    /// `test_update_storesAWideMidTooLargeForTheDecimals`.
+    function testFuzz_update_storesOnlyQuotesInRange(uint256 header, uint256 extWord, bool withExt, uint8 mode) public {
+        mode %= 4;
+        bool valid = mode == 1 || mode == 2;
+        if (mode != 0) {
+            uint256 flags = mode == 2 ? 0 : uint8(header >> 192) & FLAG_WIDE_MID;
             uint256 inRange = bound(uint64(header >> 128), 0, SPREAD_SCALE - 1);
-            uint256 mid = mode % 4 == 2 ? bound(uint128(header), 1e18, 1e24) : uint128(header);
-            if (mode % 4 == 2) flags = 0;
+            uint256 mid = mode == 2 ? bound(uint128(header), 1e18, 1e24) : uint128(header);
+            if (valid && flags == FLAG_WIDE_MID) {
+                mid = 0;
+                if (extWord == 0) extWord = 1;
+            }
+            if (valid && flags == 0 && mid == 0) mid = 1;
             header = _header(vm.getBlockNumber(), 1, flags, inRange, mid);
-            if (mode % 4 != 3) withExt = flags == FLAG_WIDE_MID;
+            if (valid) withExt = flags == FLAG_WIDE_MID;
         }
         uint256[] memory ext = new uint256[](withExt ? 1 : 0);
         if (withExt) ext[0] = extWord;
-        // Some WETH in the vault, so the reverse quote below has an output to price.
-        MockToken(WETH).mint(vault, 1);
 
         vm.prank(updater);
-        try propAmm.update(wethUsdt, header, _now(), ext, "") {
-            uint256 flags = uint8(header >> 192);
-            uint256 mid = flags == FLAG_WIDE_MID ? extWord : uint128(header);
-            uint256 delta = uint64(header >> 128);
-            assertEq(header >> 208, vm.getBlockNumber(), "block");
-            assertEq(uint8(header >> 200), 1, "version");
-            assertLe(flags, FLAG_WIDE_MID, "flags");
-            assertLt(delta, SPREAD_SCALE, "delta");
-            assertGt(mid, 0, "mid");
-            (uint256 stored, uint256[] memory storedExt) = propAmm.latestQuote(wethUsdt);
-            assertEq(stored, header, "stored header");
-            assertEq(storedExt.length, ext.length, "stored ext");
-            if (withExt) assertEq(storedExt[0], extWord, "stored ext word");
-            assertTrue(propAmm.isActive(WETH, USDT), "a stored quote is active");
-            // Short of the documented exception, a `mid` USDT's six decimals overflow scaling.
-            if (mid > type(uint256).max / 1e6) return;
-            assertEq(propAmm.quote(USDT, WETH, 0), 0, "reverse quote");
-            // About 1,000 USDT at mid, against the vault's 1.6M: the impact is under 1e-7 of the
-            // fill, so the quote is the fill at mid less `delta`, within that and rounding.
-            uint256 amountIn = 1e39 / mid;
-            if (amountIn < 1e6 || delta + 1e11 >= SPREAD_SCALE) return;
-            uint256 atMid = Math.mulDiv(amountIn, mid * 1e6, 1e36);
-            uint256 expected = Math.mulDiv(atMid, SPREAD_SCALE - delta, SPREAD_SCALE);
-            assertApproxEqAbs(propAmm.quote(WETH, USDT, amountIn), expected, expected / 1e6 + atMid / 1e7 + 1, "priced");
-        } catch {
-            assertFalse(propAmm.isActive(WETH, USDT), "a refused quote left something to price from");
+        if (valid) {
+            propAmm.update(wethUsdt, header, _now(), ext, "");
+        } else {
+            try propAmm.update(wethUsdt, header, _now(), ext, "") {}
+            catch {
+                assertFalse(propAmm.isActive(WETH, USDT), "a refused quote left something to price from");
+                return;
+            }
         }
+        uint256 flags = uint8(header >> 192);
+        uint256 mid = flags == FLAG_WIDE_MID ? extWord : uint128(header);
+        uint256 delta = uint64(header >> 128);
+        assertEq(header >> 208, vm.getBlockNumber(), "block");
+        assertEq(uint8(header >> 200), 1, "version");
+        assertLe(flags, FLAG_WIDE_MID, "flags");
+        assertLt(delta, SPREAD_SCALE, "delta");
+        assertGt(mid, 0, "mid");
+        assertEq(flags == FLAG_WIDE_MID ? uint128(header) : 0, 0, "a wide quote's inline mid");
+        assertEq(ext.length, flags == FLAG_WIDE_MID ? 1 : 0, "ext");
+        (uint256 stored, uint256[] memory storedExt) = propAmm.latestQuote(wethUsdt);
+        assertEq(stored, header, "stored header");
+        assertEq(storedExt.length, ext.length, "stored ext");
+        if (withExt) assertEq(storedExt[0], extWord, "stored ext word");
+        assertTrue(propAmm.isActive(WETH, USDT), "a stored quote is active");
+        if (mode != 2) return;
+        // About 1,000 USDT at mid, against the vault's 1.6M: the impact is under 1e-7 of the
+        // fill, so the quote is the fill at mid less `delta`, within that and rounding.
+        uint256 amountIn = 1e39 / mid;
+        if (delta + 1e11 >= SPREAD_SCALE) return;
+        uint256 atMid = Math.mulDiv(amountIn, mid * 1e6, 1e36);
+        uint256 expected = Math.mulDiv(atMid, SPREAD_SCALE - delta, SPREAD_SCALE);
+        assertApproxEqAbs(propAmm.quote(WETH, USDT, amountIn), expected, expected / 1e6 + atMid / 1e7 + 1, "priced");
     }
 
     /// The one stored quote that does not price: a wide `mid` too large to scale by a token's
@@ -487,10 +499,11 @@ contract PropAMMOracleTest is Quotes {
         vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, key, 0));
         propAmm.quote(WBTC, USDT, 1e8);
 
-        // A quote sent after the listing prices: 1 WBTC at 60,000 less 5 bps and the impact.
+        // A quote sent after the listing prices: 1 WBTC at 60,000 less 5 bps (59,970) and the
+        // impact of 60,000 against the vault's 1.6M USDT.
         _pushQuote(propAmm, updater, WBTC, USDT, 5e14, 60_000e18);
         assertTrue(propAmm.isActive(WBTC, USDT));
-        assertApproxEqRel(propAmm.quote(WBTC, USDT, 1e8), 59_970e6, 1e14);
+        assertEq(propAmm.quote(WBTC, USDT, 1e8), 59_969_775_000);
     }
 
     /// At block zero an unwritten quote's header (zero) names block zero; it is still no quote.

@@ -585,11 +585,22 @@ def said(run, limit):
     return "\n".join(part.strip()[-limit:] for part in (run.stdout, run.stderr) if part.strip())
 
 
+def campaign(kind):
+    """How many runs a fuzz or invariant test made, which a time limit can cut short; None for a unit test."""
+    if not isinstance(kind, dict):
+        return None
+    for name in ("Fuzz", "Invariant"):
+        if name in kind:
+            return kind[name]["runs"]
+    return None
+
+
 def test_statuses(report):
-    """Each test a `forge test --json` report names, with its status, or None if `report` is not one."""
+    """Each test a `forge test --json` report names, with its status and its campaign's runs,
+    or None if `report` is not one."""
     try:
         return {
-            f"{suite} {test}": result["status"]
+            f"{suite} {test}": (result["status"], campaign(result.get("kind")))
             for suite, body in json.loads(report).items()
             for test, result in body["test_results"].items()
         }
@@ -599,8 +610,35 @@ def test_statuses(report):
 
 def tally(statuses):
     return "no test report" if statuses is None else ", ".join(
-        f"{n} {status}" for status, n in sorted(collections.Counter(statuses.values()).items())
+        f"{n} {status}" for status, n in sorted(collections.Counter(s for s, _ in statuses.values()).items())
     ) or "no tests"
+
+
+def baseline_error(returncode, statuses):
+    """Why an unmutated run cannot be the baseline, or None: it has to pass, and run something."""
+    if returncode != 0 or not statuses or {status for status, _ in statuses.values()} != {"Success"}:
+        return f"the tests do not all pass before any mutant is applied (`forge test` exited {returncode} with {tally(statuses)})"
+    return None
+
+
+def verdict(returncode, statuses, baseline):
+    """`survived`, `killed`, or None when the run settles neither."""
+    # A survivor is every baseline test run as far as the baseline ran it, and passed; anything
+    # short of that (a skip, a shortened campaign, a test missing) did not show that the tests
+    # miss the mutant.
+    if returncode == 0 and statuses == baseline:
+        return "survived"
+    # A kill is forge's own exit for a failed test, failed by a test the baseline passed. A
+    # crash, a signal, or a failure in something the baseline never ran (a `setUp`) is not.
+    if (
+        returncode == 1
+        and statuses
+        and statuses.keys() <= baseline.keys()
+        and any(status == "Failure" for status, _ in statuses.values())
+        and all(status in ("Failure", "Success") for status, _ in statuses.values())
+    ):
+        return "killed"
+    return None
 
 
 def copy_of_the_contracts(into):
@@ -629,14 +667,9 @@ def run_mutant(mutant, workdir, pristine, baseline):
         # failed test settles the verdict, so the run stops at the first.
         tests = forge(["test", "--fuzz-seed", "1", "--fail-fast", "--json", *NOT_FORK], workdir)
         statuses = test_statuses(tests.stdout)
-        # A survivor is every baseline test run and passed; anything short of that (a skip, a
-        # timeout, a test missing) did not show that the tests miss the mutant.
-        if tests.returncode == 0 and statuses == baseline:
-            return name, "survived", ""
-        # A kill is forge's own exit for a failed test; a crash or a signal that happens to
-        # follow one is not a verdict.
-        if tests.returncode == 1 and statuses and "Failure" in statuses.values():
-            return name, "killed", ""
+        settled = verdict(tests.returncode, statuses, baseline)
+        if settled:
+            return name, settled, ""
         output = (tests.stderr.strip() or tests.stdout.strip())[-1500:]
         return (
             name,
@@ -668,12 +701,9 @@ def main(argv):
         # killed, or none could be told apart from a run that tested nothing.
         unmutated = forge(["test", "--fuzz-seed", "1", "--json", *NOT_FORK], first)
         baseline = test_statuses(unmutated.stdout)
-        if unmutated.returncode != 0 or not baseline or set(baseline.values()) != {"Success"}:
-            print(
-                f"the tests do not all pass before any mutant is applied (`forge test` "
-                f"{how_it_ended(unmutated)} with {tally(baseline)}):\n" + said(unmutated, 3000),
-                file=sys.stderr,
-            )
+        refused = baseline_error(unmutated.returncode, baseline)
+        if refused:
+            print(refused + ":\n" + said(unmutated, 3000), file=sys.stderr)
             return 2
 
         # One copy per worker, each starting from the first one's build.

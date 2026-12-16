@@ -356,9 +356,17 @@ contract PropAMMTest is Quotes {
         propAmm.removePair(USDC, USDT);
         assertFalse(propAmm.isActive(USDC, USDT), "unlisted");
         assertTrue(propAmm.isUpdater(updater), "the updater stays");
-        // The quote is never priced from, but `latestQuote` does not check the listing.
-        (uint256 kept,) = propAmm.latestQuote(USDC_USDT_KEY);
-        assertEq(kept >> 208, vm.getBlockNumber(), "removal leaves the quote readable");
+        // The quote is never priced from, but `latestQuote` does not check the listing: it
+        // returns the quote as it was, and an updater can still replace it.
+        (uint256 listed,) = _quote(5e14, 1e18);
+        (uint256 kept, uint256[] memory keptExt) = propAmm.latestQuote(USDC_USDT_KEY);
+        assertEq(kept, listed, "removal leaves the quote readable");
+        assertEq(keptExt.length, 0);
+        _pushQuote(propAmm, updater, USDC, USDT, 1e14, 2e18);
+        (uint256 replaced,) = _quote(1e14, 2e18);
+        (kept,) = propAmm.latestQuote(USDC_USDT_KEY);
+        assertEq(kept, replaced, "an unlisted pair's quote can be replaced");
+        assertFalse(propAmm.isActive(USDC, USDT));
         vm.expectRevert(abi.encodeWithSelector(UnsupportedPair.selector, USDC, USDT));
         propAmm.quote(USDC, USDT, 1e6);
 

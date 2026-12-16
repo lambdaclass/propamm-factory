@@ -767,8 +767,9 @@ contract PropAMM is
 
     /// @notice Removes a token pair from the list of supported pairs, and forgets its vault.
     /// @dev Reverts for an unregistered pair rather than no-oping: it emits an event indexers act
-    /// on, and an event for a removal that did not happen would be a lie. Its quote is never read
-    /// while it is unlisted, and listing it again clears it (see `_addPair`).
+    /// on, and an event for a removal that did not happen would be a lie. Its quote is never priced
+    /// from while it is unlisted, though `latestQuote` still returns it and an updater can still
+    /// replace it; listing the pair again clears it (see `_addPair`).
     function removePair(address tokenX, address tokenY) external onlyOwner {
         (address token0, address token1, uint256 pairKey) = _registeredPair(tokenX, tokenY);
 

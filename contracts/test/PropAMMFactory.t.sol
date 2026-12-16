@@ -344,12 +344,18 @@ contract PropAMMFactoryTest is Test {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         propAmm.initialize(rando, _rando(rando), new PropAMM.PairConfig[](0));
         vm.stopPrank();
-        // The migration step `reinitializeV2(address)` is gone: no function answers its selector,
-        // not even for the owner, and the bare revert is the missing fallback's.
+        // The migration step `reinitializeV2(address)` is gone: its selector appears nowhere in
+        // the implementation's code, so no dispatch can reach it, and the owner's call reverts.
+        bytes4 gone = bytes4(keccak256("reinitializeV2(address)"));
+        bytes memory code = address(factory.implementation()).code;
+        for (uint256 i = 0; i + 4 <= code.length; i++) {
+            bytes4 word = bytes4(code[i]) | (bytes4(code[i + 1]) >> 8) | (bytes4(code[i + 2]) >> 16)
+                | (bytes4(code[i + 3]) >> 24);
+            assertTrue(word != gone, "reinitializeV2's selector is in the implementation");
+        }
         vm.prank(owner);
-        (bool ok, bytes memory ret) = address(propAmm).call(abi.encodeWithSignature("reinitializeV2(address)", rando));
+        (bool ok,) = address(propAmm).call(abi.encodeWithSelector(gone, rando));
         assertFalse(ok);
-        assertEq(ret.length, 0);
 
         assertEq(propAmm.owner(), owner);
         assertFalse(propAmm.isUpdater(rando));
