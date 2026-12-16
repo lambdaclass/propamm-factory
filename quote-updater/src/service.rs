@@ -1411,10 +1411,10 @@ fn forward_shutdown(
 ///   make, including `time() - NaN > 30`.
 /// - `signer_balance_wei` rides with the runway: same recording site, same cadence, same
 ///   never-recorded-until-then. NaN, and it now carries the weight the runway's +Inf used to.
-///   `PusherSignerNearlyDry` is a `predict_linear` over this series, and one NaN sample
-///   anywhere in its window makes the whole range return nothing — so a pair stalled on an
-///   RPC outage cannot page an operator to top up a key that is fine. That suppression is
-///   why this write is not a cosmetic one. It also keeps the "Signer balance" panel honest,
+///   `PusherSignerNearlyDry` divides this series by the lane's burn, and NaN over anything is
+///   NaN, never below a week — so a pair stalled on an RPC outage cannot page an operator to
+///   top up a key that is fine. That suppression is why this write is not a cosmetic one.
+///   It also keeps the "Signer balance" panel honest,
 ///   which divides it by 1e18 and draws it: a registered 0 there reads as an empty key,
 ///   where NaN draws a gap.
 /// - `breaker_armed` says whether the pair is guarded at all, so a pair with no breaker is
@@ -2022,9 +2022,9 @@ mod tests {
         let pair = service.metrics.for_pair("A/B");
         pair.breaker_tripped.set(1.0);
         pair.signer_runway_updates.set(4.0);
-        // The balance beside it, draining hard enough that a `predict_linear` over the
-        // window would put it under PusherSignerNearlyDry's week: since that rule moved off
-        // the runway, this is the series a removed pair could latch the page with.
+        // The balance beside it, low enough that any burn at all puts it under
+        // PusherSignerNearlyDry's week: since that rule moved off the runway, this is the
+        // series a removed pair could latch the page with.
         pair.signer_balance_wei.set(8.4e13);
         pair.consecutive_landing_misses.set(60.0);
         service.metrics.for_builder("A/B", "titan").up.set(0.0);

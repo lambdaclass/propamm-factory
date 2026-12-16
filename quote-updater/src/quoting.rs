@@ -4024,9 +4024,9 @@ mod tests {
         // block carries a 1 gwei base fee; UPDATE_GAS_LIMIT (120_000) makes the exact runway
         // 1e18 / (120_000 * 1e9) = 8333 updates. Exact, not just non-zero, because both
         // inputs are pinned by the stub.
-        // The page-severity PusherSignerNearlyDry alert reads this series directly — it is a
-        // predict_linear over the balance — so a wiring mistake here would go unnoticed until
-        // it misfired on a key that was actually fine.
+        // The page-severity PusherSignerNearlyDry alert reads this series directly — it
+        // divides the balance by the lane's burn — so a wiring mistake here would go unnoticed
+        // until it misfired on a key that was actually fine.
         assert_eq!(
             live.metrics.signer_balance_wei.get(),
             1_000_000_000_000_000_000.0,
@@ -4426,9 +4426,9 @@ mod tests {
         // block carries a 1 gwei base fee; UPDATE_GAS_LIMIT (120_000) makes the exact runway
         // 1e18 / (120_000 * 1e9) = 8333 updates. Exact, not just non-zero, because both
         // inputs are pinned by the stub.
-        // The page-severity PusherSignerNearlyDry alert reads this series directly — it is a
-        // predict_linear over the balance — so a wiring mistake here would go unnoticed until
-        // it misfired on a key that was actually fine.
+        // The page-severity PusherSignerNearlyDry alert reads this series directly — it
+        // divides the balance by the lane's burn — so a wiring mistake here would go unnoticed
+        // until it misfired on a key that was actually fine.
         assert_eq!(
             live.metrics.signer_balance_wei.get(),
             1_000_000_000_000_000_000.0,
