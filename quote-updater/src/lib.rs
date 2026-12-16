@@ -91,6 +91,7 @@ mod discover;
 mod enclave;
 mod exporter;
 mod feed;
+mod gas;
 pub mod guard;
 mod halts;
 mod head;

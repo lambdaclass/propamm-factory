@@ -1039,6 +1039,10 @@ pub struct PublishGate {
     announced_halt: bool,
     /// The pair's kill switch (`halts.rs`), read on every tick: set, the gate withdraws.
     halt: crate::halts::HaltSignal,
+    /// Why this block is not quoted for its base fee (`gas.rs`), while it is over the cap.
+    /// Per block, like `withdrawn`: the base fee is the parent's, so a new block is a new
+    /// judgement, and a block back under the cap quotes again.
+    paused: Option<String>,
     /// The lane's latch. The composite task's guards trip it, a panic trips it, a
     /// component's own task can trip it; this gate only reads it. Shared rather than owned
     /// so that a supervised restart, which builds a new gate, finds a trip that happened
@@ -1092,6 +1096,10 @@ pub enum Ended {
     Finished,
     /// The lane's latch tripped. This pair will not quote again in this process.
     Halted,
+    /// `--once` only: the one block it was to quote had a parent base fee over
+    /// `max_base_fee_gwei`, so nothing was published. The pair stops like `Finished`, and
+    /// the run fails: a script waiting on `--once` asked for a publish it did not get.
+    GasPaused,
 }
 
 impl PublishGate {
@@ -1102,6 +1110,7 @@ impl PublishGate {
             announced_halt: false,
             latch,
             halt: Default::default(),
+            paused: None,
         }
     }
 
@@ -1119,6 +1128,13 @@ impl PublishGate {
     pub fn begin_block(&mut self) {
         self.quoted = None;
         self.withdrawn = None;
+        self.paused = None;
+    }
+
+    /// Holds this block withdrawn for `reason`, whatever its price: its base fee is over
+    /// `max_base_fee_gwei`. Until the next `begin_block`.
+    pub(crate) fn pause(&mut self, reason: String) {
+        self.paused = Some(reason);
     }
 
     /// Forgets only the dedup cache, forcing the next usable price to re-sign: a missed
@@ -1148,6 +1164,15 @@ impl PublishGate {
         // has it quote again.
         if self.halt.is_set() {
             return self.withdraw(|| "halted".to_owned());
+        }
+        // The base-fee pause, after both: a trip or a halt is the more lasting truth, and a
+        // block that is both over the cap and halted must read as halted. Also not a `Halt`:
+        // the next block under the cap quotes again. Taken and put back so the reason is not
+        // cloned on every tick of a pause, only when it starts one.
+        if let Some(reason) = self.paused.take() {
+            let decision = self.withdraw(|| reason.clone());
+            self.paused = Some(reason);
+            return decision;
         }
         match price {
             Ok(quote) => self.publish(quote),
@@ -1273,6 +1298,9 @@ async fn drive(
     let mut gate = PublishGate::new(live.latch.clone()).with_halt(live.halt.clone());
     // The loop's own copy of the kill switch, to wake on: the gate's reads it, this one waits.
     let mut halt = live.halt.clone();
+    // Whether the last block's base fee was over `max_base_fee_gwei`, so a pause is said
+    // once when it starts and once when it ends.
+    let mut gas = crate::gas::GasPause::new(opts.max_base_fee);
     // The latest block, as the head watcher knows it, is the first target's parent.
     // Nothing is fetched for it: the watcher delivers the header with the number.
     let mut parent = tokio::select! {
@@ -1337,6 +1365,13 @@ async fn drive(
 
         let mut summary = carried.carry_over(target_block);
         gate.begin_block();
+        // Judged once per block, off the parent's base fee: it is what the update pays (it
+        // carries no tip), and it cannot change until the next block. Over the cap, the
+        // gate withdraws this block whatever the price does; nothing is signed for it.
+        let gas_paused = gas.judge(stamp.parent_base_fee, label, &live.metrics);
+        if let Some(reason) = &gas_paused {
+            gate.pause(reason.clone());
+        }
         let mut halted = false;
         // Every (delta, mid) signed for this block: a builder may include any of them, and
         // the read-back after the block tells a price that is one of these from one that
@@ -1790,8 +1825,14 @@ async fn drive(
             // --once, or a shutdown that interrupted the fetch.
             if cancel.is_set() {
                 tracing::info!("[{label}] stopping");
+                return Ok(Ended::Finished);
             }
-            return Ok(Ended::Finished);
+            // --once's one block was over the cap: it ran, and published nothing.
+            return Ok(if gas_paused.is_some() {
+                Ended::GasPaused
+            } else {
+                Ended::Finished
+            });
         };
         inputs = next;
         // The halt arm returned above, so the only break that reaches here is the head
@@ -2207,17 +2248,36 @@ mod tests {
         values: ValueSource,
         subscribe: bool,
     ) -> PairRun {
-        spawn_pair_opts(rpc, builders, values, subscribe, false)
+        spawn_pair_opts(rpc, builders, values, subscribe, false, None, false)
     }
 
-    /// `spawn_pair_with`, and whether every update carries its signing instant as a third
-    /// slot.
+    /// A `--once` pair over fixed values, with a base-fee cap.
+    fn spawn_pair_once(
+        rpc: &MockRpc,
+        builders: &[&mock::Mock],
+        max_base_fee: Option<crate::gas::BaseFeeCap>,
+    ) -> PairRun {
+        spawn_pair_opts(
+            rpc,
+            builders,
+            fixed_values(),
+            false,
+            false,
+            max_base_fee,
+            true,
+        )
+    }
+
+    /// `spawn_pair_with`, whether every update carries its signing instant as a third
+    /// slot, the base fee over which it stops quoting, and whether it runs `--once`.
     fn spawn_pair_opts(
         rpc: &MockRpc,
         builders: &[&mock::Mock],
         values: ValueSource,
         subscribe: bool,
         quote_id: bool,
+        max_base_fee: Option<crate::gas::BaseFeeCap>,
+        once: bool,
     ) -> PairRun {
         let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
         // One registry, shared: `run` takes the whole thing (it binds the builder handles
@@ -2253,12 +2313,13 @@ mod tests {
             chain_id: 1,
             no_pin: false,
             mine: false,
-            once: false,
+            once,
             requote_ms: 50,
             disable_cross_region: false,
             price_decimals: 6,
             recorder: None,
             quote_id,
+            max_base_fee,
         };
         let config = Arc::new(BuildersConfig {
             builders: builders
@@ -2432,7 +2493,7 @@ mod tests {
         let rpc = MockRpc::spawn(100).await;
         let b = mock::spawn(mock::Behaviour::Ack).await;
         let before = unix_nanos();
-        let pair = spawn_pair_opts(&rpc, &[&b], fixed_values(), false, true);
+        let pair = spawn_pair_opts(&rpc, &[&b], fixed_values(), false, true, None, false);
         assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");
         let after = unix_nanos();
         let slots = crate::update::stamped_slots(&b.received()[0].tx);
@@ -2499,6 +2560,87 @@ mod tests {
         // And the first quote really did carry the slot that was then missed.
         assert_eq!(crate::update::stamped_ts(&b.received()[0].tx), missed);
         pair.shutdown().await;
+    }
+
+    /// A pair quoting at the cap stops on the first block whose parent is over it, withdraws
+    /// what stands, and signs nothing for it; on the first block back at or under the cap it
+    /// quotes again, with no restart.
+    #[tokio::test]
+    async fn a_base_fee_over_the_cap_pauses_quoting_until_it_falls_back() {
+        const GWEI: u64 = 1_000_000_000;
+        let rpc = MockRpc::spawn(100).await;
+        // Exactly at the cap is not over it.
+        rpc.set_base_fee(40 * GWEI);
+        let b = mock::spawn(mock::Behaviour::Ack).await;
+        let cap = crate::gas::BaseFeeCap::parse_gwei("40").unwrap();
+        let pair = spawn_pair_opts(&rpc, &[&b], fixed_values(), false, false, Some(cap), false);
+        assert!(
+            wait_for_block(&b, 101, Duration::from_secs(5)).await,
+            "a block at the cap must be quoted"
+        );
+
+        // Block 101 lands over the cap: block 102 is withdrawn at the builder, which still
+        // holds 101's quote, and nothing is signed for it.
+        rpc.set_base_fee(50 * GWEI);
+        rpc.set_head(101);
+        let withdrawn = tokio::time::timeout(Duration::from_secs(5), async {
+            while !b
+                .received()
+                .iter()
+                .any(|update| update.block_number == 102 && update.tx.is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(withdrawn.is_ok(), "the paused block was never withdrawn");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !b.received()
+                .iter()
+                .any(|update| update.block_number == 102 && !update.tx.is_empty()),
+            "a block over the cap must not be quoted"
+        );
+
+        // Back under it: block 103 quotes again.
+        rpc.set_base_fee(30 * GWEI);
+        rpc.set_head(102);
+        assert!(
+            wait_for_block(&b, 103, Duration::from_secs(5)).await,
+            "a block back under the cap must be quoted again"
+        );
+        pair.shutdown().await;
+    }
+
+    /// `--once` over the cap publishes nothing and ends `GasPaused`, which fails the run;
+    /// at the cap it publishes and ends `Finished`.
+    #[tokio::test]
+    async fn once_over_the_cap_ends_gas_paused_and_at_it_finishes() {
+        const GWEI: u64 = 1_000_000_000;
+        let cap = crate::gas::BaseFeeCap::parse_gwei("40").unwrap();
+        for (base_fee, ended) in [(50 * GWEI, Ended::GasPaused), (40 * GWEI, Ended::Finished)] {
+            let rpc = MockRpc::spawn(100).await;
+            rpc.set_base_fee(base_fee);
+            let b = mock::spawn(mock::Behaviour::Ack).await;
+            let pair = spawn_pair_once(&rpc, &[&b], Some(cap));
+            // The nonce is read once the first parent (block 100) is known, so moving the
+            // head only then keeps 101 the one block this run quotes.
+            assert!(
+                rpc.wait_for_calls("eth_getTransactionCount", 1, Duration::from_secs(5))
+                    .await,
+                "the loop never reached its block"
+            );
+            // `--once` ends after block 101 passes and its landing is read.
+            rpc.set_head(101);
+            let got = tokio::time::timeout(Duration::from_secs(10), pair.task)
+                .await
+                .expect("--once ends after its one block")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, ended, "base fee {base_fee}");
+            let quoted = b.received().iter().any(|update| !update.tx.is_empty());
+            assert_eq!(quoted, ended == Ended::Finished, "base fee {base_fee}");
+        }
     }
 
     /// Waits for the builder to receive a quote for `block_number`.
@@ -3941,6 +4083,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names = names();
         // The head watcher polls the stub, which stays at block 99 forever, so the target
@@ -4174,6 +4317,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names = names();
         let mut head_tasks = crate::tasks::Tasks::default();
@@ -4321,6 +4465,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names = names();
         // The head watcher polls the stub, which stays at block 99 forever, so the target
@@ -4562,6 +4707,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names: Vec<String> = Vec::new();
 
@@ -4693,6 +4839,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names = vec!["a".to_owned()];
 
@@ -4864,6 +5011,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names: Vec<String> = Vec::new();
 
@@ -5021,6 +5169,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names: Vec<String> = Vec::new();
 
@@ -5146,6 +5295,7 @@ mod tests {
             price_decimals: 6,
             recorder: None,
             quote_id: false,
+            max_base_fee: None,
         };
         let names = vec!["a".to_owned()];
         let head_at = |number: u64| Head {
@@ -5321,6 +5471,68 @@ mod tests {
             gate.decide(Ok(scaled(101))).action,
             Action::Publish(scaled(101))
         );
+    }
+
+    /// A block over the base-fee cap is withdrawn whatever its price, once, with the
+    /// reason on its summary line; the next block, unpaused, publishes again. Not a `Halt`:
+    /// the pause ends on its own.
+    #[test]
+    fn a_paused_block_withdraws_whatever_the_price_and_the_next_one_publishes() {
+        let mut gate = fresh_gate();
+        assert_eq!(
+            gate.decide(Ok(scaled(100))).action,
+            Action::Publish(scaled(100))
+        );
+        gate.published(scaled(100));
+
+        gate.begin_block();
+        gate.pause("base fee 50 gwei over max_base_fee_gwei (40 gwei)".to_owned());
+        assert_eq!(gate.decide(Ok(scaled(100))).action, Action::Withdraw);
+        assert_eq!(
+            gate.withdrawn_reason(),
+            Some("base fee 50 gwei over max_base_fee_gwei (40 gwei)")
+        );
+        assert_eq!(gate.quoted(), None);
+        assert_eq!(
+            gate.decide(Ok(scaled(101))).action,
+            Action::Nothing,
+            "the retraction stands for the block, whatever the price does"
+        );
+        assert_eq!(
+            gate.decide(Err(eyre!("stale"))).action,
+            Action::Nothing,
+            "and whatever the feed does"
+        );
+
+        gate.begin_block();
+        assert_eq!(
+            gate.decide(Ok(scaled(101))).action,
+            Action::Publish(scaled(101)),
+            "a block that is not paused quotes again"
+        );
+    }
+
+    /// A trip and the kill switch both outrank a base-fee pause: a lane that is halted
+    /// must say so, not that gas was high, and a trip must still end the loop.
+    #[test]
+    fn a_trip_or_a_halt_outranks_a_base_fee_pause() {
+        let flags = crate::halts::HaltFlags::default();
+        let lane = U256::from(1);
+        let mut gate = fresh_gate().with_halt(flags.flag(lane));
+        flags.set(&[lane]);
+        gate.pause("base fee over the cap".to_owned());
+        assert_eq!(gate.decide(Ok(scaled(100))).action, Action::Withdraw);
+        assert_eq!(gate.withdrawn_reason(), Some("halted"));
+
+        let latch = Latch::new();
+        let mut gate = PublishGate::new(latch.clone());
+        gate.pause("base fee over the cap".to_owned());
+        latch.trip(
+            "test",
+            crate::guard::Cause::Guard,
+            crate::guard::TripReason::new("tripped"),
+        );
+        assert_eq!(gate.decide(Ok(scaled(100))).action, Action::Halt);
     }
 
     fn scaled(value: u64) -> (U256, U256) {

@@ -87,6 +87,9 @@ pub struct Health {
     /// `halted` count rather than folded into it, so the count's callers (and their tests)
     /// are untouched; a lane noted here is forgotten when it is removed or re-armed.
     trips: std::sync::Mutex<Vec<(&'static str, crate::guard::Cause)>>,
+    /// Raised when a `--once` pair ended without publishing because the base fee was over
+    /// `max_base_fee_gwei` (`quoting::Ended::GasPaused`), so the run fails.
+    gas_paused: AtomicBool,
 }
 
 impl Health {
@@ -97,7 +100,18 @@ impl Health {
             reloading: AtomicBool::new(false),
             total: AtomicUsize::new(total),
             trips: std::sync::Mutex::new(Vec::new()),
+            gas_paused: AtomicBool::new(false),
         }
+    }
+
+    /// A `--once` pair published nothing for its base fee.
+    pub fn note_gas_paused(&self) {
+        self.gas_paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether any `--once` pair published nothing for its base fee.
+    pub fn any_gas_paused(&self) -> bool {
+        self.gas_paused.load(Ordering::SeqCst)
     }
 
     /// Remembers what a lane that just halted tripped on, for the notice.

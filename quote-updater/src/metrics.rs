@@ -302,6 +302,7 @@ pub struct Metrics {
     target_blocks: IntCounterVec,
     signer_balance_wei: GaugeVec,
     signer_runway_updates: GaugeVec,
+    gas_paused: GaugeVec,
     landings: IntCounterVec,
     consecutive_landing_misses: GaugeVec,
     pair_restarts: IntCounterVec,
@@ -351,6 +352,8 @@ pub struct PairMetrics {
     pub target_blocks: IntCounter,
     pub signer_balance_wei: Gauge,
     pub signer_runway_updates: Gauge,
+    /// 1 while the lane is not quoting because the base fee is over `max_base_fee_gwei`.
+    pub gas_paused: Gauge,
     landings: [IntCounter; 5],
     pub consecutive_landing_misses: Gauge,
     // Counted in `Service::spawn` (`service.rs`), at the call that passes `supervise` its
@@ -804,6 +807,13 @@ impl Metrics {
                 "Updates the signer balance still covers.",
                 pair,
             )?,
+            gas_paused: gauge(
+                &r,
+                "quote_updater_gas_paused",
+                "1 while the pair is not quoting because the base fee is over \
+                 max_base_fee_gwei.",
+                pair,
+            )?,
             landings: counter(
                 &r,
                 "quote_updater_landings_total",
@@ -1071,6 +1081,7 @@ impl Metrics {
             target_blocks: self.target_blocks.with_label_values(p),
             signer_balance_wei: self.signer_balance_wei.with_label_values(p),
             signer_runway_updates: self.signer_runway_updates.with_label_values(p),
+            gas_paused: self.gas_paused.with_label_values(p),
             landings: LandingResult::ALL
                 .map(|l| self.landings.with_label_values(&[pair, l.as_str()])),
             consecutive_landing_misses: self.consecutive_landing_misses.with_label_values(p),
@@ -1380,6 +1391,7 @@ impl PairMetrics {
             &self.breaker_window_deviation_ratio,
             &self.signer_balance_wei,
             &self.signer_runway_updates,
+            &self.gas_paused,
             &self.consecutive_landing_misses,
         ] {
             gauge.set(f64::NAN);

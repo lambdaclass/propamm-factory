@@ -94,6 +94,15 @@ disable_cross_region = false
 # after).
 # quote_id = false
 
+# Stop quoting while the base fee is above this many gwei, and start again on the first block
+# back at or under it. A decimal in quotes ("2.5"), since mainnet base fees are often under
+# one gwei. Checked once per block against the latest block's base fee, which is what an
+# update pays (builder-mode updates carry no priority fee): in builder mode every pair
+# withdraws its quote at every builder for the block, in node mode it skips the push. Each
+# pause and resume is logged, and quote_updater_gas_paused reads 1 while a pair is paused.
+# Under --once, a block over the cap fails the run. Unset, the default, quotes at any base fee.
+# max_base_fee_gwei = "40"
+
 # The PrioUpdateRegistry. Defaults to the mainnet deployment PropAMM reads from since
 # 2026-09-15; the first one (0xDa7AfeeD01fe…8C5F) has a known vulnerability, do not point
 # this back at it.

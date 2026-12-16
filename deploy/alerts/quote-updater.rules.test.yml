@@ -6,7 +6,7 @@
 #
 # Scoped to PusherSignerNearlyDry and its level check PusherSignerDry, plus
 # PusherStockCalendarEnding and PusherStockCalendarEnded, PusherVenueLate, the loss-path
-# rules and PusherSourcesDisagree (at the end), which are new enough to want their labels
+# rules, PusherSourcesDisagree and PusherGasPaused (at the end), which are new enough to want their labels
 # and wording proven. The first is a `predict_linear`, which is the only
 # expression in the file whose *silence* is a designed behaviour rather than a side effect of
 # a comparison coming out false: one NaN sample anywhere in the range suppresses it entirely,
@@ -498,3 +498,37 @@ tests:
             exp_annotations:
               summary: "SUSTAINED: withdrawn because its venues disagree"
               description: "The pair's venues have disagreed by more than its limit for five minutes, so it is not quoting. quote_updater_feed_divergence shows the gap and the per-venue mids show which venue is off. Fix or remove that venue, or raise max_source_divergence if the gap is the venues' ordinary one."
+
+  # PusherGasPaused: 30 minutes paused without a break raises one ticket for the updater,
+  # however many pairs are paused; a pause broken by a block back under the cap starts its
+  # 30 minutes again. One-minute samples.
+  - interval: 1m
+    name: a pause past 30 minutes raises one ticket for every pair
+    input_series:
+      - series: 'quote_updater_gas_paused{pair="WETH/USDC"}'
+        values: "1x45"
+      - series: 'quote_updater_gas_paused{pair="USDC/USDT"}'
+        values: "1x45"
+    alert_rule_test:
+      # Inside `for: 30m`: pending, not firing.
+      - eval_time: 29m
+        alertname: PusherGasPaused
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: PusherGasPaused
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Quoting paused for over 30 minutes: the base fee is over max_base_fee_gwei"
+              description: "For at least 30 minutes the latest block's base fee has been above max_base_fee_gwei, so the updater has withdrawn every quote and signed nothing. This is the cap doing what it was set to: quoting resumes on its own on the first block back at or under it, and this resolves then. To quote through it, raise max_base_fee_gwei in config.toml and restart the updater."
+
+  - interval: 1m
+    name: a pause broken by a block under the cap starts its 30 minutes again
+    input_series:
+      - series: 'quote_updater_gas_paused{pair="WETH/USDC"}'
+        values: "1x20 0 1x30"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: PusherGasPaused
+        exp_alerts: []

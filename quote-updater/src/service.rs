@@ -1588,6 +1588,9 @@ fn record_outcome(
     halted: &std::sync::atomic::AtomicBool,
     latch: &crate::guard::Latch,
 ) {
+    if ended == quoting::Ended::GasPaused {
+        health.note_gas_paused();
+    }
     if ended == quoting::Ended::Halted {
         health.halt();
         // What the watchdog's notice names. Before the flag, like the count: a reload that
@@ -1704,6 +1707,7 @@ mod tests {
                 price_decimals: 18,
                 recorder: None,
                 quote_id: false,
+                max_base_fee: None,
             },
             builders: Arc::new(config::BuildersConfig { builders }),
             builders_path: "config.toml".to_owned(),
@@ -2446,6 +2450,13 @@ pricing = { kind = "feed" }
         );
 
         assert!(health.trips().is_empty(), "nothing halted, nothing to name");
+        assert!(!health.any_gas_paused());
+
+        // A `--once` pair over the base-fee cap fails the run, and is no halt.
+        record_outcome(quoting::Ended::GasPaused, &health, &halted, &latch);
+        assert!(health.any_gas_paused());
+        assert!(!health.any_halted(), "a base-fee pause is not a halt");
+        assert!(!halted.load(Ordering::SeqCst));
 
         record_outcome(quoting::Ended::Halted, &health, &halted, &latch);
         assert!(health.any_halted());

@@ -98,6 +98,9 @@ pub(crate) fn adopt_metrics(live: &Live, price_decimals: u32, metrics: &crate::m
     adopt_breaker_metrics(live);
     m.signer_runway_updates.set(f64::INFINITY);
     m.signer_balance_wei.set(f64::NAN);
+    // Not paused until a block says so: a lane restarted mid-pause must not keep reading 1
+    // from its last run before its first block is judged.
+    m.gas_paused.set(0.0);
     match live.values.market_rx() {
         None => {
             m.feed_up.set(f64::NAN);
@@ -973,6 +976,8 @@ pub(crate) struct SendOpts {
     pub(crate) recorder: Option<record::Recorder>,
     /// Whether each update carries its signing instant as a third slot; see `--quote-id`.
     pub(crate) quote_id: bool,
+    /// The base fee above which no pair quotes; see `--max-base-fee-gwei` and `gas.rs`.
+    pub(crate) max_base_fee: Option<crate::gas::BaseFeeCap>,
 }
 
 #[cfg(test)]
