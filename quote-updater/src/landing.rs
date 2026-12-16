@@ -83,8 +83,10 @@ pub(crate) enum Landing {
 /// did, moments ago and for this same block, and so does a second updater left running.
 /// `signer` settles it: the key, and the nonce every update this loop signed for the block
 /// carried. If the key's nonce at the block is past that one, a transaction of the key's
-/// is in the chain by this block, and the pair's quote is its own ([`attribution`]): sound
-/// because the config gives each pair a key of its own.
+/// is in the chain by this block, and the pair's quote is counted as its own
+/// ([`attribution`]). That is a reading, not a proof: another key writing a price this pair
+/// signed, or a reverted transaction of this key's that spent the nonce, reads as a landing
+/// too. Only a successful receipt for a transaction this pair signed settles a block.
 ///
 /// One `eth_call` per pair per block, next to the process-wide head watcher's polls (~48
 /// per block at the default cadence, or a slow liveness check under a subscription), and a
@@ -179,7 +181,7 @@ pub(crate) fn unquoted(landing: Landing) -> Landing {
 /// for the block that is none of them is not this pair's, and neither is one in a shape this
 /// updater never signs.
 fn landing_of(block: u64, header: U256, ext: &[U256], signed: &HashSet<(U256, U256)>) -> Landing {
-    if header >> 208 != U256::from(block) {
+    if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
         return Landing::Missed;
     }
     match crate::update::decode_quote(header, ext) {

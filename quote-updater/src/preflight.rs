@@ -185,9 +185,8 @@ pub fn target_warning(target: Address, kind: TargetKind) -> Option<String> {
              can change without notice and is not this PropAMM"
         )),
         TargetKind::Eoa => Some(format!(
-            "target {target:#x} has no code, {skipped}; a target need not be a contract, so \
-             this may be deliberate — but it is also what a mistyped or not-yet-deployed \
-             PropAMM address looks like"
+            "target {target:#x} has no code, {skipped}; updates are sent to the target, so \
+             this is a mistyped or not-yet-deployed PropAMM address"
         )),
     }
 }
@@ -829,11 +828,10 @@ pub async fn build_report(
         );
     }
 
-    // The target-side checks need a PropAMM, and a target is not required to be one, so a
-    // non-contract target skips them rather than failing — but each reason for skipping is
-    // reported, so "not a contract" is never confused with "the RPC failed" or with the
-    // EIP-7702 case, where the target has code and still is not a contract. That last one is
-    // what a run on a mainnet fork with an anvil account as its target actually hits; see
+    // Updates go to the target, so it must be a PropAMM; a target that is not fails every
+    // pair's `isUpdater` check below. The pair checks are skipped for one with no contract
+    // code, and why is reported, so "not a contract" is never confused with "the RPC failed"
+    // or with the EIP-7702 case, where the target has code and still is not a contract; see
     // `target_warning`.
     let target_code =
         crate::bounded(client.get_code(config.target, BlockIdentifier::Tag(BlockTag::Latest)))
@@ -1647,6 +1645,60 @@ mod tests {
         );
         let warning = unreadable_symbols(true, true).expect("opted out: a warning");
         assert!(warning.contains("the call failed"), "{warning}");
+    }
+
+    /// Updates go to the target, so the target answers whether a key may send them. One that
+    /// does not answer `isUpdater(address)` (a registry-era PropAMM, a wrong address) fails
+    /// the pair as an unconfirmed authorization, never as a "no" that sends the operator to
+    /// authorize the key.
+    #[tokio::test]
+    async fn a_target_that_does_not_answer_is_updater_fails_the_pair() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let config = crate::config::parse_config(
+            "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+             [[pairs]]\n\
+             tokens  = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+             \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+             key_env = \"UPDATER_KEY_USDC_USDT\"\n\
+             pricing = { kind = \"fixed\", mid = \"1.0001\", delta = \"0.0002\" }\n\
+             [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n",
+            18,
+        )
+        .unwrap();
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        let kinds = crate::kinds::Kinds::shipped();
+        let auth_failures = |report: &Report| -> Vec<String> {
+            report.rows[0]
+                .failures
+                .iter()
+                .filter(|f| f.contains("authorized updater"))
+                .cloned()
+                .collect()
+        };
+
+        let report = build_report(&client, &config, lookup, &kinds)
+            .await
+            .unwrap();
+        assert_eq!(report.rows[0].authorized, Some(true));
+        assert_eq!(auth_failures(&report), Vec::<String>::new());
+
+        rpc.set_revert("isUpdater(address)", Vec::new());
+        let report = build_report(&client, &config, lookup, &kinds)
+            .await
+            .unwrap();
+        assert_eq!(report.rows[0].authorized, None);
+        assert!(!report.ok());
+        let failures = auth_failures(&report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with("could not check"),
+            "{}",
+            failures[0]
+        );
+        assert!(failures[0].contains("registry-era"), "{}", failures[0]);
     }
 
     /// The three things asking a token for its symbol can come to, against a node: a

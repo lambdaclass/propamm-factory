@@ -32,7 +32,7 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 /// test vectors in `docs/in-contract-oracle.md` pin both sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
-const BLOCK_SHIFT: usize = 208;
+pub(crate) const BLOCK_SHIFT: usize = 208;
 const VERSION_SHIFT: usize = 200;
 const FLAGS_SHIFT: usize = 192;
 const DELTA_SHIFT: usize = 128;

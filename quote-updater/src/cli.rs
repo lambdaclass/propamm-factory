@@ -1055,8 +1055,12 @@ mod tests {
     /// operator who set it expects quotes to go somewhere they no longer do.
     #[test]
     fn the_registry_flag_is_gone_and_its_variable_is_refused() {
-        let flag = Args::try_parse_from(["quote-updater", "--registry", "0x01"]);
-        assert!(flag.is_err());
+        let base = ["quote-updater", "--config", "config.toml"];
+        assert!(Args::try_parse_from(base).is_ok());
+        let Err(flag) = Args::try_parse_from([&base[..], &["--registry", "0x01"]].concat()) else {
+            panic!("--registry still parses");
+        };
+        assert_eq!(flag.kind(), clap::error::ErrorKind::UnknownArgument);
         let message = registry_error();
         assert!(message.starts_with("REGISTRY is still set"), "{message}");
         assert!(message.contains("`target`"), "{message}");
