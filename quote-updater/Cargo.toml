@@ -22,8 +22,9 @@ secp256k1 = "0.30.0"
 serde = { version = "1", features = ["derive"] }
 # `raw_value` keeps a JSON number as the text the venue sent (kraken.rs, coingecko.rs).
 serde_json = { version = "1", features = ["raw_value"] }
-# 1.54.1 at least: the first release without RUSTSEC-2026-0386.
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+# 1.54.1 at least: the first release without RUSTSEC-2026-0386. `net` and `io-util` for the
+# enclave's vsock link (enclave/vsock.rs).
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "io-util"] }
 # Same version axum's ws feature already pulls in via ethrex-rpc, so this adds no new tree.
 #
 # native-tls and not rustls, deliberately. rustls here would not replace native-tls, it
@@ -79,9 +80,10 @@ ethrex-sdk = { git = "https://github.com/lambdaclass/ethrex", rev = "73318b686fd
 # into the indexer's Postgres, off the quoting path through one writer task. Measured cost
 # in Cargo.lock: 19 new package entries (tokio-postgres, postgres-protocol, postgres-types,
 # phf, stringprep, md-5, whoami and their leaves), six of which are Windows or macOS only
-# and never compile on the server. Plain TCP (`NoTls`): the database is on the same host.
-# `with-serde_json-1` lets a `serde_json::Value` bind as a jsonb parameter (the config
-# snapshots); serde_json is already a dependency, so the feature adds no package.
+# and never compile on the server. Plain TCP (`NoTls`) for a database on the same host;
+# TLS below for one elsewhere. `with-serde_json-1` lets a `serde_json::Value` bind as a
+# jsonb parameter (the config snapshots); serde_json is already a dependency, so the
+# feature adds no package.
 #
 # 0.7.18 at least, with postgres-protocol 0.6.12: the releases before them panic on a
 # malformed row and take an unbounded SCRAM iteration count from the server
@@ -89,6 +91,16 @@ ethrex-sdk = { git = "https://github.com/lambdaclass/ethrex", rev = "73318b686fd
 # 13 more package entries beside the ones ethrex's tree still locks (digest 0.11, sha2 0.11,
 # hmac 0.13, rand 0.10 and their leaves).
 tokio-postgres = { version = "0.7.18", features = ["with-serde_json-1"] }
+# The recorder's TLS, for a database on another host (`sslmode=require` in RECORD_DB_URL),
+# which is every database seen from inside an enclave: the host carries the connection.
+# native-tls like the rest of the crate's client TLS (see tokio-tungstenite above), so
+# OpenSSL on Linux, already linked, checking the chain and the host name against the
+# system's certificates (the image's, in an enclave). native-tls itself is already in
+# Cargo.lock through tokio-tungstenite and reqwest; postgres-native-tls is one new entry.
+postgres-native-tls = "0.5"
+# 0.2.18 at least for the HTTPS tests too, whose client side (the websocket preview over
+# wss://, accepting the test certificate) is this crate.
+native-tls = "0.2.18"
 # The venues that have no stream (MEXC's is protobuf-only, CoinGecko is an HTTP API) are
 # polled, and KuCoin hands out its WebSocket URL over HTTP. Already in the tree with
 # default features through ethrex-rpc's EthClient, so this adds no package to Cargo.lock.
@@ -100,10 +112,59 @@ reqwest = "0.12"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 
+# Running inside an enclave (enclave/): the config is sealed with AES-256-GCM before it
+# leaves the process, and frames on the link are length-prefixed JSON with base64 fields.
+# Both already in Cargo.lock. The backoffice's HTTPS and Google sign-in inside an enclave are
+# the same as outside one: tls.rs and auth.rs.
+aes-gcm = "0.10"
+base64 = "0.22"
+
+# The `aws-nitro-kms` release of the secrets (enclave/aws_nitro.rs): the attestation
+# document from the Nitro Security Module, KMS Decrypt with it, and the CMS envelope KMS
+# answers with. Behind the feature so a build without it carries none of the AWS SDK.
+aws-nitro-enclaves-nsm-api = { version = "0.4", optional = true }
+aws-sdk-kms = { version = "1", optional = true }
+serde_bytes = { version = "0.11", optional = true }
+# The recipient key and the envelope. KMS answers in BER, which OpenSSL reads as it is (the
+# RustCrypto `der` 0.7 reads DER only). On Linux, native-tls already links OpenSSL (see
+# tokio-tungstenite above), so the enclave binary gains no library. On macOS, native-tls
+# uses the Security framework instead, so building this feature there needs OpenSSL
+# installed (`brew install openssl@3`, which the build finds without configuration). Not
+# `openssl/vendored`: a static OpenSSL clashes with ethrex_crypto's own SHA3_absorb and
+# SHA3_squeeze symbols.
+openssl = { version = "0.10", optional = true }
+
+[features]
+default = []
+# `[release] kind = "aws-nitro-kms"`: AWS KMS against an AWS Nitro enclave's attestation.
+aws-nitro = [
+    "dep:aws-nitro-enclaves-nsm-api",
+    "dep:aws-sdk-kms",
+    "dep:serde_bytes",
+    "dep:openssl",
+]
+
+# `[link] kind = "vsock"`, an AWS Nitro enclave's only channel to its host, exists on Linux
+# only.
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-vsock = "0.7"
+
 [dev-dependencies]
-# The client side of the HTTPS tests: the websocket preview over wss://, accepting the
-# test certificate. Already compiled in through reqwest and tokio-tungstenite.
-native-tls = "0.2.18"
+# A directory for the files a test writes. Already in Cargo.lock through the ethrex tree.
+tempfile = "3"
+# A throwaway certificate made in memory for the backoffice's HTTPS test, so no key is ever
+# committed. Test-only: never in a binary.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# For the `aws-nitro` tests, which build a CMS envelope the way KMS does, with a stack other
+# than the OpenSSL that opens it. Test-only: never in a binary.
+const-oid = { version = "0.9", features = ["db"] }
+spki = "0.7"
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+cms = "0.2"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+der = { version = "0.7", features = ["alloc"] }
 # Only for tokio's paused clock (`#[tokio::test(start_paused = true)]`), which lets a
 # waited duration (a restart backoff, quoting.rs's shutdown bound) be asserted without
 # waiting it out. test-util = ["rt", "sync", "time"], all already enabled, so this adds

@@ -73,7 +73,13 @@ browser only, and "blank" there goes back to `config.json`'s.
 
 The backoffice refuses a change from a page on an origin it does not know, and a browser
 lets a page read the API's answers only if the API approves its origin. So
-serve `dist/` one of two ways:
+serve `dist/` one of three ways:
+
+**From the backoffice itself**, with `--backoffice-ui dist` (`BACKOFFICE_UI`): it serves the
+files at `/` beside `/api`, from memory, with its own HTTPS and the frame headers below.
+Nothing to list for CORS, no proxy; leave `api` blank. The files need no sign-in, the API
+still does. A new build needs a restart. The way to serve it when the backoffice runs in an
+enclave, where the page has to come from the image (`docs/enclave.md`).
 
 **Under the backoffice's own address**, from a reverse proxy that serves `dist/` and passes
 `/api` (and its websocket) through. Nothing to list for CORS; leave `api` blank. The proxy
