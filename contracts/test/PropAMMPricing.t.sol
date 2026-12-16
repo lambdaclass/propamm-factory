@@ -382,10 +382,12 @@ contract PropAMMPricingTest is Test {
         uint256[3] memory deltas = [SPREAD_SCALE, SPREAD_SCALE + 1, type(uint256).max];
         for (uint256 i = 0; i < deltas.length; i++) {
             _setPrice(1600e18, deltas[i]);
+            // `delta` is the slot's low 64 bits, and the revert names it.
+            uint256 delta = deltas[i] & type(uint64).max;
 
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, deltas[i]));
+            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
             propAmm.quote(WETH, USDT, 1e18);
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, deltas[i]));
+            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
             propAmm.swap(WETH, USDT, 1e18, 0, trader, block.timestamp);
         }
     }
@@ -1055,7 +1057,9 @@ contract PropAMMPricingTest is Test {
         // Up to 1e36: past about 1e41, scaling `mid` by a token's decimals overflows, which
         // `isActive` leaves to `quote`.
         mid = fault == 1 ? 0 : bound(mid, 1, 1e36);
-        delta = fault == 2 ? bound(delta, SPREAD_SCALE, type(uint256).max) : bound(delta, 0, SPREAD_SCALE - 1);
+        // `delta` keeps the low 64 bits of its slot, so that is the range it can be out of: what
+        // sits above them is the retail delta.
+        delta = fault == 2 ? bound(delta, SPREAD_SCALE, type(uint64).max) : bound(delta, 0, SPREAD_SCALE - 1);
         MockPUR(ORACLE).setState(delta, mid);
         // Two slots, or more: the mock pads with zeros, and extra slots are not `_pricing`'s concern.
         MockPUR(ORACLE).setSlotCount(fault == 3 ? 1 : uint64(bound(slots, 2, 4)));

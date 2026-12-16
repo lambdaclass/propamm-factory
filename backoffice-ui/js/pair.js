@@ -41,6 +41,15 @@ const SOURCE_FIELDS = [
       "fraction of the price; needs two venues or more. Blank is the default: 20 times the " +
       "half-spread being published, and no less than 0.0005",
   ],
+  [
+    "retail_delta",
+    "0.0002",
+    "the half-spread retail flow pays in place of the spread everyone else pays, as a fraction " +
+      "of the price: a swap is retail when it comes through a Facilitator the PropAMM lists " +
+      "with an attestation signed by one of its retail signers. Never published above the " +
+      "spread itself. Blank is off: retail pays the same; needs a PropAMM that prices retail " +
+      "flow",
+  ],
 ];
 
 const MIN_SOURCES_HINT =

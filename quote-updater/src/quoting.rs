@@ -950,13 +950,14 @@ pub async fn run(
     let (stop_tx, stop_rx) = watch::channel(false);
     let (event_tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let identity = QuoteIdentity::new(live.pair.tokens, opts.target);
-    // The four fields the signing path (update_calldata, sign_update_tx) needs, narrowed
-    // so it does not have to be threaded the whole SendOpts.
+    // The fields the signing path (update_calldata, sign_update_tx) needs, narrowed so it
+    // does not have to be threaded the whole SendOpts.
     let params = UpdateParams {
         registry: opts.registry,
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
+        retail_delta: live.values.retail_delta(),
     };
     let requote = Duration::from_millis(opts.requote_ms.max(1));
     let names: Vec<String> = config.builders.iter().map(|b| b.name.clone()).collect();
@@ -3928,6 +3929,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -4161,6 +4163,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -4308,6 +4311,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -4549,6 +4553,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -4678,6 +4683,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -4851,6 +4857,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -5007,6 +5014,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
@@ -5133,6 +5141,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            retail_delta: None,
         };
         let opts = SendOpts {
             registry: params.registry,
