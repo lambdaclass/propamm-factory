@@ -2085,6 +2085,7 @@ mod tests {
                 target: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2164,6 +2165,7 @@ mod tests {
                 target: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2246,6 +2248,7 @@ mod tests {
                 target: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(

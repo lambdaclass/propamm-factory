@@ -51,8 +51,8 @@ or compute it beforehand with the factory's `computeAddress` (same arguments).
 So for a WETH/USDC pair on mainnet:
 
 ```bash
-cast send $FACTORY "createPropAMM(address,address,address[],(address,address,address)[])" \
-  $OWNER 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81 "[]" \
+cast send $FACTORY "createPropAMM(address,address[],(address,address,address)[])" \
+  $OWNER "[]" \
   "[(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,$VAULT)]" \
   --rpc-url $RPC_URL --private-key $DEPLOYER_KEY
 ```

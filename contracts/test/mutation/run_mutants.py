@@ -628,12 +628,18 @@ def verdict(returncode, statuses, baseline):
     # miss the mutant.
     if returncode == 0 and statuses == baseline:
         return "survived"
-    # A kill is forge's own exit for a failed test, failed by a test the baseline passed. A
-    # crash, a signal, or a failure in something the baseline never ran (a `setUp`) is not.
+    # A kill is forge's own exit for a failed test, failed by a test the baseline passed. Forge
+    # names a suite's `setUp` only when it fails, so a failed `setUp` of a suite the baseline
+    # passed counts as one of its tests. A crash, a signal, or a suite the baseline never ran
+    # is not a kill.
+    suites = {name.rsplit(" ", 1)[0] for name in baseline}
+    ran = lambda name, status: name in baseline or (
+        name.endswith(" setUp()") and name.rsplit(" ", 1)[0] in suites and status == "Failure"
+    )
     if (
         returncode == 1
         and statuses
-        and statuses.keys() <= baseline.keys()
+        and all(ran(name, status) for name, (status, _) in statuses.items())
         and any(status == "Failure" for status, _ in statuses.values())
         and all(status in ("Failure", "Success") for status, _ in statuses.values())
     ):

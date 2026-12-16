@@ -58,8 +58,8 @@ What to know:
   when the change took a builder out of its list) and reports the reload partial. A panic in any of them counts as that failure, not as the process's.
 - **The core still decides.** A pricer can refuse (`Refusal::new`, counted under the reason
   it declared), and the core withdraws anything unpublishable whatever a pricer returns: a
-  spread of a whole unit or more, a zero mid, or a mid the contract cannot store (over 216
-  bits), each counted under its own `reason`. Where a mid may be is the pair's
+  spread of a whole unit or more, a spread that does not fit the quote header's 64 bits, or
+  a zero mid, each counted under its own `reason`. Where a mid may be is the pair's
   `min_mid`/`max_mid` band, an absolute range in lane orientation that applies to every
   kind alike. On a pair with a market it judges the market's mid as well as yours, so the
   pair stops when the market leaves the band even if your mid does not; a kind with a bound

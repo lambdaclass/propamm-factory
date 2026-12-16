@@ -146,7 +146,7 @@ pub enum TargetKind {
 /// today that reverts or returns undecodable data, but a delegate whose fallback returns
 /// 32 zero bytes decodes cleanly as the zero address and would read as "lane is not a
 /// registered pair", refusing to start a run against a perfectly good config. That is reachable, not
-/// theoretical — the Makefile's `TARGET_ADDR` is anvil account 1, whose private key is
+/// theoretical — the e2e target (`TARGET` in `e2e/common.py`) is anvil account 1, whose private key is
 /// public, so anyone can re-delegate it at any time.
 pub fn classify_target(code: Option<&[u8]>) -> TargetKind {
     match code {
@@ -162,32 +162,53 @@ pub fn classify_target(code: Option<&[u8]>) -> TargetKind {
     }
 }
 
-/// The report-level warning a target's classification deserves, or `None` when the
-/// target-side checks can simply run.
+/// What a target's classification adds to the report, if anything.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TargetFinding {
+    /// The target is not a contract: updates are sent to it and it stores them, so it has
+    /// to be the PropAMM's own contract, and whatever answers `isUpdater` at an address that
+    /// is not one confirms nothing.
+    Failure(String),
+    /// Its code could not be read. That says nothing against the target, and a reload must
+    /// not be refused on a timeout: every pair's `isUpdater` still has to confirm its key
+    /// there.
+    Warning(String),
+}
+
+/// The finding a target's classification deserves, or `None` when it is a contract.
 ///
-/// Every kind except `Contract` skips those checks, and every skip has to say so. The
-/// three reasons are not interchangeable: `Unknown` means the RPC failed and the target may
-/// be a perfectly good PropAMM, `DelegatedEoa` means it has code that is not its own, and
-/// `Eoa` means there is no code at all — deliberate when a test run names a plain account
-/// as its target, but also what a mistyped or not-yet-deployed address looks like. Reporting nothing for `Eoa` left the one
-/// case an operator is most likely to hit by accident reading as a clean report.
-pub fn target_warning(target: Address, kind: TargetKind) -> Option<String> {
-    let skipped = "so the target-side checks (registered pair, vault balance) were skipped";
+/// The three reasons are not interchangeable: `Unknown` means the RPC failed and the target
+/// may be a perfectly good PropAMM, `DelegatedEoa` means it has code that is not its own,
+/// and `Eoa` means there is no code at all, which is what a mistyped or not-yet-deployed
+/// address looks like. Each skips the target-side checks and says so.
+pub fn target_finding(target: Address, kind: TargetKind) -> Option<TargetFinding> {
+    let skipped = "the target-side checks (registered pair, vault balance) were skipped";
     match kind {
         TargetKind::Contract => None,
-        TargetKind::Unknown => Some(format!(
-            "could not read code at target {target:#x}, {skipped} because the RPC failed, not \
-             because the target is not a contract"
-        )),
-        TargetKind::DelegatedEoa => Some(format!(
+        TargetKind::Unknown => Some(TargetFinding::Warning(format!(
+            "could not read code at target {target:#x}, so {skipped} because the RPC failed, \
+             not because the target is not a contract"
+        ))),
+        TargetKind::DelegatedEoa => Some(TargetFinding::Failure(format!(
             "target {target:#x} is an EIP-7702 delegated EOA — its code is the 23-byte \
-             0xef0100 designator, not contract code — {skipped}; whatever it delegates to \
+             0xef0100 designator, not contract code — and {skipped}; whatever it delegates to \
              can change without notice and is not this PropAMM"
-        )),
-        TargetKind::Eoa => Some(format!(
-            "target {target:#x} has no code, {skipped}; updates are sent to the target, so \
+        ))),
+        TargetKind::Eoa => Some(TargetFinding::Failure(format!(
+            "target {target:#x} has no code and {skipped}; updates are sent to the target, so \
              this is a mistyped or not-yet-deployed PropAMM address"
-        )),
+        ))),
+    }
+}
+
+/// What `isUpdater` answered, if it is a clean ABI bool: one word, zero or one. A decoder
+/// that reads any nonzero word as true would take whatever another contract returns there.
+fn clean_bool(ret: Option<&[u8]>) -> Option<bool> {
+    let ret: &[u8; 32] = ret?.try_into().ok()?;
+    match (ret[..31].iter().all(|byte| *byte == 0), ret[31]) {
+        (true, 0) => Some(false),
+        (true, 1) => Some(true),
+        _ => None,
     }
 }
 
@@ -446,25 +467,29 @@ pub struct Report {
     pub base_fee: Option<U256>,
     /// Warnings about the report as a whole rather than one pair.
     pub warnings: Vec<String>,
+    /// Failures of the report as a whole rather than one pair: they fail it with no pair.
+    pub failures: Vec<String>,
     pub rows: Vec<Row>,
 }
 
 impl Report {
     /// Warnings do not fail the check; only failures do.
     pub fn ok(&self) -> bool {
-        self.rows.iter().all(|row| row.failures.is_empty())
+        self.failures.is_empty() && self.rows.iter().all(|row| row.failures.is_empty())
     }
 
-    /// Every failure, one line each, named by its pair: what a refused reload tells the
-    /// operator, so the reason is on the page rather than in a report only `--check` prints.
+    /// Every failure, one line each, named by its pair (or `target`): what a refused reload
+    /// tells the operator, so the reason is on the page rather than in a report only
+    /// `--check` prints.
     pub fn failure_lines(&self) -> Vec<String> {
-        self.rows
+        self.failures
             .iter()
-            .flat_map(|row| {
+            .map(|failure| format!("target: {failure}"))
+            .chain(self.rows.iter().flat_map(|row| {
                 row.failures
                     .iter()
                     .map(move |failure| format!("{}: {failure}", row.label))
-            })
+            }))
             .collect()
     }
 
@@ -477,6 +502,9 @@ impl Report {
             self.base_fee
                 .map_or_else(|| "unknown".to_owned(), |fee| format!("{fee} wei"))
         );
+        for failure in &self.failures {
+            let _ = writeln!(out, "FAIL: {failure}");
+        }
         for warning in &self.warnings {
             let _ = writeln!(out, "warn: {warning}");
         }
@@ -828,16 +856,20 @@ pub async fn build_report(
         );
     }
 
-    // Updates go to the target, so it must be a PropAMM; a target that is not fails every
-    // pair's `isUpdater` check below. The pair checks are skipped for one with no contract
-    // code, and why is reported, so "not a contract" is never confused with "the RPC failed"
-    // or with the EIP-7702 case, where the target has code and still is not a contract; see
-    // `target_warning`.
+    // Updates go to the target, so it must be a contract: one that is not fails the report,
+    // with no pair needed, and its pair checks are skipped. Why is reported, so "not a
+    // contract" is never confused with "the RPC failed" or with the EIP-7702 case, where the
+    // target has code and still is not a contract; see `target_finding`.
     let target_code =
         crate::bounded(client.get_code(config.target, BlockIdentifier::Tag(BlockTag::Latest)))
             .await;
     let target_kind = classify_target(target_code.as_deref().ok());
-    warnings.extend(target_warning(config.target, target_kind));
+    let mut failures = Vec::new();
+    match target_finding(config.target, target_kind) {
+        Some(TargetFinding::Failure(failure)) => failures.push(failure),
+        Some(TargetFinding::Warning(warning)) => warnings.push(warning),
+        None => {}
+    }
     let target_has_code = target_kind == TargetKind::Contract;
 
     // `symbol()` is read per pair, and pairs share tokens — all three in the example config
@@ -902,17 +934,16 @@ pub async fn build_report(
                 // reads, so paying their latency one after the other is pure waste on a
                 // remote endpoint.
                 //
-                // A decode failure is as good as a call failure: whatever answered did not
-                // return a clean bool, so it did not confirm authorization. Kept distinct
-                // from a confirmed "no" — see `authorization_failure`.
+                // An answer that is not a clean bool is as good as a call failure: whatever
+                // answered did not confirm authorization. Kept distinct from a confirmed
+                // "no" — see `authorization_failure`.
                 let (answer, balance) = tokio::join!(
                     call_view(client, config.target, calldata, None, None),
                     crate::bounded(
                         client.get_balance(updater, BlockIdentifier::Tag(BlockTag::Latest))
                     ),
                 );
-                row.authorized = decode_one("r(bool)", answer.ok().as_deref())
-                    .map(|value| value == Value::Bool(true));
+                row.authorized = clean_bool(answer.ok().as_deref());
                 row.failures.extend(authorization_failure(
                     config.target,
                     updater,
@@ -998,6 +1029,7 @@ pub async fn build_report(
         target: config.target,
         base_fee,
         warnings,
+        failures,
         rows,
     })
 }
@@ -1438,28 +1470,36 @@ mod tests {
         );
     }
 
-    /// Every kind but `Contract` skips the target-side checks, and every skip must say so
-    /// — `Eoa` included, which is both the deliberate shape of a test run targeting a plain
-    /// account and what a mistyped or not-yet-deployed PropAMM address looks like. Reporting nothing for it
-    /// left a report with two un-run checks looking identical to a clean one.
+    /// A target that is not a contract fails the report and one whose code could not be read
+    /// warns; each skips the target-side checks and says which it is: a codeless address, a
+    /// delegated EOA, and an RPC that failed are different remedies.
     #[test]
     fn every_target_that_skips_the_chain_checks_says_why() {
         let target = Address::from_low_u64_be(0xbeef);
-        assert_eq!(target_warning(target, TargetKind::Contract), None);
+        assert_eq!(target_finding(target, TargetKind::Contract), None);
 
-        let eoa = target_warning(target, TargetKind::Eoa).expect("a codeless target must warn");
+        let Some(TargetFinding::Failure(eoa)) = target_finding(target, TargetKind::Eoa) else {
+            panic!("a codeless target must fail");
+        };
         assert!(eoa.contains("no code"), "unexpected wording: {eoa}");
 
         // The three reasons must stay distinguishable: same skip, different causes, and
         // only one of them ("the RPC failed") leaves the target possibly fine.
-        let unknown = target_warning(target, TargetKind::Unknown).expect("must warn");
-        let delegated = target_warning(target, TargetKind::DelegatedEoa).expect("must warn");
+        let Some(TargetFinding::Warning(unknown)) = target_finding(target, TargetKind::Unknown)
+        else {
+            panic!("an unread target must warn");
+        };
+        let Some(TargetFinding::Failure(delegated)) =
+            target_finding(target, TargetKind::DelegatedEoa)
+        else {
+            panic!("a delegated EOA must fail");
+        };
         assert!(unknown.contains("RPC failed"));
         assert!(delegated.contains("7702"));
-        for warning in [&eoa, &unknown, &delegated] {
+        for failure in [&eoa, &unknown, &delegated] {
             assert!(
-                warning.contains("skipped") && warning.contains(&format!("{target:#x}")),
-                "every warning must name the skip and the target: {warning}"
+                failure.contains("skipped") && failure.contains(&format!("{target:#x}")),
+                "every failure must name the skip and the target: {failure}"
             );
         }
         assert_ne!(eoa, unknown);
@@ -1701,6 +1741,118 @@ mod tests {
         assert!(failures[0].contains("registry-era"), "{}", failures[0]);
     }
 
+    /// A config with one pair, the shape the preflight tests below build a report for.
+    fn one_pair_config(allow_no_pairs: bool) -> Config {
+        let pairs = if allow_no_pairs {
+            "pairs = []\n".to_owned()
+        } else {
+            "[[pairs]]\n\
+             tokens  = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+             \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+             key_env = \"UPDATER_KEY_USDC_USDT\"\n\
+             pricing = { kind = \"fixed\", mid = \"1.0001\", delta = \"0.0002\" }\n\
+             [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n"
+                .to_owned()
+        };
+        crate::config::parse_config_with(
+            &format!("target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n{pairs}"),
+            18,
+            allow_no_pairs,
+        )
+        .unwrap()
+    }
+
+    async fn report_against(rpc: &crate::rpc_mock::MockRpc, config: &Config) -> Report {
+        rpc.set_vault(Address::from_slice(&[0x99; 20]));
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        build_report(&client, config, lookup, &crate::kinds::Kinds::shipped())
+            .await
+            .unwrap()
+    }
+
+    /// Updates go to the target, so a target that is not a contract fails the report, even
+    /// when whatever answers there says yes to `isUpdater`, and even with no pair to check.
+    #[tokio::test]
+    async fn a_target_that_is_not_a_contract_fails_the_report() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let delegated = format!("0xef0100{}", "11".repeat(20));
+        for config in [one_pair_config(false), one_pair_config(true)] {
+            assert!(
+                report_against(&rpc, &config).await.ok(),
+                "a contract target passes"
+            );
+            for code in ["0x", delegated.as_str()] {
+                rpc.set_code(code);
+                let report = report_against(&rpc, &config).await;
+                assert!(
+                    !report.ok(),
+                    "code {code} passed with {} pairs",
+                    config.pairs.len()
+                );
+                let lines = report.failure_lines();
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains(&format!("{:#x}", config.target))),
+                    "the failure names the target: {lines:?}"
+                );
+            }
+            // Code that could not be read is the RPC's, and only warns: the pair's isUpdater
+            // still has to confirm the key at the target.
+            rpc.set_failing("eth_getCode", true);
+            let report = report_against(&rpc, &config).await;
+            assert!(report.ok(), "{:?}", report.failure_lines());
+            assert!(
+                report.warnings.iter().any(|w| w.contains("RPC failed")),
+                "{:?}",
+                report.warnings
+            );
+            rpc.set_failing("eth_getCode", false);
+            rpc.set_code("0x6001600052");
+        }
+    }
+
+    /// `isUpdater` confirms an updater only with a clean ABI bool: exactly one word, zero or
+    /// one. Anything else answering there is not a PropAMM, whatever its first word holds.
+    #[tokio::test]
+    async fn only_a_clean_bool_from_is_updater_confirms_the_key() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let config = one_pair_config(false);
+        let word = |last: u8| {
+            let mut w = vec![0u8; 32];
+            w[31] = last;
+            w
+        };
+        for (ret, authorized) in [
+            (word(1), Some(true)),
+            (word(0), Some(false)),
+            (word(2), None),
+            ([word(0x20), word(1)].concat(), None),
+            ([word(1), word(1)].concat(), None),
+            (word(1)[..31].to_vec(), None),
+            (Vec::new(), None),
+        ] {
+            rpc.set_is_updater(ret.clone());
+            let report = report_against(&rpc, &config).await;
+            assert_eq!(
+                report.rows[0].authorized,
+                authorized,
+                "{}",
+                hex::encode(&ret)
+            );
+            assert_eq!(
+                report.ok(),
+                authorized == Some(true),
+                "{}",
+                hex::encode(&ret)
+            );
+        }
+    }
+
     /// The three things asking a token for its symbol can come to, against a node: a
     /// symbol, a token that has none (it reverts), and a node that does not answer.
     #[tokio::test]
@@ -1776,7 +1928,7 @@ mod tests {
     /// currently delegates to.
     #[test]
     fn a_delegated_eoa_is_not_mistaken_for_a_contract() {
-        // The real code at the Makefile's TARGET_ADDR (anvil account 1) on mainnet, read
+        // The real code at the e2e target (anvil account 1) on mainnet, read
         // with `cast code 0x70997970C51812dc3A010C7d01b50e0d17dc79C8`. 0xef0100 followed
         // by the 20-byte delegate address.
         let delegated =
@@ -1887,6 +2039,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows,
         };
         assert!(!report.ok(), "a duplicate signer must fail --check");
@@ -1922,6 +2075,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![
                 row("WETH/USDC", Some(true), Some(4_100)),
                 row("WBTC/USDC", Some(true), Some(3_880)),
@@ -1949,6 +2103,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![unset],
         };
         let text = report.render();
@@ -2154,6 +2309,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(base_fee),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![row],
         };
         let text = report.render();
@@ -2228,6 +2384,7 @@ mod tests {
             target: Address::zero(),
             base_fee: None,
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![good, bad],
         };
         assert!(!report.ok());
@@ -2293,6 +2450,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![
                 row("WETH/USDC", Some(true), Some(4_100)),
                 row("WBTC/USDC", Some(true), Some(3_880)),
@@ -2326,6 +2484,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![with_vault, without],
         };
         let text = report.render();
@@ -2357,6 +2516,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![unauthorized, unfunded, unset],
         };
         assert!(!report.ok(), "a report with failures must not be ok");
@@ -2377,6 +2537,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_000_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![warned],
         };
         assert!(report.ok(), "warnings must not fail the check");
@@ -2391,6 +2552,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: None,
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), None)],
         };
         let text = report.render();
@@ -2409,6 +2571,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::zero()),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), Some(u64::MAX))],
         };
         assert!(report.render().contains("unlimited"));
@@ -2420,6 +2583,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: Some(U256::from(1_500_000_000u64)),
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), Some(4_100))],
         };
         assert!(readable.render().contains("base fee  1500000000 wei"));
@@ -2439,6 +2603,7 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: None,
             warnings: Vec::new(),
+            failures: Vec::new(),
             rows: vec![
                 row("WETH/USDC", Some(true), None),
                 row("USDC/USDT", Some(true), None),
@@ -2470,9 +2635,24 @@ mod tests {
             target: Address::from_low_u64_be(0x1234),
             base_fee: None,
             warnings: vec!["could not read the base fee".to_owned()],
+            failures: Vec::new(),
             rows: vec![row("WETH/USDC", Some(true), None)],
         };
         assert!(report.render().contains("could not read the base fee"));
         assert!(report.ok(), "warnings must not fail the check");
+
+        // A failure of the report as a whole fails it with no pair at all, and is printed
+        // and listed under the target.
+        let failed = Report {
+            failures: vec!["target 0x1234 has no code".to_owned()],
+            rows: Vec::new(),
+            ..report
+        };
+        assert!(!failed.ok());
+        assert!(failed.render().contains("FAIL: target 0x1234 has no code"));
+        assert_eq!(
+            failed.failure_lines(),
+            ["target: target 0x1234 has no code"]
+        );
     }
 }

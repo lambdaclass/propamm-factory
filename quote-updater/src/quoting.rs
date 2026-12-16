@@ -56,6 +56,11 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// actually guarantees the withdraw — so it is short enough not to delay the halt.
 const HALT_REPORT_GRACE: Duration = Duration::from_millis(500);
 
+/// The most prices one block's read-back remembers as this pair's own: one per price move,
+/// so a few hundred at the fastest a liquid pair requotes through a block, and this many
+/// only when no block comes for a long while.
+const MAX_SIGNED_PER_BLOCK: usize = 4096;
+
 /// How long an update may go unanswered before its connection is judged dead and
 /// redialed, whatever the socket says. Measured on the oldest unanswered update.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1337,10 +1342,10 @@ async fn drive(
         let mut summary = carried.carry_over(target_block);
         gate.begin_block();
         let mut halted = false;
-        // Every (delta, mid) signed for this block: a builder may include any of them, and
-        // the read-back after the block tells a price that is one of these from one that
-        // another key wrote (see `verify_landed`). One entry per price move, so a few
-        // hundred at the fastest a liquid pair requotes, dropped with the block.
+        // Every (delta, mid) signed for this block, under any stamp: a builder may include
+        // any of them, and the read-back after the block tells a price that is one of these
+        // from one that another key wrote (see `verify_landed`). Dropped with the block, and
+        // bounded by `MAX_SIGNED_PER_BLOCK`.
         let mut signed: HashSet<(U256, U256)> = HashSet::new();
         // The id of the last quote signed for this block, for the summary line.
         let mut block_quote_id: Option<u64> = None;
@@ -1427,6 +1432,13 @@ async fn drive(
                     {
                         Ok(raw_tx) => {
                             gate.published(quote);
+                            // With no block coming at all (an RPC outage, a halted chain)
+                            // the set would take every price move for as long as that
+                            // lasted. Past the bound, the key's nonce attributes an older
+                            // price instead (see `verify_landed`).
+                            if signed.len() >= MAX_SIGNED_PER_BLOCK {
+                                signed.clear();
+                            }
                             signed.insert(quote);
                             block_quote_id = quote_id;
                             // Set only here, after a successful sign and send: a failed
@@ -1544,12 +1556,9 @@ async fn drive(
                             stamp.ts, restamped.ts
                         );
                         stamp = restamped;
-                        // What was signed under the old stamp can no longer land, and the
-                        // read-back only ever matches the stamp in force, so those prices
-                        // are done with. This is also what bounds the set: with no block
-                        // coming at all (an RPC outage, a halted chain) it would otherwise
-                        // take every price move for as long as that lasted.
-                        signed.clear();
+                        // `signed` is kept: the block is the same, and a head that only
+                        // arrived late can still carry a price signed under the old stamp,
+                        // which the read-back matches by block, not by stamp.
                         // Forces a re-sign at the top of the loop. A withdrawn quote stays
                         // withdrawn: there is nothing to re-stamp until the price is usable.
                         gate.resign();
@@ -2207,8 +2216,8 @@ mod tests {
         spawn_pair_opts(rpc, builders, values, subscribe, false)
     }
 
-    /// `spawn_pair_with`, and whether every update carries its signing instant as a third
-    /// slot.
+    /// `spawn_pair_with`, and whether every update carries its signing instant in its
+    /// `meta`.
     fn spawn_pair_opts(
         rpc: &MockRpc,
         builders: &[&mock::Mock],

@@ -122,12 +122,14 @@ pub(crate) async fn verify_landed(
     let Ok(ret) = call else {
         return Landing::Unknown;
     };
-    let landing = match decode_latest_quote(&ret) {
-        Some((header, ext)) => landing_of(block, header, &ext, signed),
-        None => Landing::Unknown,
+    let Some((header, ext)) = decode_latest_quote(&ret) else {
+        return Landing::Unknown;
     };
-    if landing != Landing::Foreign {
-        return landing;
+    match held_at(block, header, &ext, signed) {
+        Held::Missed => return Landing::Missed,
+        Held::Signed => return Landing::Landed,
+        Held::Unsignable => return Landing::Foreign,
+        Held::Unsigned => {}
     }
     // At the block, like the lane: a nonce read at `latest` or `pending` could come from a
     // node that has not seen the block yet, and would say the key landed nothing.
@@ -145,10 +147,11 @@ pub(crate) async fn verify_landed(
 /// stamped for (`None` when that could not be read) and the nonce this process signed the
 /// block's updates with.
 ///
-/// Past it, the key landed a transaction by this block, so the update in the lane is the
-/// key's own: counted as a landing, which it is. Not past it, the key landed nothing, and
-/// something else wrote the lane. One case this cannot tell apart: this key's update and
-/// another key's both landing in the one block, the other's last. That reads as a landing.
+/// Past it, the key landed a transaction by this block, and the price is counted as the
+/// key's own landing. That is a reading, not a proof: the transaction may have reverted, or
+/// been another of the key's, and another key's update may have landed after this key's in
+/// the same block; each reads as a landing. Not past it, the key landed nothing, and
+/// something else wrote the lane.
 fn attribution(nonce_at_block: Option<u64>, signed_with: u64) -> Landing {
     match nonce_at_block {
         Some(nonce) if nonce > signed_with => Landing::Landed,
@@ -173,20 +176,32 @@ pub(crate) fn unquoted(landing: Landing) -> Landing {
     }
 }
 
-/// What the pair's quote read back at `block` says.
-///
-/// A header for another block (an unwritten one is block zero) is the ordinary block with no
-/// swap. A pair re-signs whenever its price moves, so the builder may have included any of
-/// the versions quoted during the block, and every one of them is a correct landing. A quote
-/// for the block that is none of them is not this pair's, and neither is one in a shape this
-/// updater never signs.
-fn landing_of(block: u64, header: U256, ext: &[U256], signed: &HashSet<(U256, U256)>) -> Landing {
+/// What the pair's quote read back at `block` holds, before the key's nonce is asked.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// A header for another block (an unwritten one is block zero): the ordinary block with
+    /// no swap.
+    Missed,
+    /// A price this pair signed for the block. A pair re-signs whenever its price moves, so
+    /// the builder may have included any of the versions quoted during the block, and every
+    /// one of them is a correct landing.
+    Signed,
+    /// A price for the block this pair did not sign, in a shape it signs: the key's nonce
+    /// says whose it is ([`attribution`]).
+    Unsigned,
+    /// A quote for the block in a shape this updater never signs: another writer's, whatever
+    /// the key's nonce says.
+    Unsignable,
+}
+
+fn held_at(block: u64, header: U256, ext: &[U256], signed: &HashSet<(U256, U256)>) -> Held {
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
-        return Landing::Missed;
+        return Held::Missed;
     }
     match crate::update::decode_quote(header, ext) {
-        Some((_, delta, mid)) if signed.contains(&(delta, mid)) => Landing::Landed,
-        _ => Landing::Foreign,
+        Some((_, delta, mid)) if signed.contains(&(delta, mid)) => Held::Signed,
+        Some(_) => Held::Unsigned,
+        None => Held::Unsignable,
     }
 }
 
@@ -354,50 +369,35 @@ mod tests {
         let stored = |block: u64, delta: u64, mid: u64| {
             crate::update::encode_quote(block, U256::from(delta), U256::from(mid)).unwrap()
         };
-        let landing = |q: crate::update::EncodedQuote, signed: &HashSet<(U256, U256)>| {
-            landing_of(BLOCK, q.header, &q.ext, signed)
+        let held = |q: crate::update::EncodedQuote, signed: &HashSet<(U256, U256)>| {
+            held_at(BLOCK, q.header, &q.ext, signed)
         };
         // Two versions signed during the block: the price moved once.
         let signed: HashSet<(U256, U256)> = [quote(5, 4_000), quote(5, 4_001)].into();
 
-        assert_eq!(landing(stored(BLOCK, 5, 4_000), &signed), Landing::Landed);
-        assert_eq!(landing(stored(BLOCK, 5, 4_001), &signed), Landing::Landed);
+        assert_eq!(held(stored(BLOCK, 5, 4_000), &signed), Held::Signed);
+        assert_eq!(held(stored(BLOCK, 5, 4_001), &signed), Held::Signed);
         // A wide mid is read from `ext`.
         let wide = U256::from(u128::MAX) + 1;
         let wide_signed: HashSet<(U256, U256)> = [(U256::from(5), wide)].into();
         let q = crate::update::encode_quote(BLOCK, U256::from(5), wide).unwrap();
-        assert_eq!(
-            landing_of(BLOCK, q.header, &q.ext, &wide_signed),
-            Landing::Landed
-        );
+        assert_eq!(held_at(BLOCK, q.header, &q.ext, &wide_signed), Held::Signed);
 
-        // Another key's price for this block: the mid, the spread, or both.
-        assert_eq!(
-            landing(stored(BLOCK, 5, 400_000), &signed),
-            Landing::Foreign
-        );
-        assert_eq!(landing(stored(BLOCK, 0, 4_000), &signed), Landing::Foreign);
+        // Another price for this block: the mid, the spread, or both.
+        assert_eq!(held(stored(BLOCK, 5, 400_000), &signed), Held::Unsigned);
+        assert_eq!(held(stored(BLOCK, 0, 4_000), &signed), Held::Unsigned);
         // A quote for the block in a shape this pair never signs: a stray `ext` word.
         let q = stored(BLOCK, 5, 4_000);
         assert_eq!(
-            landing_of(BLOCK, q.header, &[U256::one()], &signed),
-            Landing::Foreign
+            held_at(BLOCK, q.header, &[U256::one()], &signed),
+            Held::Unsignable
         );
 
         // A quote for another block is the ordinary block with no swap, whatever it holds,
         // and so is a pair never quoted at all.
-        assert_eq!(
-            landing(stored(BLOCK - 1, 5, 400_000), &signed),
-            Landing::Missed
-        );
-        assert_eq!(
-            landing(stored(BLOCK - 1, 5, 4_000), &signed),
-            Landing::Missed
-        );
-        assert_eq!(
-            landing_of(BLOCK, U256::zero(), &[], &signed),
-            Landing::Missed
-        );
+        assert_eq!(held(stored(BLOCK - 1, 5, 400_000), &signed), Held::Missed);
+        assert_eq!(held(stored(BLOCK - 1, 5, 4_000), &signed), Held::Missed);
+        assert_eq!(held_at(BLOCK, U256::zero(), &[], &signed), Held::Missed);
     }
 
     /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own
@@ -448,11 +448,40 @@ mod tests {
         assert_eq!(read().await, Landing::Missed);
 
         let other = update::encode_quote(101, delta, U256::exp10(19)).unwrap();
-        rpc.set_latest_quote(other.header, other.ext);
+        rpc.set_latest_quote(other.header, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
+
+        // Read at the block itself, never at `latest`, where a later block's update answers.
+        assert!(
+            rpc.latest_quote_blocks()
+                .iter()
+                .all(|block| *block == serde_json::json!("0x65")),
+            "{:?}",
+            rpc.latest_quote_blocks()
+        );
+
+        // The key landed a transaction by the block: a price in a shape it signs is credited
+        // to it, but one in a shape this updater never signs is another writer's whatever
+        // the nonce says.
+        rpc.set_nonce(1);
+        assert_eq!(read().await, Landing::Landed);
+        let unsignable = U256::from(3) << 200 ^ other.header;
+        assert_eq!(update::decode_quote(unsignable, &other.ext), None);
+        rpc.set_latest_quote(unsignable, other.ext.clone());
+        assert_eq!(read().await, Landing::Foreign);
+        rpc.set_nonce(0);
 
         rpc.set_failing("eth_call", true);
         assert_eq!(read().await, Landing::Unknown);
+    }
+
+    /// `latestQuote(uint256)`'s selector, as `cast sig 'latestQuote(uint256)'` prints it, and
+    /// the lane as its one argument.
+    #[test]
+    fn the_read_back_calls_latest_quote_with_the_lane() {
+        let calldata = latest_quote_calldata(U256::from(7)).unwrap();
+        assert_eq!(hex::encode(&calldata[..4]), "0b7e0b05");
+        assert_eq!(calldata[4..], U256::from(7).to_big_endian());
     }
 
     /// `latestQuote`'s return decodes to its header and `ext`, and anything else is no answer.

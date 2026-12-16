@@ -4,6 +4,7 @@
 //! the config that only make sense in the other mode).
 
 use std::{
+    ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
@@ -582,20 +583,14 @@ fn parse_price_decimals(s: &str) -> Result<u32, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// The removed variables that are still set to something non-empty.
-pub(crate) fn removed_vars_present() -> Vec<&'static str> {
-    REMOVED_VARS
-        .iter()
-        .copied()
-        .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        .collect()
-}
-
-/// Why a leftover `REGISTRY` is refused, if one is set and not empty.
-pub(crate) fn removed_registry_error() -> Option<String> {
-    std::env::var_os(REMOVED_REGISTRY_VAR)
-        .is_some_and(|value| !value.is_empty())
-        .then(registry_error)
+/// Refuses a variable an earlier release read and this one does not, if it is set to
+/// something non-empty in `var` (the process environment, at startup).
+pub(crate) fn refuse_removed_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    let removed: Vec<&str> = REMOVED_VARS.into_iter().filter(|name| set(name)).collect();
+    ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+    ensure!(!set(REMOVED_REGISTRY_VAR), "{}", registry_error());
+    Ok(())
 }
 
 fn registry_error() -> String {
@@ -609,7 +604,7 @@ fn registry_error() -> String {
 /// Why a leftover variable is refused rather than ignored. A removed clap argument means
 /// the variable is silently inert, and someone whose service starts and quotes with an
 /// API key that is no longer read has no way to find out.
-pub(crate) fn removed_vars_error(present: &[&str]) -> String {
+fn removed_vars_error(present: &[&str]) -> String {
     format!(
         "{} still set, but no longer read: the endpoint and key now live in the config \
          file as a [[builder]] entry (see config.example.toml). Move them there and unset \
@@ -1061,9 +1056,24 @@ mod tests {
             panic!("--registry still parses");
         };
         assert_eq!(flag.kind(), clap::error::ErrorKind::UnknownArgument);
-        let message = registry_error();
+        fn env(vars: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+            move |name| {
+                vars.iter()
+                    .find(|(set, _)| *set == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        }
+        refuse_removed_vars(env(&[])).expect("nothing left over");
+        refuse_removed_vars(env(&[("REGISTRY", "")])).expect("an empty one is unset");
+        let message = refuse_removed_vars(env(&[("REGISTRY", "0xda7a")]))
+            .unwrap_err()
+            .to_string();
         assert!(message.starts_with("REGISTRY is still set"), "{message}");
         assert!(message.contains("`target`"), "{message}");
+        let message = refuse_removed_vars(env(&[("TITAN_API_KEY", "k")]))
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("TITAN_API_KEY still set"), "{message}");
     }
 
     /// The scale is not a choice: PropAMM reads 1e18, and a flag naming anything else used

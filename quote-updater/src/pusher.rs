@@ -13,8 +13,7 @@ use crate::{
     RUNWAY_CHECK_BLOCKS, backoffice,
     cli::{
         Args, Mode, apply_file_settings, refuse_backoffice_in_node_mode,
-        refuse_breakers_in_node_mode, removed_registry_error, removed_vars_error,
-        removed_vars_present, should_serve_metrics, validate_mode,
+        refuse_breakers_in_node_mode, refuse_removed_vars, should_serve_metrics, validate_mode,
     },
     config, exporter, head, metrics,
     node::push_update,
@@ -161,11 +160,7 @@ async fn run_inner(
     let mut tasks = Tasks::default();
     // Refused before anything connects: a leftover key is a live credential, and the run
     // it would have authenticated must not start.
-    let removed = removed_vars_present();
-    ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
-    if let Some(error) = removed_registry_error() {
-        eyre::bail!(error);
-    }
+    refuse_removed_vars(|name| std::env::var_os(name))?;
 
     // The one time the config is read from the file. From here on the run's configuration is
     // the shared config built from it, which the backoffice API and an `UpdaterHandle`
@@ -295,7 +290,7 @@ async fn run_inner(
     // local, cheap and deterministic, while the RPC calls below are slow and can fail
     // transiently. Behind them this error would be unreachable by the only person it is
     // written for — whoever has no builders configured would first have to get an RPC up,
-    // the registry deployed and the updaters authorized to be told so.
+    // the PropAMM deployed and the updaters authorized to be told so.
     // With a backoffice an empty config is a fresh server about to be configured through
     // its API. Without one it is the mistake it has always been.
     let backoffice_bound = backoffice_addr.is_some();

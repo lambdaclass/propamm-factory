@@ -105,7 +105,7 @@ VAULT_ADDRESS ?= 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
 TRADER_ADDR := 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
 TRADER_KEY = $(call anvil_key,2)
 
-# What updates publish, in human units: PropAMM reads slots = [delta, mid] with mid the
+# What updates publish, in human units: PropAMM reads a header's delta and mid, with mid the
 # pair price at 1e18 (PRICE_SCALE) and delta the spread fraction discounted off it at
 # 1e18 (SPREAD_SCALE; 0.0005 = 5 basis points). PRICE and DELTA are plain decimals here;
 # recipes scale them with cast to-wei. amountOut ≈ amountIn * PRICE before the spread.

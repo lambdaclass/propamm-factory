@@ -17,14 +17,14 @@ def result(status, runs=None):
     return {"status": status, "kind": {"Fuzz": {"runs": runs}} if runs is not None else {"Unit": {"gas": 1}}}
 
 
-def report(results):
-    return json.dumps({"S": {"test_results": results}})
+def report(results, suite="S"):
+    return json.dumps({suite: {"test_results": results}})
 
 
 class Verdicts(unittest.TestCase):
-    def verdict(self, returncode, results):
+    def verdict(self, returncode, results, suite="S"):
         def forge(args, cwd):
-            out = "" if args[0] == "build" or results is None else report(results)
+            out = "" if args[0] == "build" or results is None else report(results, suite)
             return types.SimpleNamespace(returncode=0 if args[0] == "build" else returncode, stdout=out, stderr="")
 
         run_mutants.forge = forge
@@ -45,7 +45,10 @@ class Verdicts(unittest.TestCase):
     def test_kills_only_on_a_baseline_test_failing(self):
         self.assertEqual(self.verdict(1, {"a": result("Failure")}), "killed")
         self.assertEqual(self.verdict(1, {"a": result("Success"), "b": result("Failure", 3)}), "killed")
-        self.assertEqual(self.verdict(1, {"setUp()": result("Failure")}), "error")
+        self.assertEqual(self.verdict(1, {"setUp()": result("Failure")}), "killed")
+        self.assertEqual(self.verdict(1, {"setUp()": result("Failure")}, suite="T"), "error")
+        self.assertEqual(self.verdict(1, {"a": result("Failure"), "setUp()": result("Success")}), "error")
+        self.assertEqual(self.verdict(1, {"setUp()": result("Skipped")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Failure"), "c": result("Success")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Failure"), "b": result("Skipped")}), "error")
         self.assertEqual(self.verdict(-9, {"a": result("Failure")}), "error")

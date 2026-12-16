@@ -505,8 +505,8 @@ single-band charge above.
 With two deltas we would send `[δ_ask, δ_bid, mid]`, three numbers, and the contract would
 need new code to pick δ_ask or δ_bid depending on trade direction. With the shift we send
 `[delta, mid']` where `delta = spread/2` and `mid' = mid − skew`: the same two numbers, in the
-same slots, the updater sends today, so the contract code that reads `slots[0]` as the spread
-and `slots[1]` as the mid and charges `mid ± delta` works unchanged. Stable pairs send
+same header fields, the updater sends today, so the contract code that reads the header's
+`delta` as the spread and its `mid` as the mid and charges `mid ± delta` works unchanged. Stable pairs send
 `[delta, mid]` exactly as now (σ = 0 means skew = 0, so `mid' = mid`), volatile pairs send
 `[spread/2, mid − skew]`, and the contract cannot tell the difference and does not need to.
 
@@ -1425,18 +1425,22 @@ These series are worth watching ahead of everything else the registry exposes:
   is normal: a builder includes the update only when a swap hits the lane in that block.
   What this counts is blocks where the read-back itself failed, so the updater cannot tell;
   the `PusherLandingUnverified` alert in `deploy/alerts/` pages on it.
-- `quote_updater_landings_total{result="foreign"}` — the same read-back found a price
-  stamped for the block that this updater did not sign, in a block where the pair's own key
-  landed nothing. PropAMM authorizes an updater key for every one of its pairs, not for one,
+- `quote_updater_landings_total{result="foreign"}` — the same read-back found a quote
+  for the block that this updater did not sign, in a block where the pair's own key landed
+  nothing, or in a shape this updater never signs. PropAMM authorizes an updater key for every one of its pairs, not for one,
   so another pair's key can write this pair's quote, and a stored quote carries nothing but
   its block number to say whose it is. The read-back therefore compares
   the price itself against every version the updater signed for the block, and for a price
   that is none of them asks whether the pair's key landed a transaction in that block: if it
-  did, the update is the pair's own (signed before a restart or a reload, or by a second
-  updater running with the same key) and counts as `landed`. The lane is read back on blocks
-  the pair was not quoting for as well. Any count above zero means another key priced this
-  lane: `PusherForeignLaneWrite` pages on the first one, and the log names the block. One
-  case it cannot see: this pair's update and another key's both landing in the same block.
+  did, the update is counted as the pair's own (signed before a restart or a reload, or by a
+  second updater running with the same key) and as `landed`. That is a reading, not a proof:
+  a reverted transaction of the key's, or another of its transactions, moves the nonce too;
+  another key writing a price this updater signed reads as this pair's; and this pair's
+  update landing before another key's in the same block reads as a landing. A successful
+  receipt for a transaction the updater signed for the block settles it. The lane is read
+  back on blocks the pair was not quoting for as well. Any count above zero means another key
+  priced this lane: `PusherForeignLaneWrite` pages on the first one, and the log names the
+  block.
 - the gap between `quote_updater_feed_mid` and `quote_updater_published_mid` — that gap *is*
   withdrawn time. A stale price, an out-of-band print or a tripped breaker withdraws the
   published quote while the feed keeps moving underneath it, and watching the two series
