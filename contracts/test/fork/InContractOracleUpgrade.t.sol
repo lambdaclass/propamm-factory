@@ -105,7 +105,8 @@ contract InContractOracleUpgradeForkTest is Test {
         assertTrue(amm.isUpdater(newKey), "new updater");
     }
 
-    /// The registry key is revoked in the same batch, so nothing is left live on the registry.
+    /// The batch revokes `UPDATER` on the registry. This checks that one key: finding every key the
+    /// instance authorized, on every registry it used, is the runbook's log scan, not a fork test's.
     function test_migrationRevokesTheRegistryKey() public {
         assertTrue(IPrioUpdateRegistry(REG).isUpdater(PROXY, UPDATER), "the key this test revokes");
         _migrate();

@@ -3,6 +3,7 @@ pragma solidity ^0.8.35;
 
 import {Vm, stdError} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {
     PropAMM,
     InvalidBatch,
@@ -96,6 +97,7 @@ contract PropAMMOracleTest is Quotes {
         address pauser = makeAddr("pauser");
         vm.prank(owner);
         propAmm.addPauser(pauser);
+        assertEq(vm.load(address(propAmm), bytes32(uint256(2))), bytes32(0), "a new instance leaves slot 2 empty");
         vm.store(address(propAmm), bytes32(uint256(2)), bytes32(uint256(uint160(OLD_REGISTRY))));
         (uint256 header, uint256[] memory ext) = _quote(5e14, 1e40);
         vm.prank(updater);
@@ -106,7 +108,7 @@ contract PropAMMOracleTest is Quotes {
         assertEq(address(uint160(uint256(vm.load(address(propAmm), firstPair)))), WETH < USDT ? WETH : USDT, "token0");
         bytes32 vaultSlot = keccak256(abi.encode(wethUsdt, VAULTS_SLOT));
         assertEq(address(uint160(uint256(vm.load(address(propAmm), vaultSlot)))), vault, "pairVaults");
-        assertEq(address(uint160(uint256(vm.load(address(propAmm), bytes32(uint256(2)))))), OLD_REGISTRY, "slot 2");
+        assertEq(vm.load(address(propAmm), bytes32(uint256(2))), bytes32(uint256(uint160(OLD_REGISTRY))), "slot 2");
         assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(pauser, PAUSERS_SLOT)))), 1, "isPauser");
         assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(updater, PAUSERS_SLOT)))), 0, "pauser");
         assertEq(uint256(vm.load(address(propAmm), keccak256(abi.encode(updater, UPDATERS_SLOT)))), 1, "isUpdater");
@@ -408,10 +410,18 @@ contract PropAMMOracleTest is Quotes {
     }
 
     /// Whatever header and `ext` arrive, either `update` refuses them or the pair prices from
-    /// exactly the `delta` and `mid` they carry: a stored quote is always one `quote` can use.
-    function testFuzz_update_storesOnlyWhatPrices(uint256 header, uint256 extWord, bool withExt) public {
-        // This block, mostly, so the field checks are what decides.
-        if (header % 4 != 0) header = (header & ~(uint256(type(uint48).max) << 208)) | (vm.getBlockNumber() << 208);
+    /// exactly the `delta` and `mid` they carry. Three runs in four put the block, version, flags
+    /// and `delta` in range, two of those with the `ext` the flags call for and one with a `mid`
+    /// small enough that a 1,000 USDT fill is in reach, so every branch below runs.
+    function testFuzz_update_storesOnlyWhatPrices(uint256 header, uint256 extWord, bool withExt, uint8 mode) public {
+        if (mode % 4 != 0) {
+            uint256 flags = uint8(header >> 192) & FLAG_WIDE_MID;
+            uint256 inRange = bound(uint64(header >> 128), 0, SPREAD_SCALE - 1);
+            uint256 mid = mode % 4 == 2 ? bound(uint128(header), 1e18, 1e24) : uint128(header);
+            if (mode % 4 == 2) flags = 0;
+            header = _header(vm.getBlockNumber(), 1, flags, inRange, mid);
+            if (mode % 4 != 3) withExt = flags == FLAG_WIDE_MID;
+        }
         uint256[] memory ext = new uint256[](withExt ? 1 : 0);
         if (withExt) ext[0] = extWord;
         // Some WETH in the vault, so the reverse quote below has an output to price.
@@ -421,22 +431,27 @@ contract PropAMMOracleTest is Quotes {
         try propAmm.update(wethUsdt, header, _now(), ext, "") {
             uint256 flags = uint8(header >> 192);
             uint256 mid = flags == FLAG_WIDE_MID ? extWord : uint128(header);
+            uint256 delta = uint64(header >> 128);
             assertEq(header >> 208, vm.getBlockNumber(), "block");
             assertEq(uint8(header >> 200), 1, "version");
             assertLe(flags, FLAG_WIDE_MID, "flags");
-            assertLt(uint64(header >> 128), SPREAD_SCALE, "delta");
+            assertLt(delta, SPREAD_SCALE, "delta");
             assertGt(mid, 0, "mid");
             (uint256 stored, uint256[] memory storedExt) = propAmm.latestQuote(wethUsdt);
             assertEq(stored, header, "stored header");
             assertEq(storedExt.length, ext.length, "stored ext");
             if (withExt) assertEq(storedExt[0], extWord, "stored ext word");
             assertTrue(propAmm.isActive(WETH, USDT), "a stored quote is active");
-            // Prices in both directions, short of the documented exception: a `mid` USDT's six
-            // decimals overflow scaling.
-            if (mid <= type(uint256).max / 1e6) {
-                assertEq(propAmm.quote(WETH, USDT, 0), 0, "quote");
-                assertEq(propAmm.quote(USDT, WETH, 0), 0, "reverse quote");
-            }
+            // Short of the documented exception, a `mid` USDT's six decimals overflow scaling.
+            if (mid > type(uint256).max / 1e6) return;
+            assertEq(propAmm.quote(USDT, WETH, 0), 0, "reverse quote");
+            // About 1,000 USDT at mid, against the vault's 1.6M: the impact is under 1e-7 of the
+            // fill, so the quote is the fill at mid less `delta`, within that and rounding.
+            uint256 amountIn = 1e39 / mid;
+            if (amountIn < 1e6 || delta + 1e11 >= SPREAD_SCALE) return;
+            uint256 atMid = Math.mulDiv(amountIn, mid * 1e6, 1e36);
+            uint256 expected = Math.mulDiv(atMid, SPREAD_SCALE - delta, SPREAD_SCALE);
+            assertApproxEqAbs(propAmm.quote(WETH, USDT, amountIn), expected, expected / 1e6 + atMid / 1e7 + 1, "priced");
         } catch {
             assertFalse(propAmm.isActive(WETH, USDT), "a refused quote left something to price from");
         }
@@ -472,9 +487,10 @@ contract PropAMMOracleTest is Quotes {
         vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, key, 0));
         propAmm.quote(WBTC, USDT, 1e8);
 
-        // A quote sent after the listing prices.
+        // A quote sent after the listing prices: 1 WBTC at 60,000 less 5 bps and the impact.
         _pushQuote(propAmm, updater, WBTC, USDT, 5e14, 60_000e18);
         assertTrue(propAmm.isActive(WBTC, USDT));
+        assertApproxEqRel(propAmm.quote(WBTC, USDT, 1e8), 59_970e6, 1e14);
     }
 
     /// At block zero an unwritten quote's header (zero) names block zero; it is still no quote.

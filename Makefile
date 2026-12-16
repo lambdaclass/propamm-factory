@@ -171,6 +171,7 @@ test: build
 # One bug planted in the contracts at a time, and the tests have to fail for each: a mutant
 # that survives is a line no test depends on. Works on a copy, and takes a few minutes.
 mutants: deps
+	python3 -m unittest discover -s contracts/test/mutation
 	python3 contracts/test/mutation/run_mutants.py
 
 .local/priority-update-registry:

@@ -161,6 +161,8 @@ contract PropAMMFactoryTest is Test {
         assertTrue(propAmm != fewer);
         assertTrue(propAmm != swapped);
         assertTrue(fewer != swapped);
+        assertEq(factory.computeAddress(address(this), owner, updaters, pairs), propAmm);
+        assertEq(factory.computeAddress(address(this), owner, justOne, pairs), fewer);
         assertEq(factory.computeAddress(address(this), owner, reversed, pairs), swapped);
     }
 
@@ -341,10 +343,13 @@ contract PropAMMFactoryTest is Test {
         vm.startPrank(rando);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         propAmm.initialize(rando, _rando(rando), new PropAMM.PairConfig[](0));
-        // The migration step `reinitializeV2(address)` is gone: no function answers its selector.
-        (bool ok,) = address(propAmm).call(abi.encodeWithSignature("reinitializeV2(address)", rando));
-        assertFalse(ok);
         vm.stopPrank();
+        // The migration step `reinitializeV2(address)` is gone: no function answers its selector,
+        // not even for the owner, and the bare revert is the missing fallback's.
+        vm.prank(owner);
+        (bool ok, bytes memory ret) = address(propAmm).call(abi.encodeWithSignature("reinitializeV2(address)", rando));
+        assertFalse(ok);
+        assertEq(ret.length, 0);
 
         assertEq(propAmm.owner(), owner);
         assertFalse(propAmm.isUpdater(rando));

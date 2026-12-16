@@ -356,6 +356,11 @@ contract PropAMMTest is Quotes {
         propAmm.removePair(USDC, USDT);
         assertFalse(propAmm.isActive(USDC, USDT), "unlisted");
         assertTrue(propAmm.isUpdater(updater), "the updater stays");
+        // The quote is never priced from, but `latestQuote` does not check the listing.
+        (uint256 kept,) = propAmm.latestQuote(USDC_USDT_KEY);
+        assertEq(kept >> 208, vm.getBlockNumber(), "removal leaves the quote readable");
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedPair.selector, USDC, USDT));
+        propAmm.quote(USDC, USDT, 1e6);
 
         vm.prank(owner);
         propAmm.addPair(USDC, USDT, vault);

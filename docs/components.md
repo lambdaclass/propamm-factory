@@ -47,11 +47,14 @@ header names, and only while `block.timestamp <= maxTs`: the block number keeps 
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
 unknown flag, a `delta` below one, a nonzero `mid`, exactly the `ext` its flags call for), so a
-stored quote for this block prices. The one exception is a wide `mid` so large that scaling it by
-a token's decimals overflows: `update` makes no external call, so it cannot read the decimals, and
-`quote` reverts on it while `isActive` answers true. `updateMany` checks every quote the same way, and the
+stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
+vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
+The one exception is a wide `mid` so large that scaling it by a token's decimals overflows:
+`update` makes no external call, so it cannot read the decimals, and `quote` reverts on every
+trade while `isActive` answers true. `updateMany` checks every quote the same way, and the
 caller once; one bad quote reverts the whole batch. A quote for a pair the instance does not list
-is stored but never priced.
+is stored but never priced from; `latestQuote` still returns it until `addPair` lists the pair,
+which clears it.
 
 A quote is good for the block it names. Each update carries a pair's full state for that block,
 never a change from the last one: in builder mode an update lands only if someone trades in its

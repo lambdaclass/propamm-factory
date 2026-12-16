@@ -341,6 +341,52 @@ calldata (two more words, ~1k gas), against ~34.6k plus calldata for its own tra
 base + 13,641). These figures are recorded, not guarded: CI regenerates the snapshot rather than
 failing on a change, so re-measure before quoting them.
 
+### Updater transactions
+
+Whole transactions on anvil (Foundry 1.9.0, Osaka), receipt `gasUsed`: 21,000 base, calldata and
+execution. The registry is `flashbots/priority-update-registry` at `8701e8e`, called with the
+slots `quote-updater` sends it today: `[delta, mid]`, plus `quote_id` as a third when it has one.
+"Steady" is a pair already written in an earlier block, the usual case.
+
+| Transaction | First write | Steady, `mid` moved | Steady, `mid` unchanged |
+|---|---|---|---|
+| registry `updateState`, `[delta, mid]` | 70,902 | 36,702 | 33,878 |
+| registry `updateState`, `[delta, mid, quote_id]` | 93,250 | 41,950 | |
+| `PropAMM.update` | 53,349 | 36,249 | 36,225 |
+| `PropAMM.update`, `quote_id` in `meta` | 53,543 | 36,455 | 36,419 |
+
+Per update, the updater saves little: ~450 gas with a moved `mid`, ~5.5k with a quote id (it is
+calldata now, not a stored slot), ~17.5k on a pair's first write (~39.7k with a quote id). With
+the `mid` unchanged it pays ~2.3k more, because the registry rewrites the `mid` slot to the same
+value while the header always changes (it carries the block). The saving that matters is the
+taker's, above.
+
+### One batch or one update per pair
+
+In builder mode a pair's update lands only in a block that swaps that pair, and is dropped
+otherwise. A batch lands whole whenever any pair in it is swapped. Steady `updateMany` with a quote
+id, as above:
+
+| Pairs in the batch | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|
+| Gas | 37,170 | 43,606 | 50,042 | 56,466 | 69,351 | 82,187 | 107,932 | 133,677 |
+
+That is ~30.7k plus ~6.4k per pair, against 36,455 per single-pair `update`. The batch costs less
+only when the blocks that swap any of its pairs swap more of them, on average, than:
+
+| Pairs N | Break-even pairs swapped per block that swaps one | Break-even per-pair swap rate, pairs independent |
+|---|---|---|
+| 2 | 1.20 | 33% |
+| 4 | 1.55 | 29% |
+| 8 | 2.25 | 26% |
+| 16 | 3.67 | 23% |
+
+With eight pairs each swapped in 10% of blocks, the batch costs 60% more gas per block (46.8k
+against 29.2k); at 50% each, 44% less (81.9k against 145.8k). Beyond gas, a batch re-signs every
+pair whenever one is re-priced, drops every pair when one goes stale or is withdrawn, needs one key
+across the pairs (which breaks the updater's landing attribution), and lands as one transaction
+whose builder treatment is not yet confirmed. `quote-updater` sends single-pair `update`.
+
 ## Factory v2
 
 `PropAMMFactory` is immutable and takes `oracle` today, so we deploy a new factory (and call
@@ -375,9 +421,14 @@ detection go away. A target still on the registry-era implementation must be upg
   implementation has no `isUpdater(address)`; the registry's is `isUpdater(address,address)`.)
 - **Signing (`update.rs`, `quoting.rs`, `node.rs`):** Send tx to `target` instead of `registry`.
   Set `targetBlock = head.number + 1`, `maxTs = stamp.ts` (advances +12s on missed slots), and put
-  `quote_id` in `meta`. Pairs that share a signer can go out as one `updateMany`.
+  `quote_id` in `meta`. Each pair keeps its own key (the config refuses a key shared by pairs) and
+  sends single-pair `update`: see [Gas](#one-batch-or-one-update-per-pair) for when a batch would
+  pay, and the landing check below for why a shared key would break attribution.
 - **Landing check (`landing.rs`):** Call `target.latestQuote(pairKey)` at the target block (no
-  `from: target` spoofing needed) and compare `(header, ext)` against signed quotes.
+  `from: target` spoofing needed) and compare `(header, ext)` against signed quotes. A price it
+  did not sign counts as its own landing when its key's nonce passed the one it signed with by
+  that block: sound only while the key signs for this pair alone. One case it cannot tell apart,
+  as on the registry: its own update and another key's both landing in the block, the other last.
 
 ---
 
@@ -394,7 +445,8 @@ blocks if the owner batch and the updater switch are coordinated.
    registry; revoking them keeps them from writing lanes anything else might read.)
 3. **One owner batch** (a Safe multisend), in this order:
    - `removeUpdater(key)` for each key on the current registry, while the registry-era
-     implementation can still revoke it.
+     implementation can still revoke it. The keys are the registry's `UpdaterAdded(proxy, key)`
+     logs not followed by an `UpdaterRemoved`; check each with `isUpdater(proxy, key)` there.
    - `upgradeToAndCall(newImpl, "")`. Slot 2 is left holding the old registry's address
      (`__DEPRECATED_oracle`) and is never read; slot 3 keeps any pausers.
    - `addUpdater(key)` for each updater, on the new implementation. The same key can stay: it is
@@ -408,8 +460,11 @@ blocks if the owner batch and the updater switch are coordinated.
    start before the upgrade. The pair is dark from the upgrade until its first own quote lands.
 5. **Confirm landings** with the updater's per-block read-back (`latestQuote`). It shows the
    pair's last stored quote, not which transaction stored it: as on the registry, the updater
-   matches the stored `(delta, mid)` against the prices it signed for the block, and its key's
-   nonce settles a price it did not sign.
+   matches the stored `(delta, mid)` against the prices it signed for the block, and a price it
+   did not sign counts as its own landing only when its key's nonce moved past the one it signed
+   with. That holds because the key signs for this pair alone; it cannot tell its own update from
+   another updater's landing after it in the same block. To settle one block for certain, look up
+   the receipts of the transaction hashes the updater signed for it.
 
 ---
 
@@ -448,10 +503,13 @@ a feature is off, it adds 0 words. Old contracts reject unknown flag bits on wri
 - `updateMany` is atomic: one bad quote reverts the batch.
 - Any updater can price every pair, as on the registry: a leaked updater key can misprice the whole
   instance until `removeUpdater` (or `pause` within the block).
-- All validation happens on write, so storage never holds malformed quotes and `isActive` cannot
-  disagree with `quote` on quote data, except a wide `mid` too large to scale by a token's decimals
-  (past ~1.15e41), which `isActive` leaves to `quote`.
-- `addPair` wipes the quote header; an unlisted pair's quote is never read.
+- All validation happens on write, so storage never holds malformed quotes: when `isActive` says
+  yes, `quote` prices from this block's quote. A trade can still be refused for its size or impact,
+  as from any quote at that price, and a wide `mid` too large to scale by a token's decimals (past
+  ~1.15e41) reverts every trade, which `isActive` leaves to `quote`.
+- `addPair` wipes the quote header; an unlisted pair's quote is never priced from. `latestQuote`
+  does not check the listing, so it returns a removed pair's last quote until the pair is listed
+  again.
 - No registry code is left: an upgraded proxy's slot 2 is never read.
 - Because `PropAMM` holds vault token approvals and was audited before this change (FuzzingLabs,
   Nov 2026), run a focused diff audit on `update`, `updateMany`, `isUpdater`/`pairQuotes` (slots

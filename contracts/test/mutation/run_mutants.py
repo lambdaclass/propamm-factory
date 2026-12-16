@@ -23,6 +23,7 @@ compile; either failing is an error in this list, not a kill. When a change to t
 breaks a mutant that way, fix the mutant here in the same change.
 """
 
+import collections
 import concurrent.futures
 import json
 import os
@@ -252,9 +253,20 @@ MUTANTS = [
         ),
     ),
     (
+        "isActive: an unwritten quote is fresh at block zero",
+        PROPAMM,
+        (
+            "if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;",
+            "if (pairQuotes[pairKey].header >> 208 != block.number) return false;",
+        ),
+    ),
+    (
         "price: an unwritten quote is fresh at block zero",
         PROPAMM,
-        ("return (block.number << 8) | UPDATE_VERSION;", "return block.number << 8;"),
+        (
+            "require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));",
+            "require(header >> 208 == block.number, StaleQuote(pairKey, header >> 208));",
+        ),
     ),
     (
         "price: a wide mid is read from the header",
@@ -573,19 +585,22 @@ def said(run, limit):
     return "\n".join(part.strip()[-limit:] for part in (run.stdout, run.stderr) if part.strip())
 
 
-def test_results(report):
-    """How many tests a `forge test --json` report says passed, and the ones it marks failed,
-    or None if `report` is not one."""
+def test_statuses(report):
+    """Each test a `forge test --json` report names, with its status, or None if `report` is not one."""
     try:
-        statuses = [
-            (f"{suite} {test}", result["status"])
+        return {
+            f"{suite} {test}": result["status"]
             for suite, body in json.loads(report).items()
             for test, result in body["test_results"].items()
-        ]
+        }
     except (ValueError, LookupError, TypeError, AttributeError):
         return None
-    passed = sum(1 for _, status in statuses if status == "Success")
-    return passed, [name for name, status in statuses if status == "Failure"]
+
+
+def tally(statuses):
+    return "no test report" if statuses is None else ", ".join(
+        f"{n} {status}" for status, n in sorted(collections.Counter(statuses.values()).items())
+    ) or "no tests"
 
 
 def copy_of_the_contracts(into):
@@ -596,7 +611,7 @@ def copy_of_the_contracts(into):
     os.symlink(CONTRACTS / "lib", into / "lib", target_is_directory=True)
 
 
-def run_mutant(mutant, workdir, pristine):
+def run_mutant(mutant, workdir, pristine, baseline):
     """Applies one mutant to the copy in `workdir`, judges it, and puts the file back."""
     name, file, edit = mutant
     source = mutated = pristine[file]
@@ -613,22 +628,21 @@ def run_mutant(mutant, workdir, pristine):
         # A fixed seed, so a mutant only a fuzz test catches is caught every run or never. One
         # failed test settles the verdict, so the run stops at the first.
         tests = forge(["test", "--fuzz-seed", "1", "--fail-fast", "--json", *NOT_FORK], workdir)
-        results = test_results(tests.stdout)
-        passed, failed = results if results is not None else (0, None)
-        # Only a run that passed tests can say none of them noticed: an empty or all-skipped
-        # report is an error, not a survivor.
-        if tests.returncode == 0 and failed == [] and passed > 0:
+        statuses = test_statuses(tests.stdout)
+        # A survivor is every baseline test run and passed; anything short of that (a skip, a
+        # timeout, a test missing) did not show that the tests miss the mutant.
+        if tests.returncode == 0 and statuses == baseline:
             return name, "survived", ""
-        if tests.returncode != 0 and failed:
+        # A kill is forge's own exit for a failed test; a crash or a signal that happens to
+        # follow one is not a verdict.
+        if tests.returncode == 1 and statuses and "Failure" in statuses.values():
             return name, "killed", ""
-        # Forge failed, not a test. Counted as a kill, this would hide a mutant that survives.
-        report = (
-            "printed no test report"
-            if failed is None
-            else f"reported {passed} passed and {len(failed)} failed tests"
-        )
         output = (tests.stderr.strip() or tests.stdout.strip())[-1500:]
-        return name, "error", f"`forge test` {how_it_ended(tests)} and {report}" + (f":\n{output}" if output else "")
+        return (
+            name,
+            "error",
+            f"`forge test` {how_it_ended(tests)} with {tally(statuses)}" + (f":\n{output}" if output else ""),
+        )
     finally:
         target.write_text(source)
 
@@ -652,13 +666,12 @@ def main(argv):
         copy_of_the_contracts(first)
         # Unmutated, the suite has to pass, and run something: otherwise every mutant would look
         # killed, or none could be told apart from a run that tested nothing.
-        baseline = forge(["test", "--fuzz-seed", "1", "--json", *NOT_FORK], first)
-        results = test_results(baseline.stdout)
-        if baseline.returncode != 0 or results is None or results[1] or results[0] == 0:
+        unmutated = forge(["test", "--fuzz-seed", "1", "--json", *NOT_FORK], first)
+        baseline = test_statuses(unmutated.stdout)
+        if unmutated.returncode != 0 or not baseline or set(baseline.values()) != {"Success"}:
             print(
-                f"the tests fail or run nothing before any mutant is applied (`forge test` "
-                f"{how_it_ended(baseline)}, {'no test report' if results is None else f'{results[0]} passed'}):\n"
-                + said(baseline, 3000),
+                f"the tests do not all pass before any mutant is applied (`forge test` "
+                f"{how_it_ended(unmutated)} with {tally(baseline)}):\n" + said(unmutated, 3000),
                 file=sys.stderr,
             )
             return 2
@@ -674,7 +687,7 @@ def main(argv):
         def judge(mutant):
             workdir = workdirs.get()
             try:
-                return run_mutant(mutant, workdir, pristine)
+                return run_mutant(mutant, workdir, pristine, baseline)
             finally:
                 workdirs.put(workdir)
 
