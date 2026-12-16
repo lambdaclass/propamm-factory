@@ -1845,6 +1845,26 @@ mod tests {
             "{:?}",
             report.rows[0].failures
         );
+        // And the key has to be confirmed there: what an address that is not a PropAMM
+        // answers (nothing) fails the report as surely as a code read would have.
+        rpc.set_vault(Address::from_low_u64_be(0x99));
+        rpc.set_is_updater(Vec::new());
+        let report = build_report(&client, &config, lookup, &crate::kinds::Kinds::shipped())
+            .await
+            .unwrap();
+        assert!(
+            !report.ok(),
+            "an unconfirmed key passed: {:?}",
+            report.warnings
+        );
+        assert!(
+            report.rows[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("could not check whether")),
+            "{:?}",
+            report.rows[0].failures
+        );
     }
 
     /// `isUpdater` confirms an updater only with a clean ABI bool: exactly one word, zero or
