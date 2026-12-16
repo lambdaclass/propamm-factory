@@ -28,7 +28,7 @@
 //! bid lower so fewer sell us more. With two spreads that is `mid + (delta − skew)` on the
 //! sell side and `mid − (delta + skew)` on the buy side. Both are `(mid − skew) ± delta`,
 //! so publishing `mid' = mid·(1 − skew)` with the one `delta` gives PropAMM the same two
-//! prices through the `[delta, mid]` slots it already reads. Nothing on chain changes, and
+//! prices through the `delta` and `mid` it already reads. Nothing on chain changes, and
 //! a stable pair (skew = 0) publishes exactly what it did before. The cost is that the mid
 //! on chain is the market mid less the tilt, which `min_mid`/`max_mid` and the dashboards
 //! then see; `skew` is a few bps at most, so a band wide enough to be useful is unaffected.

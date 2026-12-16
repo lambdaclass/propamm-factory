@@ -80,7 +80,7 @@ pub struct FileSettings {
     pub metrics_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disable_cross_region: Option<bool>,
-    /// Publish each update with its signing instant (UNIX ns) as a third slot; see
+    /// Publish each update with its signing instant (UNIX ns) in its `meta`; see
     /// `--quote-id`. Off unless set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<bool>,

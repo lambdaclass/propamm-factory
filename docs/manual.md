@@ -1127,11 +1127,11 @@ variable exists so a flag-driven run stays possible, and setting one overrides t
   ignored entirely.
 - `REQUOTE_MS` — the requote cadence; keep it well under the builder's ~400ms eviction
   (Titan's protocol, and its own guidance is a ~50ms cadence).
-- `QUOTE_ID` — publish each update with a third slot holding its signing instant in UNIX
-  nanoseconds, so an update found on chain says by itself when its price was computed.
+- `QUOTE_ID` — publish each update with its signing instant in UNIX nanoseconds in the
+  update's `meta`, so an update found on chain says by itself when its price was computed.
   Public: anyone reading the calldata sees it. Shown as `quote_id 0x…` in the block summary.
-  PropAMM reads only the first two slots; the third costs one more storage write per landed
-  update. Off by default.
+  PropAMM neither reads nor stores `meta`, so it costs only its calldata, about 200 gas per
+  landed update. Off by default.
 
 `BINANCE_WS` already defaults to the mainnet value. Updates go to the config's `target`, the
 PropAMM itself: a `REGISTRY` left in the environment from an earlier release is refused at

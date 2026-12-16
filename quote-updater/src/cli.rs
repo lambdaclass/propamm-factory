@@ -256,9 +256,9 @@ pub(crate) struct Flags {
     #[arg(long, env = "DISABLE_CROSS_REGION", value_parser = FalseyValueParser::new())]
     pub(crate) disable_cross_region: bool,
 
-    /// Publish each update with a third slot holding its signing instant in UNIX
-    /// nanoseconds, so an update found on chain says by itself when its price was computed.
-    /// The contract reads only the first two slots. Public, and one more storage write per
+    /// Publish each update with its signing instant in UNIX nanoseconds in the update's
+    /// `meta`, so an update found on chain says by itself when its price was computed. The
+    /// contract neither reads nor stores `meta`. Public, and about 200 gas of calldata per
     /// landed update.
     #[arg(long, env = "QUOTE_ID", value_parser = FalseyValueParser::new())]
     pub(crate) quote_id: bool,

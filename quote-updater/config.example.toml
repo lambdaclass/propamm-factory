@@ -87,11 +87,10 @@ metrics_addr = "127.0.0.1:9464"
 # disable_cross_region below overrides this for that builder.
 disable_cross_region = false
 
-# Publish each update with a third slot holding the signing instant in UNIX nanoseconds, so
+# Publish each update with its signing instant in UNIX nanoseconds in the update's `meta`, so
 # an update found on chain says by itself when its price was computed. Public: anyone
-# reading the calldata sees it. PropAMM reads only the first two slots. Off by default; on,
-# each landed update pays one more storage write (~22k gas the first time per lane, ~5k
-# after).
+# reading the calldata sees it. PropAMM neither reads nor stores `meta`. Off by default; on,
+# each landed update pays for its calldata, about 200 gas.
 # quote_id = false
 
 # Decimal places the published mid and delta are scaled by. PropAMM reads both at 1e18, so
