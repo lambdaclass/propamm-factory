@@ -1492,8 +1492,11 @@ mod tests {
             );
         }
         assert!(unknown.contains(&format!("{target:#x}")), "{unknown}");
+        assert!(unknown.contains("RPC failed"), "{unknown}");
+        assert!(delegated.contains("7702"), "{delegated}");
         assert_ne!(eoa, unknown);
         assert_ne!(eoa, delegated);
+        assert_ne!(unknown, delegated);
     }
 
     /// `U256`'s `*` panics on overflow and the base fee comes off the wire, so this must
@@ -1800,7 +1803,9 @@ mod tests {
             // Nor does a target whose code could not be read: nothing said it is a contract,
             // and with no pair active nothing else asks it anything.
             rpc.set_failing("eth_getCode", true);
+            let reads = rpc.calls("eth_getCode").len();
             let report = report_against(&rpc, &config).await;
+            assert_eq!(rpc.calls("eth_getCode").len() - reads, 2, "asked twice");
             assert!(
                 !report.ok(),
                 "unread code passed with {} pairs",
@@ -1816,10 +1821,15 @@ mod tests {
             );
             rpc.set_failing("eth_getCode", false);
             rpc.set_code("0x6001600052");
-            // One failed read is asked again before it counts.
+            // One failed read is asked again before it counts, and one that answers is not.
             rpc.fail_next("eth_getCode", 1);
+            let reads = rpc.calls("eth_getCode").len();
             let report = report_against(&rpc, &config).await;
+            assert_eq!(rpc.calls("eth_getCode").len() - reads, 2, "asked again");
             assert!(report.ok(), "{:?}", report.failure_lines());
+            let reads = rpc.calls("eth_getCode").len();
+            assert!(report_against(&rpc, &config).await.ok());
+            assert_eq!(rpc.calls("eth_getCode").len() - reads, 1, "asked once");
         }
     }
 

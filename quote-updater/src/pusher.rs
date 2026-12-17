@@ -1442,6 +1442,7 @@ api_key = "k"
         fx.builder.wait_for(1, Duration::from_secs(10)).await;
 
         let code_reads = fx.rpc.calls("eth_getCode").len();
+        assert_eq!(code_reads, 1, "the boot reads the target's code once");
         let line = tokio::time::timeout(Duration::from_secs(10), handle.reload())
             .await
             .expect("the run answers a reload")
@@ -1464,6 +1465,39 @@ api_key = "k"
             .expect("stops within 20s")
             .expect("runs and stops cleanly");
         assert_eq!(outcome, Outcome::Success);
+    }
+
+    /// The target's code is read at startup, and only a contract runs: a codeless target, or
+    /// one whose code could not be read, fails `--check` and stops the run before it quotes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_refuses_a_target_that_is_not_a_contract() {
+        use std::time::Duration;
+        let fx = Fixture::spawn("target-code").await;
+        for unreadable in [false, true] {
+            if unreadable {
+                fx.rpc.set_failing("eth_getCode", true);
+            } else {
+                fx.rpc.set_code("0x");
+            }
+            let checked = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&["--check"])).wait(),
+            )
+            .await
+            .expect("--check ends")
+            .expect("--check reports, it does not error");
+            assert_eq!(checked, Outcome::CheckFailed, "unreadable: {unreadable}");
+
+            let run = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&[])).wait(),
+            )
+            .await
+            .expect("refused, not left running");
+            let err = format!("{:#}", run.expect_err("the run refuses it"));
+            assert!(err.contains("preflight failed"), "{err}");
+            assert_eq!(fx.builder.count(), 0, "nothing was quoted");
+        }
     }
 
     /// The handle is shared, never consumed: a caller races `wait()` against a stop trigger
