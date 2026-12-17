@@ -63,8 +63,6 @@ pub struct FileSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpc_ws_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub registry: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_decimals: Option<u32>,
     /// The Binance endpoint; the older spelling of `endpoints.binance`, kept because
     /// existing files and the `--binance-ws` flag use it.
@@ -82,7 +80,7 @@ pub struct FileSettings {
     pub metrics_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disable_cross_region: Option<bool>,
-    /// Publish each update with its signing instant (UNIX ns) as a third slot; see
+    /// Publish each update with its signing instant (UNIX ns) in its `meta`; see
     /// `--quote-id`. Off unless set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<bool>,
@@ -656,7 +654,7 @@ pub(crate) fn parse_delta(text: &str, price_decimals: u32) -> Result<U256> {
         "delta {text} is not below 1; the spread is a fraction of the mid, so a whole unit \
          leaves the taker nothing and more than that reverts on-chain"
     );
-    crate::ensure_fits_216_bits(delta)?;
+    crate::ensure_fits_header(delta)?;
     Ok(delta)
 }
 
@@ -1115,8 +1113,8 @@ pub fn lane_label(lane: U256) -> String {
     format!("lane {}", &full[..full.len().min(10)])
 }
 
-/// The registry convention for a pair's lane: keccak256(token0 ++ token1), tokens
-/// address-sorted. Byte-identical to `PropAMM._pairKey`.
+/// A pair's lane, the key PropAMM stores its quote under: keccak256(token0 ++ token1),
+/// tokens address-sorted. Byte-identical to `PropAMM._pairKey`.
 pub fn lane_of(token0: Address, token1: Address) -> U256 {
     let mut buf = [0u8; 40];
     buf[..20].copy_from_slice(token0.as_bytes());
@@ -1124,9 +1122,7 @@ pub fn lane_of(token0: Address, token1: Address) -> U256 {
     U256::from_big_endian(keccak(buf).as_bytes())
 }
 
-/// The one place a hex address string becomes an `Address`. Also backs clap's
-/// `--registry` parser via `cli::parse_address`, so a malformed address reads the same
-/// way whether it came from the config or the command line.
+/// The one place a hex address string becomes an `Address`.
 pub fn parse_address(s: &str) -> Result<Address> {
     s.parse().map_err(|e| eyre!("invalid address {s:?}: {e:?}"))
 }
@@ -1194,6 +1190,9 @@ pub fn parse_raw(toml_text: &str) -> Result<RawConfig> {
             "; a pair's pricing goes in its [pairs.pricing] stanza: kind = \"fixed\" with \
              mid and delta, kind = \"feed\" with an optional delta, or kind = \"volatile\" \
              with gamma, k, kappa and the rest"
+        } else if text.contains("unknown field `registry`") {
+            "; there is no registry any more: updates go to `target`, which stores its own \
+             quotes (see docs/in-contract-oracle.md)"
         } else {
             ""
         };
@@ -1592,7 +1591,7 @@ impl BuildersConfig {
         ensure!(
             !config.builders.is_empty(),
             "expected at least one [[builder]] entry; builder mode has nothing to quote to \
-             without one (pass --mode node to send updateState transactions to --rpc-url \
+             without one (pass --mode node to send update transactions to --rpc-url \
              instead)"
         );
         validate_builders(&config.builders)?;
@@ -2215,6 +2214,16 @@ sources = [{ venue = "binance", symbol = "ETHUSDC" }]"#,
             config.pairs[0].feeds.as_ref().map(|f| f.sources.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_leftover_registry_setting_is_refused_and_says_where_updates_go() {
+        let err =
+            parse_raw("[settings]\nregistry = \"0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown field `registry`"), "{err}");
+        assert!(err.contains("updates go to `target`"), "{err}");
     }
 
     #[test]

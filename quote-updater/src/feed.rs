@@ -857,7 +857,7 @@ impl std::fmt::Display for Rejected {
 
 /// Turns a venue's quote into the scaled (delta, mid) pair: `mid` is the midpoint of the
 /// best bid/ask and `delta` the half-spread as a fraction of it, (ask - bid) / (ask + bid),
-/// both scaled by 10^decimals — the [delta, mid] slot pair PropAMM prices fills from. A
+/// both scaled by 10^decimals — the delta and mid PropAMM prices fills from. A
 /// quote that is one price with no book behind it is that price at no spread.
 fn quote_from_book(
     quote: Quote,

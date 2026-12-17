@@ -90,7 +90,7 @@ pub(crate) struct KeptTrip {
 /// Exists because the pair set is no longer fixed at startup: a reload adds, removes and
 /// rebuilds lanes while the process runs, and every one of those needs the same nine
 /// process-wide handles the startup loop used to clone inline. Keyed by lane — the pair's
-/// identity, and the one thing preflight, the registry and `PropAMM._pairKey` all agree on.
+/// identity, and the one thing preflight, the quote loop and `PropAMM._pairKey` all agree on.
 pub(crate) struct Service {
     pub(crate) client: EthClient,
     pub(crate) opts: SendOpts,
@@ -107,7 +107,6 @@ pub(crate) struct Service {
     pub(crate) health: Arc<supervisor::Health>,
     pub(crate) endpoints: venue::Endpoints,
     pub(crate) price_decimals: u32,
-    pub(crate) registry: Address,
     pub(crate) reload_metrics: metrics::ReloadMetrics,
     /// Every symbol's price history, kept here so a reload that rebuilds a volatile pair
     /// hands the new feed the samples the old one collected.
@@ -140,6 +139,9 @@ pub(crate) struct Service {
     pub(crate) key_lookup: config::KeyLookup,
     /// The pricing kinds the binary registered, for checking and building custom pairs.
     pub(crate) kinds: Arc<crate::kinds::Kinds>,
+    /// What the target's code said at boot. The target is fixed for the run, so every reload
+    /// is checked against this rather than reading the code again.
+    pub(crate) target_kind: preflight::TargetKind,
     /// Every pair's kill switch (`halts.rs`), shared with the shared config: each lane is
     /// handed its pair's as it starts.
     pub(crate) halt_flags: Arc<crate::halts::HaltFlags>,
@@ -726,9 +728,9 @@ impl Service {
         let report = preflight::build_report(
             &self.client,
             &config,
-            self.registry,
             |name: &str| (self.key_lookup)(name),
             &self.kinds,
+            self.target_kind,
         )
         .await?;
         if let Some((label, a, b)) = colliding_label(&report.rows) {
@@ -1693,7 +1695,6 @@ mod tests {
         Service {
             client: EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap(),
             opts: SendOpts {
-                registry: Address::zero(),
                 target: Address::zero(),
                 chain_id: 1,
                 no_pin: false,
@@ -1721,7 +1722,6 @@ mod tests {
             endpoints: venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
             observers: Default::default(),
             price_decimals: 18,
-            registry: Address::zero(),
             global,
             running: std::collections::BTreeMap::new(),
             outstanding: 0,
@@ -1730,6 +1730,7 @@ mod tests {
             pair_states: backoffice::PairStates::default(),
             key_lookup: Arc::new(config::env_lookup),
             kinds: Arc::new(crate::kinds::Kinds::shipped()),
+            target_kind: preflight::TargetKind::Contract,
             halt_flags: Arc::default(),
             kept_trips: Default::default(),
             on_stopping: None,

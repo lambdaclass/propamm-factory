@@ -157,32 +157,3 @@ contract MockOndoGM is MockGMToken {
         require(!refusedElsewhere[user], UserBlocked(user));
     }
 }
-
-/// The registry the smoke test's PropAMM reads, answering what the updater and PropAMM call:
-/// `addUpdater` (scoped to the calling PropAMM, as the real one is), `isUpdater(target, updater)`
-/// for the startup check, and `updateState`/`getState` without the real registry's timestamp
-/// rules, so a run on anvil needs no builder to land its updates.
-contract MockSmokeRegistry {
-    mapping(address target => mapping(address updater => bool)) public isUpdater;
-    mapping(uint256 lane => uint256[]) private _slots;
-    mapping(uint256 lane => uint32) private _stamped;
-
-    function addUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = true;
-    }
-
-    function removeUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = false;
-    }
-
-    function updateState(address target, uint256 lane, uint32 timestamp, uint256[] calldata slots) external {
-        require(isUpdater[target][msg.sender], "not an updater of target");
-        _slots[lane] = slots;
-        _stamped[lane] = timestamp;
-    }
-
-    function getState(uint256 lane, uint32, uint32) external view returns (uint32, uint256[] memory) {
-        require(_slots[lane].length != 0, "no state");
-        return (_stamped[lane], _slots[lane]);
-    }
-}

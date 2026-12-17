@@ -220,7 +220,7 @@ impl Reload {
     }
 }
 
-/// How one `--mode node` push ended. Node mode sends `updateState` straight to the RPC, so
+/// How one `--mode node` push ended. Node mode sends `update` straight to the RPC, so
 /// unlike builder mode there is a receipt to classify: `landed` is a mined, non-reverted
 /// transaction whose read-back matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1222,7 +1222,7 @@ impl Metrics {
     /// Creates and registers the head watcher's three series, handing back the handles it
     /// records into.
     ///
-    /// Called once, and only where a watcher exists: `--mode node` pushes `updateState`
+    /// Called once, and only where a watcher exists: `--mode node` pushes `update`
     /// straight to the RPC and never starts one, so there these three series are *absent*
     /// rather than sitting at a zero nothing will ever move — the same reason
     /// `register_health`'s counts below are builder-mode only. Absent is the one answer a

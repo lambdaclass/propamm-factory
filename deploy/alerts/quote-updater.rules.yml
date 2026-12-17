@@ -91,18 +91,18 @@ groups:
         annotations:
           summary: "{{ $labels.pair }}: cannot read the lane back"
           description: >-
-            50 consecutive target blocks (~10 minutes) where getState on the registry failed
-            or returned nothing, so the updater cannot tell whether its updates land. Check
+            50 consecutive target blocks (~10 minutes) where latestQuote on the target failed
+            or returned nothing usable, so the updater cannot tell whether its updates land. Check
             the RPC: quote_updater_rpc_errors_total{call="eth_call"} and its latency.
 
       # The other thing the read-back can find: the lane holds a price for the block, and it
-      # is not one this updater signed. The registry authorizes an updater for every lane of
-      # its target, so any other pair's key can write this one, and every write to a lane in
-      # a block carries the same timestamp: the price is the only thing that tells two
+      # is not one this updater signed. The PropAMM authorizes an updater for every one of its
+      # pairs, so any other pair's key can write this one, and every write to a pair in a
+      # block carries the same block number: the price is the only thing that tells two
       # writers apart, and this counter is the one place it is compared.
       #
-      # Counted only when this pair's own key landed nothing in that block (its nonce there
-      # says so). The loop a restart or a reload replaced signed for the same block with the
+      # Counted when this pair's own key landed nothing in that block (its nonce there says
+      # so), or when the quote is in a shape this updater never signs. The loop a restart or a reload replaced signed for the same block with the
       # same key, and so does a second updater left running; either one's update landing is
       # a landing, not this. The lane is read back on blocks the pair was not quoting for
       # too, which is when another key's price is the only one in it.
@@ -116,18 +116,18 @@ groups:
         annotations:
           summary: "{{ $labels.pair }}: another key wrote this lane"
           description: >-
-            The updater read this lane back after a block and found a price stamped
-            for that block that it did not sign, in a block where this pair's own key
-            landed nothing. Another updater key of the same PropAMM wrote the lane:
-            the registry authorizes a key for every lane of its target, not for one
-            pair. A fill at that price came out of this pair's vault. The updater's
-            log names the block. Read the lane there, find the key in the registry's
-            UpdaterAdded log for the target, revoke it with removeUpdater, and check
-            the vault's balances.
+            The updater read this lane back after a block and found a quote for that
+            block that it did not sign, in a block where this pair's own key landed
+            nothing or in a shape it never signs. Another updater key of the same PropAMM wrote the lane:
+            the PropAMM authorizes a key for every one of its pairs, not for one.
+            A fill at that price came out of this pair's vault. The updater's log
+            names the block. Read the pair's latestQuote there, find the key among
+            the PropAMM's UpdaterAuthorized logs, revoke it with removeUpdater, and
+            check the vault's balances.
 
       # Node mode's answer to PusherLandingUnverified, which cannot see it: that rule reads
       # consecutive_landing_misses, and `--mode node` runs no quote loop and no landing
-      # tracker — it submits updateState and classifies the receipt. So the lane could be
+      # tracker — it submits update and classifies the receipt. So the lane could be
       # pushing into reverts indefinitely with every page-severity rule silent.
       #
       # "Pushes are happening and none of them landed", rather than a rate of failures: a
@@ -147,9 +147,9 @@ groups:
         annotations:
           summary: "{{ $labels.pair }}: node-mode pushes are landing none of the time"
           description: >-
-            Every updateState submitted in the last 15 minutes failed, reverted, or read back
-            wrong. Check the `result` label for which: `reverted` points at the registry (a
-            stale stamp, an unauthorized updater), `failed` at the RPC or the signer's gas,
+            Every update submitted in the last 15 minutes failed, reverted, or read back
+            wrong. Check the `result` label for which: `reverted` points at the PropAMM (a
+            stale block or maxTs, an unauthorized updater), `failed` at the RPC or the signer's gas,
             and `mismatch` at another updater winning the lane.
 
       - alert: PusherPairHasNoBuilder

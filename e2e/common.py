@@ -11,8 +11,7 @@ GENESIS_TS = 1_800_000_000
 BLOCK_TIME = 12
 BASE_FEE = 1_000_000_000  # 1 gwei
 
-# The default registry (the scenario does not set one) and the PropAMM the pairs quote on.
-REGISTRY = "0xda7afeed021eafc1c1af9c362de477dad0396b81"
+# The PropAMM the pairs quote on, which stores their quotes.
 TARGET = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
 VAULT = "0x00000000000000000000000000000000000000aa"
 
@@ -42,3 +41,22 @@ def cast(*args):
 
 def block_ts(n):
     return GENESIS_TS + BLOCK_TIME * (n - START_BLOCK)
+
+
+UPDATE = "update(uint256,uint256,uint64,uint256[],bytes)"
+FLAG_WIDE_MID = 0x01
+
+
+def decode_update_call(args):
+    """update's arguments (the calldata after its selector), with the header's fields."""
+    def word(i):
+        return int.from_bytes(args[32 * i:32 * i + 32], "big")
+    lane, header, max_ts = word(0), word(1), word(2)
+    ext_at, meta_at = word(3) // 32, word(4) // 32
+    ext = [word(ext_at + 1 + i) for i in range(word(ext_at))]
+    meta = args[32 * (meta_at + 1):32 * (meta_at + 1) + word(meta_at)]
+    flags = (header >> 192) & 0xFF
+    return {"lane": lane, "header": header, "max_ts": max_ts, "ext": ext, "meta": meta,
+            "block": header >> 208, "version": (header >> 200) & 0xFF, "flags": flags,
+            "delta": (header >> 128) & (2**64 - 1),
+            "mid": ext[0] if flags & FLAG_WIDE_MID and ext else header & (2**128 - 1)}

@@ -5,7 +5,7 @@ import pathlib
 import re
 from decimal import Decimal, getcontext
 
-from common import BUILDERS, REGISTRY, TARGET, TOKENS, UPDATERS, USDC, USDT, VAULT, WETH, block_ts, cast
+from common import BUILDERS, TARGET, TOKENS, UPDATERS, USDC, USDT, VAULT, WETH, block_ts, cast, decode_update_call
 
 getcontext().prec = 60
 _decoded = {}
@@ -18,15 +18,12 @@ def lane(a, b):
 
 
 def decode(raw):
-    """The signed transaction, with its updateState(address,uint256,uint32,uint256[]) args."""
+    """The signed transaction, with its update(uint256,uint256,uint64,uint256[],bytes) args."""
     if raw not in _decoded:
         tx = json.loads(cast("decode-tx", raw))
-        data = bytes.fromhex(tx["input"][2:])
-        w = [data[4 + i:36 + i] for i in range(0, len(data) - 4, 32)]
-        n = int.from_bytes(w[4], "big")
-        tx["call"] = {"target": "0x" + w[0][12:].hex(), "lane": int.from_bytes(w[1], "big"),
-                      "ts": int.from_bytes(w[2], "big"),
-                      "values": [int.from_bytes(x, "big") for x in w[5:5 + n]]}
+        call = decode_update_call(bytes.fromhex(tx["input"][2:])[4:])
+        call["values"] = [call["delta"], call["mid"]]
+        tx["call"] = call
         _decoded[raw] = tx
     return _decoded[raw]
 
@@ -116,16 +113,17 @@ def check(out_dir, start_price, moved_price, custom=False):
     for block, tx in distinct:
         d = decode("0x" + tx)
         pair, call = UPDATERS.get(d["signer"].lower()), d["call"]
-        for good, what in [(d["to"].lower() == REGISTRY, "to is the registry"),
+        for good, what in [(d["to"].lower() == TARGET, "to is the target"),
                            (num(d["chainId"]) == 1, "chain id 1"),
                            (pair is not None, f"signer {d['signer']} is a configured updater"),
-                           (call["target"] == TARGET, "calldata target"),
                            (pair and call["lane"] == lanes[pair], "calldata lane"),
-                           (call["ts"] == block_ts(block), f"ts {call['ts']} is block {block}'s"),
-                           (len(call["values"]) == 2, "two slots, [delta, mid]")]:
+                           (call["block"] == block, f"header block {call['block']} is {block}"),
+                           (call["version"] == 1 and call["flags"] == 0, "version 1, no flags"),
+                           (call["ext"] == [] and call["meta"] == b"", "no ext, no meta"),
+                           (call["max_ts"] == block_ts(block), f"maxTs {call['max_ts']} is block {block}'s")]:
             if not good:
                 problems.append(f"block {block}: {what}")
-    ok(f"all {len(distinct)} distinct transactions decode right (to, chain, signer, target, lane, ts)",
+    ok(f"all {len(distinct)} distinct transactions decode right (to, chain, signer, lane, block, maxTs)",
        not problems, "; ".join(problems[:5]))
 
     # A transaction from an unknown signer has already failed above; the price checks read
@@ -155,7 +153,7 @@ def check(out_dir, start_price, moved_price, custom=False):
 
     mined_blocks = [e["block"] for e in events if e["kind"] == "mined"]
     included = world["mined"]
-    ok("every included update is accepted (right ts, right nonce)",
+    ok("every included update is accepted (right target, block, maxTs, nonce)",
        included and all(m["accepted"] for m in included), str([m for m in included if not m["accepted"]][:2]))
     per_block = {b: sorted(UPDATERS.get(m["sender"], m["sender"]) for m in included if m["block"] == b)
                  for b in mined_blocks}
