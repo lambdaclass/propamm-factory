@@ -545,6 +545,8 @@ impl State {
                     let holder = Address::from_slice(&data[16..36]);
                     let balance = self.balances.get(&holder).copied().unwrap_or_default();
                     encode_calldata("r(uint256)", &[Value::Uint(balance)]).unwrap()
+                } else if data.starts_with(&fills_selector()) && data.len() == 68 {
+                    encode_calldata("r(uint256)", &[Value::Uint(U256::zero())]).unwrap()
                 } else if data.starts_with(&latest_quote_selector()) && data.len() == 36 {
                     let (header, ext) = &self.latest_quote;
                     encode_calldata(
@@ -569,6 +571,11 @@ impl State {
 /// test, so a wrong signature there finds no answer.
 fn latest_quote_selector() -> Vec<u8> {
     encode_calldata("latestQuote(uint256)", &[Value::Uint(U256::zero())]).unwrap()[..4].to_vec()
+}
+
+fn fills_selector() -> Vec<u8> {
+    let zero = Value::Uint(U256::zero());
+    encode_calldata("fills(uint256,uint256)", &[zero.clone(), zero]).unwrap()[..4].to_vec()
 }
 
 /// The four-byte selector of `sig`, which takes `addresses` address arguments. Computed by

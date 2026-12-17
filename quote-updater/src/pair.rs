@@ -244,6 +244,10 @@ pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Add
             .feeds
             .as_ref()
             .and_then(|feeds| feeds.checks.max_divergence),
+        min_size_charge: resolved
+            .size_table
+            .as_ref()
+            .map_or(U256::zero(), |table| table.first_charge(price_decimals)),
     }
 }
 
@@ -598,7 +602,16 @@ pub(crate) async fn build_live(
     // Both sides' kinds, for `guards{pair,kind}` and the removal that retires it.
     let mut guard_kinds = guard_kinds;
     guard_kinds.extend(quote_guards.iter().map(|guard| guard.kind));
-    let values = values.with_guards(latch.clone(), quote_guards);
+    if let Some(table) = &resolved.size_table {
+        tracing::info!(
+            "[{}] size charges, as percent of the vault to bp: {}",
+            resolved.pair.label,
+            table.describe()
+        );
+    }
+    let values = values
+        .with_guards(latch.clone(), quote_guards)
+        .with_size_table(resolved.size_table.clone().map(Arc::new));
     Ok(Built {
         live: Live {
             halt: Default::default(),
@@ -826,6 +839,7 @@ pub(crate) async fn collect_prices(
                     .feeds
                     .as_ref()
                     .and_then(|feeds| feeds.checks.max_divergence),
+                min_size_charge: U256::zero(),
             };
             let mut venues = Vec::new();
             // The diagnostics the pair's pricer declared in its build, for its quote guards
@@ -1381,6 +1395,68 @@ mod tests {
         );
     }
 
+    /// A pair's `size_charges` reach both send paths through its value source, and its
+    /// pricer's shape: the core withdraws a `delta` the table's first row would bring to a
+    /// whole unit, which PropAMM would refuse, and publishes the same `delta` without it.
+    #[tokio::test]
+    async fn a_pairs_size_table_reaches_its_value_source_and_its_backstop() {
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+
+        let build = |size_table: Option<crate::size_table::SizeTable>| async move {
+            let secret = secp256k1::SecretKey::from_slice(&[0x12; 32]).unwrap();
+            let resolved = ResolvedPair {
+                pair: Pair {
+                    tokens: (
+                        Address::from_slice(&[0xa0; 20]),
+                        Address::from_slice(&[0xda; 20]),
+                    ),
+                    lane: U256::from(7),
+                    signer: Signer::from(LocalSigner::new(secret)),
+                    label: "TABLE/TEST".to_owned(),
+                    band: config::MidBand {
+                        min: None,
+                        max: None,
+                    },
+                },
+                pricing: config::PricingSpec::fixed_for_tests("1", "0.99995"),
+                feeds: None,
+                invert: false,
+                size_table,
+                breaker: None,
+                guards: Vec::new(),
+            };
+            let metrics = metrics::Metrics::new().unwrap();
+            let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
+            build_live(
+                resolved,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &volatile::Histories::default(),
+                &vault::InventoryReaders::default(),
+                None,
+                &crate::kinds::Kinds::shipped(),
+            )
+            .await
+            .unwrap()
+            .live
+        };
+        let table = crate::size_table::SizeTable::parse("10:1, rest:5").unwrap();
+
+        let with = build(Some(table.clone())).await;
+        assert_eq!(with.values.size_table().as_deref(), Some(&table));
+        let err = with.values.current_detailed(&with.pair.band).unwrap_err();
+        assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
+
+        let without = build(None).await;
+        assert_eq!(without.values.size_table(), None);
+        without
+            .values
+            .current_detailed(&without.pair.band)
+            .expect("the same delta without a table is below a unit");
+    }
+
     /// The C1 regression test: a `Static`-source pair has no feed task and never runs
     /// `drive`'s runway check, so before this fix `signer_runway_updates` and the three
     /// `feed_*` gauges would sit at the `0` `for_pair` pre-bound them to forever — a value
@@ -1418,6 +1494,7 @@ mod tests {
             pricing: config::PricingSpec::fixed_for_tests("1", "0"),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
@@ -1512,6 +1589,7 @@ mod tests {
             min_mid: None,
             max_mid: None,
             max_source_divergence: None,
+            min_size_charge: U256::zero(),
         };
         let sample = feed::PriceSample {
             mid: U256::from(4000u64) * U256::exp10(18),
@@ -1542,6 +1620,7 @@ mod tests {
             min_mid: Some(U256::from(995_000_000_000_000_000u64)),
             max_mid: Some(U256::from(1_005_000_000_000_000_000u64)),
             max_source_divergence: None,
+            min_size_charge: U256::zero(),
         };
         let market = |mid: U256| feed::PriceSample {
             mid,
@@ -1604,6 +1683,7 @@ mod tests {
                 inverted: false,
                 price_decimals: 18,
                 target: Address::repeat_byte(3),
+                min_size_charge: U256::zero(),
             }
         }
 

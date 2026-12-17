@@ -28,10 +28,12 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 
 /// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
 /// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
-/// `UPDATE_VERSION`, `FLAG_WIDE_MID` and `SPREAD_SCALE` in `contracts/src/PropAMM.sol`; the
-/// test vectors in `docs/in-contract-oracle.md` pin both sides to the same bytes.
+/// `UPDATE_VERSION`, `FLAG_WIDE_MID`, `FLAG_SIZE_TABLE` and `SPREAD_SCALE` in
+/// `contracts/src/PropAMM.sol`; the test vectors in `docs/in-contract-oracle.md` pin both
+/// sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
+pub const FLAG_SIZE_TABLE: u8 = 0x02;
 pub(crate) const BLOCK_SHIFT: usize = 208;
 const VERSION_SHIFT: usize = 200;
 const FLAGS_SHIFT: usize = 192;
@@ -50,6 +52,17 @@ pub const BLOCK_TIME_SECS: u64 = 12;
 /// Explicit gas limit: estimation simulates against the parent block, whose number is behind
 /// the one the update's header names, so `update` would revert `WrongBlock` under estimation.
 pub const UPDATE_GAS_LIMIT: u64 = 120_000;
+
+/// What each word of a size table raises the limit by. The first update to write a word pays
+/// for a fresh storage slot, 22,100 gas, plus the checks on its rows, and the limit is not
+/// estimated.
+pub const SIZE_TABLE_WORD_GAS: u64 = 25_000;
+
+/// The gas limit of one update: [`UPDATE_GAS_LIMIT`], raised for each word of the pair's size
+/// table.
+pub fn update_gas_limit(table: Option<&crate::size_table::SizeTable>) -> u64 {
+    UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS * table.map_or(0, |table| table.words().len() as u64)
+}
 
 /// How long past an update's timestamp its slot may stay empty before it is given up on.
 ///
@@ -76,6 +89,8 @@ pub struct UpdateParams {
     pub target: Address,
     pub lane: U256,
     pub chain_id: u64,
+    /// The pair's size charges, published with every update; `None` for a pair without any.
+    pub size_table: Option<Arc<crate::size_table::SizeTable>>,
 }
 
 /// What each update derives from the latest (parent) block: the block its header names (the
@@ -166,44 +181,66 @@ pub fn ensure_fits_header(delta: U256) -> Result<()> {
 }
 
 /// One quote as `PropAMM.update` takes it: the header word, and the `ext` words its flags call
-/// for (the full `mid` under `FLAG_WIDE_MID`, else none).
+/// for: the full `mid` under `FLAG_WIDE_MID`, then the size table's words under
+/// `FLAG_SIZE_TABLE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedQuote {
     pub header: U256,
     pub ext: Vec<U256>,
 }
 
-/// The quote for `block` at `delta` and `mid`. Refuses what `PropAMM._store` would revert on
-/// (a block past 48 bits, a `delta` not below one whole unit, a zero `mid`), so a quote that
+/// The quote for `block` at `delta` and `mid`, with the pair's size table when it has one.
+/// Refuses what `PropAMM._store` would revert on (a block past 48 bits, a `delta` not below
+/// one whole unit, or not with the table's first charge on top, a zero `mid`), so a quote that
 /// cannot land is never signed.
-pub fn encode_quote(block: u64, delta: U256, mid: U256) -> Result<EncodedQuote> {
+pub fn encode_quote(
+    block: u64,
+    delta: U256,
+    mid: U256,
+    table: Option<&crate::size_table::SizeTable>,
+) -> Result<EncodedQuote> {
     ensure!(
         block >> BLOCK_BITS == 0,
         "block {block} does not fit the header's 48 bits"
     );
+    let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
     ensure!(
-        delta < crate::config::spread_scale(crate::PRICE_DECIMALS),
+        delta < unit,
         "delta {delta} is not below one whole unit, which PropAMM refuses"
     );
     ensure!(!mid.is_zero(), "mid is zero, which PropAMM refuses");
     let wide = mid > U256::from(u128::MAX);
-    let flags = if wide { FLAG_WIDE_MID } else { 0 };
+    let mut flags = if wide { FLAG_WIDE_MID } else { 0 };
+    let mut ext = if wide { vec![mid] } else { Vec::new() };
+    if let Some(table) = table {
+        ensure!(
+            delta + table.first_charge_at_18() < unit,
+            "delta {delta} and the size table's first charge {} come to one whole unit or \
+             more, which PropAMM refuses",
+            table.first_charge_at_18()
+        );
+        flags |= FLAG_SIZE_TABLE;
+        ext.extend(table.words());
+    }
     let header = (U256::from(block) << BLOCK_SHIFT)
         | (U256::from(UPDATE_VERSION) << VERSION_SHIFT)
         | (U256::from(flags) << FLAGS_SHIFT)
         | (delta << DELTA_SHIFT)
         | if wide { U256::zero() } else { mid };
-    Ok(EncodedQuote {
-        header,
-        ext: if wide { vec![mid] } else { Vec::new() },
-    })
+    Ok(EncodedQuote { header, ext })
 }
 
-/// A stored quote read back (`latestQuote`), as `(block, delta, mid)`; `None` for anything
-/// `encode_quote` would not have produced: another version, a flag it does not set, an inline
-/// `mid` beside `FLAG_WIDE_MID`, `FLAG_WIDE_MID` on a mid that fits inline, a spread of a
-/// whole unit, or `ext` other than its flags call for.
-pub fn decode_quote(header: U256, ext: &[U256]) -> Option<(u64, U256, U256)> {
+/// A stored quote read back (`latestQuote`), as `(block, delta, mid)`, for a pair publishing
+/// `table`; `None` for anything `encode_quote` would not have produced for it: another
+/// version, a flag it does not set, an inline `mid` beside `FLAG_WIDE_MID`, `FLAG_WIDE_MID`
+/// on a mid that fits inline, a spread of a whole unit, a size table other than the pair's
+/// (or one where it has none, or none where it has one), or `ext` other than its flags call
+/// for.
+pub fn decode_quote(
+    header: U256,
+    ext: &[U256],
+    table: Option<&crate::size_table::SizeTable>,
+) -> Option<(u64, U256, U256)> {
     let block = (header >> BLOCK_SHIFT).low_u64();
     let version = (header >> VERSION_SHIFT).low_u64() & 0xff;
     let flags = (header >> FLAGS_SHIFT).low_u64() & 0xff;
@@ -214,7 +251,19 @@ pub fn decode_quote(header: U256, ext: &[U256]) -> Option<(u64, U256, U256)> {
     {
         return None;
     }
-    let mid = match (flags, ext) {
+    let ext = match table {
+        Some(table) if flags & u64::from(FLAG_SIZE_TABLE) != 0 => {
+            let words = table.words();
+            let split = ext.len().checked_sub(words.len())?;
+            if ext[split..] != words[..] {
+                return None;
+            }
+            &ext[..split]
+        }
+        None if flags & u64::from(FLAG_SIZE_TABLE) == 0 => ext,
+        _ => return None,
+    };
+    let mid = match (flags & !u64::from(FLAG_SIZE_TABLE), ext) {
         (0, []) if !inline.is_zero() => inline,
         (f, [mid])
             if f == u64::from(FLAG_WIDE_MID)
@@ -386,6 +435,9 @@ pub struct ValueSource {
     /// `BuildCtx::landings` feed. A pricer that never asked for it has no reader, and the
     /// report goes nowhere.
     landings: tokio::sync::watch::Sender<Option<crate::pricing::LandingReport>>,
+    /// The pair's size charges, which every update it publishes carries; `None` for a pair
+    /// that states none.
+    size_table: Option<Arc<crate::size_table::SizeTable>>,
 }
 
 /// What a pricer's build declared, bound to its metric series, and the tasks it started.
@@ -527,7 +579,22 @@ impl ValueSource {
             latch: crate::guard::Latch::new(),
             guards: Arc::new(Mutex::new(Vec::new())),
             landings: tokio::sync::watch::channel(None).0,
+            size_table: None,
         }
+    }
+
+    /// The pair's size charges, for both send paths to publish with its price.
+    pub(crate) fn with_size_table(
+        mut self,
+        size_table: Option<Arc<crate::size_table::SizeTable>>,
+    ) -> Self {
+        self.size_table = size_table;
+        self
+    }
+
+    /// The pair's size charges, if it states any.
+    pub(crate) fn size_table(&self) -> Option<Arc<crate::size_table::SizeTable>> {
+        self.size_table.clone()
     }
 
     /// The sender of the build context the pricer took its landing feed from, so the
@@ -869,12 +936,13 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
         min_mid: None,
         max_mid: None,
         max_source_divergence: None,
+        min_size_charge: U256::zero(),
     }
 }
 
 /// `update(lane, header, maxTs, ext, meta)` calldata, shared by both send paths: the quote
-/// for the stamp's block, good up to its timestamp, with the quote id (when one is given) in
-/// `meta`, which the contract does not store.
+/// for the stamp's block with the pair's size table, good up to its timestamp, with the quote
+/// id (when one is given) in `meta`, which the contract does not store.
 pub fn update_calldata(
     params: &UpdateParams,
     stamp: &UpdateStamp,
@@ -882,7 +950,7 @@ pub fn update_calldata(
     mid: U256,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let quote = encode_quote(stamp.block, delta, mid)?;
+    let quote = encode_quote(stamp.block, delta, mid, params.size_table.as_deref())?;
     Ok(encode_calldata(
         UPDATE_SIG,
         &[
@@ -922,7 +990,7 @@ pub async fn sign_update_tx(
         signer.address(),
         update_calldata(params, &stamp, delta, mid, quote_id)?.into(),
         Overrides {
-            gas_limit: Some(UPDATE_GAS_LIMIT),
+            gas_limit: Some(update_gas_limit(params.size_table.as_deref())),
             max_fee_per_gas: Some(next_block_max_fee(stamp.parent_base_fee, 0)),
             max_priority_fee_per_gas: Some(0),
             nonce: Some(nonce),
@@ -951,7 +1019,10 @@ pub(crate) struct Stamped {
     pub max_ts: u64,
     pub delta: U256,
     pub mid: U256,
+    /// The size table's words, empty for a quote without one.
+    pub table: Vec<U256>,
     pub meta: Vec<u8>,
+    pub gas_limit: u64,
 }
 
 #[cfg(test)]
@@ -981,7 +1052,17 @@ pub(crate) fn stamped(raw_tx: &[u8]) -> Stamped {
             other => panic!("an ext word is a uint, not {other:?}"),
         })
         .collect();
-    let (block, delta, mid) = decode_quote(*header, &ext).expect("a quote this updater signs");
+    // The table read off the quote itself: past the wide `mid`, when there is one.
+    let flags = (*header >> FLAGS_SHIFT).low_u64() & 0xff;
+    let wide = usize::from(flags & u64::from(FLAG_WIDE_MID) != 0);
+    let table = if flags & u64::from(FLAG_SIZE_TABLE) != 0 {
+        ext[wide..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let bare = *header & !(U256::from(FLAG_SIZE_TABLE) << FLAGS_SHIFT);
+    let (block, delta, mid) = decode_quote(bare, &ext[..ext.len() - table.len()], None)
+        .expect("a quote this updater signs");
     Stamped {
         to,
         lane: *lane,
@@ -989,7 +1070,9 @@ pub(crate) fn stamped(raw_tx: &[u8]) -> Stamped {
         max_ts: max_ts.as_u64(),
         delta,
         mid,
+        table,
         meta: meta.to_vec(),
+        gas_limit: tx.gas_limit,
     }
 }
 
@@ -1292,6 +1375,7 @@ mod tests {
             target: Address::from_slice(&[0x22; 20]),
             lane: U256::from(7u64),
             chain_id: 1,
+            size_table: None,
         }
     }
 
@@ -1315,6 +1399,7 @@ mod tests {
             24_000_000,
             U256::from(5u64) * U256::exp10(14),
             U256::from(1600u64) * U256::exp10(18),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1337,6 +1422,7 @@ mod tests {
             24_000_000,
             U256::from(5u64) * U256::exp10(14),
             U256::exp10(40),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1351,10 +1437,10 @@ mod tests {
         );
         // The widest inline mid stays inline.
         let max_inline = U256::from(u128::MAX);
-        let inline = encode_quote(1, U256::zero(), max_inline).unwrap();
+        let inline = encode_quote(1, U256::zero(), max_inline, None).unwrap();
         assert!(inline.ext.is_empty());
         assert_eq!(inline.header & max_inline, max_inline);
-        let wide = encode_quote(1, U256::zero(), max_inline + 1).unwrap();
+        let wide = encode_quote(1, U256::zero(), max_inline + 1, None).unwrap();
         assert_eq!(wide.ext, vec![max_inline + 1]);
     }
 
@@ -1363,11 +1449,11 @@ mod tests {
     #[test]
     fn encode_quote_refuses_what_propamm_refuses() {
         let one = U256::exp10(18);
-        assert!(encode_quote(1 << 48, U256::zero(), one).is_err());
-        assert!(encode_quote((1 << 48) - 1, U256::zero(), one).is_ok());
-        assert!(encode_quote(1, one, one).is_err());
-        assert!(encode_quote(1, one - 1, one).is_ok());
-        assert!(encode_quote(1, U256::zero(), U256::zero()).is_err());
+        assert!(encode_quote(1 << 48, U256::zero(), one, None).is_err());
+        assert!(encode_quote((1 << 48) - 1, U256::zero(), one, None).is_ok());
+        assert!(encode_quote(1, one, one, None).is_err());
+        assert!(encode_quote(1, one - 1, one, None).is_ok());
+        assert!(encode_quote(1, U256::zero(), U256::zero(), None).is_err());
     }
 
     /// `decode_quote` reads back exactly what `encode_quote` wrote, and nothing this updater
@@ -1381,44 +1467,158 @@ mod tests {
             U256::exp10(40),
             U256::MAX,
         ] {
-            let quote = encode_quote(24_000_000, delta, mid).unwrap();
+            let quote = encode_quote(24_000_000, delta, mid, None).unwrap();
             assert_eq!(
-                decode_quote(quote.header, &quote.ext),
+                decode_quote(quote.header, &quote.ext, None),
                 Some((24_000_000, delta, mid))
             );
         }
-        let base = encode_quote(9, delta, U256::exp10(18)).unwrap();
+        let base = encode_quote(9, delta, U256::exp10(18), None).unwrap();
         // Another version, an unknown flag, a stray ext word.
         assert_eq!(
-            decode_quote(base.header ^ (U256::from(3u8) << 200), &[]),
+            decode_quote(base.header ^ (U256::from(3u8) << 200), &[], None),
             None
         );
         assert_eq!(
-            decode_quote(base.header | (U256::from(2u8) << 192), &[]),
+            decode_quote(base.header | (U256::from(2u8) << 192), &[], None),
             None
         );
-        assert_eq!(decode_quote(base.header, &[U256::one()]), None);
+        assert_eq!(decode_quote(base.header, &[U256::one()], None), None);
         // A never-written lane: all zero.
-        assert_eq!(decode_quote(U256::zero(), &[]), None);
+        assert_eq!(decode_quote(U256::zero(), &[], None), None);
         // The wide flag without its word, with an inline mid, or with a zero word.
-        let wide = encode_quote(9, delta, U256::exp10(40)).unwrap();
-        assert_eq!(decode_quote(wide.header, &[]), None);
-        assert_eq!(decode_quote(wide.header | U256::one(), &wide.ext), None);
-        assert_eq!(decode_quote(wide.header, &[U256::zero()]), None);
+        let wide = encode_quote(9, delta, U256::exp10(40), None).unwrap();
+        assert_eq!(decode_quote(wide.header, &[], None), None);
+        assert_eq!(
+            decode_quote(wide.header | U256::one(), &wide.ext, None),
+            None
+        );
+        assert_eq!(decode_quote(wide.header, &[U256::zero()], None), None);
         // The wide flag on a mid that fits inline: PropAMM stores it, and this updater never
         // signs it.
-        assert_eq!(decode_quote(wide.header, &[U256::from(u128::MAX)]), None);
-        assert_eq!(decode_quote(wide.header, &[U256::exp10(19)]), None);
+        assert_eq!(
+            decode_quote(wide.header, &[U256::from(u128::MAX)], None),
+            None
+        );
+        assert_eq!(decode_quote(wide.header, &[U256::exp10(19)], None), None);
         // A spread of exactly a whole unit, which PropAMM refuses and this updater never
         // signs, and the largest one below it, which it does.
         let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
         let with_delta = |delta: U256| {
             (base.header & !(U256::from(u64::MAX) << DELTA_SHIFT)) | (delta << DELTA_SHIFT)
         };
-        assert_eq!(decode_quote(with_delta(unit), &[]), None);
+        assert_eq!(decode_quote(with_delta(unit), &[], None), None);
         assert_eq!(
-            decode_quote(with_delta(unit - 1), &[]),
+            decode_quote(with_delta(unit - 1), &[], None),
             Some((9, unit - 1, U256::exp10(18)))
+        );
+    }
+
+    fn steps(text: &str) -> crate::size_table::SizeTable {
+        crate::size_table::SizeTable::parse(text).unwrap()
+    }
+
+    /// The design's size-table vector, which `PropAMMSizeTable.t.sol` stores byte for byte:
+    /// the base quote under `FLAG_SIZE_TABLE`, with the table `10:0, 30:2, rest:5` in `ext`.
+    /// Beside a wide `mid` the table follows it, under both flags.
+    #[test]
+    fn a_size_table_matches_the_design_vector() {
+        let table = steps("10:0, 30:2, rest:5");
+        let delta = U256::from(5u64) * U256::exp10(14);
+        let quote = encode_quote(
+            24_000_000,
+            delta,
+            U256::from(1600u64) * U256::exp10(18),
+            Some(&table),
+        )
+        .unwrap();
+        assert_eq!(
+            quote.header,
+            hex("0x0000016e360001020001c6bf526340000000000000000056bc75e2d631000000")
+        );
+        assert_eq!(
+            quote.ext,
+            vec![hex(
+                "0x000300000000000000000000000000000000000001f4493e0000c8186a000000"
+            )]
+        );
+
+        let wide = encode_quote(24_000_000, delta, U256::exp10(40), Some(&table)).unwrap();
+        assert_eq!(
+            wide.header,
+            hex("0x0000016e360001030001c6bf5263400000000000000000000000000000000000")
+        );
+        assert_eq!(wide.ext, [vec![U256::exp10(40)], table.words()].concat());
+    }
+
+    /// PropAMM refuses a table whose first row brings the spread to a whole unit, so that is
+    /// never encoded either; without the table the same `delta` is.
+    #[test]
+    fn encode_quote_refuses_a_first_charge_that_takes_the_whole_spread() {
+        let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
+        let one_bp = steps("rest:1");
+        let first = U256::exp10(14);
+        assert!(encode_quote(1, unit - first, U256::one(), Some(&one_bp)).is_err());
+        assert!(encode_quote(1, unit - first - 1, U256::one(), Some(&one_bp)).is_ok());
+        assert!(encode_quote(1, unit - first, U256::one(), None).is_ok());
+        // A later row may charge the whole fill: it caps the block's fills, and PropAMM takes it.
+        assert!(
+            encode_quote(
+                1,
+                unit - first - 1,
+                U256::one(),
+                Some(&steps("10:1, rest:10000"))
+            )
+            .is_ok()
+        );
+    }
+
+    /// A quote reads back as this pair's only with this pair's table, word for word: a quote
+    /// without one, with another, or with words added or missing is not what it signed.
+    #[test]
+    fn decode_quote_reads_back_only_the_pairs_own_table() {
+        let delta = U256::from(5u64) * U256::exp10(14);
+        let table = steps("10:0, 30:2, rest:5");
+        let long = steps("1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, rest:8");
+        for mid in [U256::exp10(18), U256::exp10(40)] {
+            for t in [&table, &long] {
+                let quote = encode_quote(9, delta, mid, Some(t)).unwrap();
+                assert_eq!(
+                    decode_quote(quote.header, &quote.ext, Some(t)),
+                    Some((9, delta, mid))
+                );
+                assert_eq!(decode_quote(quote.header, &quote.ext, None), None);
+                let other = if t == &table { &long } else { &table };
+                assert_eq!(decode_quote(quote.header, &quote.ext, Some(other)), None);
+                let mut extra = quote.ext.clone();
+                extra.push(U256::zero());
+                assert_eq!(decode_quote(quote.header, &extra, Some(t)), None);
+                assert_eq!(
+                    decode_quote(quote.header, &quote.ext[..quote.ext.len() - 1], Some(t)),
+                    None
+                );
+            }
+            let bare = encode_quote(9, delta, mid, None).unwrap();
+            assert_eq!(decode_quote(bare.header, &bare.ext, Some(&table)), None);
+            // The table's words with the flag cleared.
+            let flagged = encode_quote(9, delta, mid, Some(&table)).unwrap();
+            let unflagged = flagged.header & !(U256::from(FLAG_SIZE_TABLE) << FLAGS_SHIFT);
+            assert_eq!(decode_quote(unflagged, &flagged.ext, Some(&table)), None);
+        }
+    }
+
+    /// Each word of the table raises the update's gas limit, which is not estimated.
+    #[test]
+    fn the_gas_limit_grows_with_the_tables_words() {
+        assert_eq!(update_gas_limit(None), UPDATE_GAS_LIMIT);
+        assert_eq!(
+            update_gas_limit(Some(&steps("rest:0"))),
+            UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS
+        );
+        let eighteen: Vec<String> = (1..=18).map(|i| format!("{i}:{i}")).collect();
+        assert_eq!(
+            update_gas_limit(Some(&steps(&eighteen.join(", ")))),
+            UPDATE_GAS_LIMIT + 3 * SIZE_TABLE_WORD_GAS
         );
     }
 
@@ -1440,7 +1640,7 @@ mod tests {
             &calldata[..4],
             &ethrex_common::utils::keccak(b"update(uint256,uint256,uint64,uint256[],bytes)")[..4]
         );
-        let quote = encode_quote(stamp.block, U256::from(5u64), U256::exp10(40)).unwrap();
+        let quote = encode_quote(stamp.block, U256::from(5u64), U256::exp10(40), None).unwrap();
         let decoded = decode_calldata(UPDATE_SIG, Bytes::from(calldata.clone())).unwrap();
         assert_eq!(
             decoded,

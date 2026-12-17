@@ -13,7 +13,7 @@ use ethrex_rpc::{
 use eyre::{Result, WrapErr, ensure, eyre};
 
 use crate::{
-    UPDATE_GAS_LIMIT, feed,
+    feed,
     landing::{decode_latest_quote, latest_quote_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
@@ -65,6 +65,7 @@ pub(crate) async fn push_update(
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
+        size_table: live.values.size_table(),
     };
 
     let parent = client
@@ -99,6 +100,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
+            update::update_gas_limit(live.values.size_table().as_deref()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -161,7 +163,7 @@ pub(crate) async fn push_update(
         signer.address(),
         calldata.into(),
         Overrides {
-            gas_limit: Some(UPDATE_GAS_LIMIT),
+            gas_limit: Some(update::update_gas_limit(params.size_table.as_deref())),
             nonce: Some(nonce),
             max_fee_per_gas: Some(next_block_max_fee(parent_base_fee, priority_fee)),
             max_priority_fee_per_gas: Some(priority_fee),
@@ -309,7 +311,7 @@ async fn confirm_and_verify(
     let (header, ext) = decode_latest_quote(&ret)
         .ok_or_else(|| eyre!("latestQuote returned something other than (uint256, uint256[])"))?;
     // `meta`, and with it the quote id, is not stored: the quote is all there is to compare.
-    let got = update::decode_quote(header, &ext);
+    let got = update::decode_quote(header, &ext, params.size_table.as_deref());
     let want = Some((stamp.block, delta, mid));
     if got != want {
         return Err(PostSendFailure {
@@ -327,8 +329,11 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
+    let table = params.size_table.as_ref().map_or(String::new(), |table| {
+        format!(" size charges {}", table.describe())
+    });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{table}{id}",
         params.target,
         params.lane,
         stamp.block
@@ -413,6 +418,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
@@ -491,6 +497,7 @@ mod tests {
             pricing: PricingSpec::for_tests("low", &[]),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };

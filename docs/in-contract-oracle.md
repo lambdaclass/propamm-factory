@@ -3,9 +3,9 @@
 Move price storage and updater permissions out of the external `PrioUpdateRegistry` (`oracle`)
 and into `PropAMM` itself.
 
-v1.0 covers only what `main` has today (`delta`, `mid`, and `quote_id`), plus multi-pair updates:
-one transaction can quote several pairs (`updateMany`). Bigger features like PR #49 (size tables)
-and `feat/retail-flow` (`retail_delta`) plug in later as separate upgrades.
+v1.0 covers what `main` has today (`delta`, `mid`, and `quote_id`), plus multi-pair updates:
+one transaction can quote several pairs (`updateMany`), and size tables (`FLAG_SIZE_TABLE`, which
+supersedes PR #49). `feat/retail-flow` (`retail_delta`) plugs in later as a separate upgrade.
 
 The in-contract oracle is **the standard**, not an extension: every PropAMM stores its own quotes,
 nothing advertises or detects it (no ERC-165 id, no `updateFormat()`), and no implementation reads
@@ -15,7 +15,8 @@ a registry, not even as a fallback for upgraded proxies.
 `contracts/src/PropAMMFactory.sol`, `contracts/src/interfaces/IPropAMMOracle.sol`),
 `quote-updater`, which sends single-pair `update` and reads quotes back with `latestQuote`, and
 the tooling around them (the e2e and stocks mocks, the `Makefile` local stack, the alert rules
-and the operator docs). Not yet done: the builder confirmations below, the elzorro2 fork test
+and the operator docs), and size tables in the contracts (`contracts/src/SizeTable.sol`),
+`quote-updater` and the backoffice (a pair's `size_charges`). Not yet done: the builder confirmations below, the elzorro2 fork test
 run, the diff audit, and any deployment.
 
 ---
@@ -93,14 +94,16 @@ address private __DEPRECATED_oracle;                                  // slot 2 
 mapping(address account => bool) public isPauser;                     // slot 3 (pausers, PR #42)
 mapping(address account => bool) public isUpdater;                    // slot 4
 mapping(uint256 pairKey => PairQuote) internal pairQuotes;            // slot 5
+mapping(uint256 pairKey => uint256[2]) public fills;                  // slot 6 (size tables)
 ```
 
 `isUpdater` must never take slot 3: both are `mapping(address => bool)`, so on an instance that
 had added pausers every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays`
 pins every slot, and two mutants (`layout:` in `run_mutants.py`) check the tests notice a reorder.
 
-Plain slots rather than an ERC-7201 namespace: other branches that add state (PR #49,
-`feat/retail-flow`) must append after slot 5 and land in a fixed order.
+Plain slots rather than an ERC-7201 namespace: other branches that add state
+(`feat/retail-flow`) must append after slot 6 and land in a fixed order. The mutant
+`layout: the fills take the quotes' slot` checks the tests notice `fills` moving.
 
 **Older proxies:** proxies from before commit 86c6b64 have another layout (`__DEPRECATED_vault` at
 slot 0, `pairVaults` at slot 3) and must never be upgraded onto this one; check each proxy's layout
@@ -139,12 +142,41 @@ bit 255        208 207     200 199     192 191        128 127                   
 - `mid` (128 bits, at `1e18`): covers prices up to `~3.4e20` whole `token1` per `token0`. Must be
   nonzero unless `FLAG_WIDE_MID` is set (then it must be `0`).
 - `delta` (64 bits, at `1e18`): must be `< 1e18`.
-- `flags` (8 bits): bitmask of optional features. In v1.0 only bit 0 (`FLAG_WIDE_MID = 0x01`) is
-  valid. Any other bit reverts.
+- `flags` (8 bits): bitmask of optional features. Bits 0 (`FLAG_WIDE_MID = 0x01`) and 1
+  (`FLAG_SIZE_TABLE = 0x02`) are valid. Any other bit reverts. Each set flag appends its words to
+  `ext` in bit order, and `ext` must hold exactly those.
   - When `FLAG_WIDE_MID` is set, `ext` has 1 word holding the full `uint256 mid` (`!= 0`).
-  - When clear, `ext` must be empty.
+  - When `FLAG_SIZE_TABLE` is set, the size table's words follow (see below).
+  - When neither is set, `ext` must be empty.
 - `version` (8 bits): must be `1` in v1.0. Never moves.
 - `blockNumber` (48 bits): must equal `block.number`.
+
+### Size table (`FLAG_SIZE_TABLE`)
+
+A size table replaces the fixed impact (1 bp for a fill of the whole vault) with rows of "up to
+this share of the vault, this much more on top of `delta`". It takes `ceil(n / 6)` words for `n`
+rows. The first word holds `n` (`1..255`) in bits `240..247`; row `i` sits at bit `40 * (i % 6)`
+of word `i / 6`, as `end (20) | charge (20)`:
+
+- `charge`: millionths of the fill (0.01 bp, `1e12` at `1e18`). Rows never charge less than the
+  one before. A row whose charge brings `delta` to a whole unit leaves a fill nothing: a cap on
+  what the block fills in that direction.
+- `end`: millionths of the vault where the row ends. Ends rise strictly; the last row's end is
+  `0`, and it runs on without end.
+- Every bit no row uses is `0`, and `delta + charge₀ · 1e12 < 1e18` (else `SpreadTooWide`), so
+  the smallest fill always gets something.
+
+`update` checks all of that before storing (`SizeTable.check`), so pricing never meets a
+malformed table. A fill pays `delta` plus the average charge over the shares `[from, to)` of the
+vault it spans, both rounded up. A share is what the fill is worth at the mid over the vault's
+`tokenOut` balance at the block's first fill in that direction.
+
+`fills[pairKey][side]` (`side` 0 when `tokenIn < tokenOut`) packs
+`block (48) | ref (104) | filled (104)`: the block, the vault's `tokenOut` balance at its first
+fill, and what the block's fills are worth at the mid. A word from another block reads as
+nothing filled, so the count starts over each block and a second update in the same block keeps
+it. A vault or a count past `2^104` reverts `FilledOverflow`. `quoteFillable` walks the rows from
+the count and stops before a cap row; past one it answers `(0, 0)`.
 
 ### `meta` (calldata only)
 
@@ -247,6 +279,18 @@ function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256
     } else {
         require(uint128(header) != 0, InvalidMid(pairKey));
     }
+    if (flags & FLAG_SIZE_TABLE != 0) {
+        require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+        (uint256 n, uint256 words) = SizeTable.size(ext[cursor]);
+        require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));
+        uint256 firstCharge = SizeTable.check(ext[cursor:cursor + words], n);
+        require(delta + firstCharge < SPREAD_SCALE, SpreadTooWide(delta + firstCharge));
+        uint256 from = flags & FLAG_WIDE_MID;
+        for (uint256 k = 0; k < words; k++) {
+            _setExt(q, from + k, ext[cursor + k]); // inlineExt[0..3], then overflowExt
+        }
+        cursor += words;
+    }
     q.header = header;
     return cursor;
 }
@@ -288,7 +332,8 @@ matches `block.number` is already valid:
   (all zero) is never fresh, not even at block 0.
 - **`_pricing`** reads `header` (1 `SLOAD`), makes the same freshness check, reads `delta`, and
   reads `mid` from `header` (or `inlineExt[0]` if `FLAG_WIDE_MID` is set). With no fresh quote it
-  reverts `StaleQuote(pairKey, quotedBlock)`.
+  reverts `StaleQuote(pairKey, quotedBlock)`. Under `FLAG_SIZE_TABLE` it also reads the table's
+  words and the direction's `fills` word, and `swap` rewrites that word.
 - **Not caught on write:** `_pricing` multiplies `mid` by `10^d`, `d` being `token1`'s
   decimals, in either direction. A wide `mid` past `2^256 / 10^d` (~1.16e41 at the 36-decimal
   maximum, ~1.16e71 for a 6-decimal `token1`) is stored, `isActive` answers true, and every
@@ -321,36 +366,46 @@ One set per instance; any updater may quote any pair.
 Measured with `forge test` (`contracts/snapshots/PropAMMGasTest.json`): gas inside the call, from
 cold storage, without the transaction's 21,000 base cost or calldata. The "before" column is the
 snapshot on `main` at `cbf2036`, which reads prices through `MockPUR`, so the real registry's
-figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per cold call).
+figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per cold call). The
+in-contract figures include size tables' support (`FLAG_SIZE_TABLE`), which costs a quote
+without a table ~300 gas and a `swap` ~350.
 
 ### Taker / router
 
 | Call | Before (registry) | In-contract v1.0 | Saved |
 |---|---|---|---|
-| `isActive` (cold) | 29,383 | **18,348** | 11,035 |
-| `quote` (cold) | 39,174 | **28,167** | 11,007 |
-| `quoteFillable` (cold) | 44,435 | **33,444** | 10,991 |
-| `quote` after `isActive` | 15,674 | **13,167** | 2,507 |
-| `quote` (warm) | 9,174 | **6,667** | 2,507 |
-| `swap` (warm, after `quoteFillable`) | 68,599 | **66,093** | 2,506 |
+| `isActive` (cold) | 29,383 | **18,370** | 11,013 |
+| `quote` (cold) | 39,174 | **28,478** | 10,696 |
+| `quoteFillable` (cold) | 44,435 | **33,969** | 10,466 |
+| `quote` after `isActive` | 15,674 | **13,478** | 2,196 |
+| `quote` (warm) | 9,174 | **6,978** | 2,196 |
+| `swap` (warm, after `quoteFillable`) | 68,599 | **66,438** | 2,161 |
+
+Under a size table (USDC/USDT, a 3-row table, so not the same pair as the rows above): `quote`
+(cold) **36,033**, two more cold reads (the table's word and the direction's `fills`); `swap`
+(warm, after `quoteFillable`, the `fills` word already written in an earlier block) **58,172**.
+A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 
 ### Updater
 
 | Call | Gas in the call | Note |
 |---|---|---|
-| `update`, one pair | **13,641** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
-| `update`, wide `mid` | **18,704** | 2 `SSTORE`s |
-| `updateMany`, four pairs | **30,560** | vs 4 × 13,641 = 54,564, plus 3 × 21,000 base saved |
+| `update`, one pair | **13,709** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
+| `update`, wide `mid` | **18,778** | 2 `SSTORE`s |
+| `update`, 3-row size table | **19,009** | header `SSTORE`, the table's word rewritten unchanged, and its checks |
+| `updateMany`, four pairs | **30,701** | vs 4 × 13,709 = 54,836, plus 3 × 21,000 base saved |
 
 Each extra pair in a batch costs ~5.6k gas of execution (its `SSTORE`; auth is paid once) plus its
-calldata (two more words, ~1k gas), against ~34.6k plus calldata for its own transaction (21,000
-base + 13,641). These figures are recorded, not guarded: CI regenerates the snapshot rather than
+calldata (two more words, ~1k gas), against ~34.7k plus calldata for its own transaction (21,000
+base + 13,709). A size table's word is a fresh slot (22,100) the first time an update writes it;
+`quote-updater` raises the update's gas limit by 25,000 per word. These figures are recorded, not guarded: CI regenerates the snapshot rather than
 failing on a change, so re-measure before quoting them.
 
 ### Updater transactions
 
 Whole transactions on anvil (Foundry 1.9.0, Osaka), receipt `gasUsed`: 21,000 base, calldata and
-execution. The registry is `flashbots/priority-update-registry` at `8701e8e`, called with the
+execution, measured before size tables (at `aaf9d4a`; the table support adds ~70 gas to an
+update without one). The registry is `flashbots/priority-update-registry` at `8701e8e`, called with the
 slots `quote-updater` sends it today: `[delta, mid]`, plus `quote_id` as a third when it has one.
 "Steady" is a pair already written in an earlier block, the usual case.
 
@@ -478,27 +533,23 @@ blocks if the owner batch and the updater switch are coordinated.
 
 ---
 
-## Future upgrades (PR #49, retail flow, etc.)
+## Future upgrades (retail flow, etc.)
 
-`PairQuote` already has `inlineExt[4]` + `overflowExt`, and `header` reserves `flags` bits `1..7`
+`PairQuote` already has `inlineExt[4]` + `overflowExt`, and `header` reserves `flags` bits `2..7`
 and `version`. Future upgrades need **no storage migration** and **no `version` bump**.
 
 Each new feature takes the next `flags` bit and appends its own words to `ext[]` in bit order. When
 a feature is off, it adds 0 words. Old contracts reject unknown flag bits on write.
 
-- **PR #49 — Size tables (`FLAG_SIZE_TABLE = 0x02`):**
-  - Appends `ceil(n / 6)` words to `ext[]`. The first word stores row count `n` (`1..255`) in bits
-    `240..247` and up to 6 × 40-bit rows (`20b end | 20b charge`) in bits `0..239`. Next words hold
-    6 rows each.
-  - 1–6 rows = **2 total slots** (`header` + `inlineExt[0]`), even with `quote_id` on.
-  - Validate row order on write in `update(...)` so `isActive` stays unchanged.
-  - Key `fills[pairKey][side]` by `uint32(block.number)` instead of timestamp.
-  - `SUPPORTED_FLAGS` becomes `0x03`.
+- **Size tables (`FLAG_SIZE_TABLE = 0x02`): implemented**, superseding PR #49 (which was built on
+  the registry). See [Size table](#size-table-flag_size_table). 1–6 rows = **2 total slots**
+  (`header` + `inlineExt[0]`), even with `quote_id` on; `fills` is keyed per block, not per
+  timestamp. `SUPPORTED_FLAGS` is `0x03`.
 - **Retail flow (`FLAG_RETAIL_DELTA = 0x04`):**
   - Appends 1 word: `uint64 retailDelta` at `1e18` (`<= delta`) in bits `0..63`.
   - `_pricing` only reads this word when `msg.sender` is an attested Facilitator, so regular swaps
     pay **0 extra `SLOAD`s** even when retail flow is enabled.
-  - Completely independent from PR #49—both branches can land in either order.
+  - Independent of size tables: its word follows the table's.
 - **Asymmetric tables / spreads (`FLAG_ASYM_TABLE = 0x08`):**
   - Appends a sell-side table; takers only read the side they trade.
 - **Breaking header change (if ever needed):**
@@ -547,13 +598,13 @@ header: 0x0000016e360001010001c6bf5263400000000000000000000000000000000000
 ext[0]: 0x0000000000000000000000000000001d6329f1c35ca4bfabb9f5610000000000
 ```
 
-**Future PR #49 (`flags = 0x02`, rejected by v1.0) — 3-row table `10:0, 30:2, rest:5` (2 slots):**
+**Size table (`flags = 0x02`) — 3-row table `10:0, 30:2, rest:5` (2 slots):**
 ```
 header: 0x0000016e360001020001c6bf526340000000000000000056bc75e2d631000000
 ext[0]: 0x000300000000000000000000000000000000000001f4493e0000c8186a000000
 ```
 
-**Future PR #49 + retail flow (`flags = 0x06`, rejected by v1.0) — table + `retailDelta = 1 bp` (3 slots):**
+**Future: size table + retail flow (`flags = 0x06`, rejected until retail flow lands) — table + `retailDelta = 1 bp` (3 slots):**
 ```
 header: 0x0000016e360001060001c6bf526340000000000000000056bc75e2d631000000
 ext[0]: 0x000300000000000000000000000000000000000001f4493e0000c8186a000000
@@ -574,4 +625,6 @@ ext[1]: 0x00000000000000000000000000000000000000000000000000005af3107a4000
 5. Per live proxy: the owner batch (revoke registry keys, upgrade, add updaters), then start the
    updated `quote-updater`, then verify landings.
 6. Deploy Factory v2 and call `disableCreation()` on Factory v1.
-7. Rebase PR #49 (`FLAG_SIZE_TABLE`) and `feat/retail-flow` (`FLAG_RETAIL_DELTA`) on top.
+7. ~~Size tables (`FLAG_SIZE_TABLE`) on top, superseding PR #49.~~ Done: contracts,
+   `quote-updater` (`size_charges`), the backoffice field and `--check`'s probe of `fills`.
+   Rebase `feat/retail-flow` (`FLAG_RETAIL_DELTA`) on top.

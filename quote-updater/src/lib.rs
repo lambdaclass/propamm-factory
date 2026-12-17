@@ -123,6 +123,7 @@ mod rpc;
 mod rpc_mock;
 mod secrets;
 mod service;
+mod size_table;
 mod state;
 pub mod stocks;
 mod supervisor;
@@ -143,7 +144,7 @@ use std::time::Duration;
 // Shared with `config` (static deltas at parse time) and `preflight` (runway pricing),
 // which reach them as `crate::…`, keeping one definition for both send paths and every
 // check that prices an update.
-pub(crate) use update::{UPDATE_GAS_LIMIT, ensure_fits_header};
+pub(crate) use update::ensure_fits_header;
 // The items other modules reach as `crate::…`. Re-exported from the modules they moved
 // to, so nothing outside this file had to change when main.rs was split.
 pub(crate) use landing::{

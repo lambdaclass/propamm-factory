@@ -74,7 +74,8 @@ pub(crate) enum Landing {
 /// quote, wrong `asset_pairs` semantics and a missed slot that makes `maxTs` wrong all
 /// render identically to success until something reads the quote.
 ///
-/// `signed` is every `(delta, mid)` this pair signed for the block. The block alone cannot
+/// `signed` is every `(delta, mid)` this pair signed for the block, all with `params`'s size
+/// table, which a quote must carry word for word to be its. The block alone cannot
 /// say whose update the pair holds: the instance takes a quote only in the block its header
 /// names, so every write to a pair in one block is stamped alike, and another key's write
 /// used to be booked here as this pair's update landing.
@@ -96,12 +97,12 @@ pub(crate) async fn verify_landed(
     client: &EthClient,
     metrics: &metrics::PairMetrics,
     opts: &SendOpts,
-    lane: U256,
+    params: &crate::update::UpdateParams,
     block: u64,
     signed: &HashSet<(U256, U256)>,
     signer: (Address, u64),
 ) -> Landing {
-    let Ok(calldata) = latest_quote_calldata(lane) else {
+    let Ok(calldata) = latest_quote_calldata(params.lane) else {
         return Landing::Unknown;
     };
     // Pinned to the target block: at `latest` a later block's update would answer for this
@@ -126,7 +127,7 @@ pub(crate) async fn verify_landed(
     let Some((header, ext)) = decode_latest_quote(&ret) else {
         return Landing::Unknown;
     };
-    match held_at(block, header, &ext, signed) {
+    match held_at(block, header, &ext, signed, params.size_table.as_deref()) {
         Held::Missed => return Landing::Missed,
         Held::Signed => return Landing::Landed,
         Held::Unsignable => return Landing::Foreign,
@@ -195,11 +196,17 @@ enum Held {
     Unsignable,
 }
 
-fn held_at(block: u64, header: U256, ext: &[U256], signed: &HashSet<(U256, U256)>) -> Held {
+fn held_at(
+    block: u64,
+    header: U256,
+    ext: &[U256],
+    signed: &HashSet<(U256, U256)>,
+    table: Option<&crate::size_table::SizeTable>,
+) -> Held {
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
         return Held::Missed;
     }
-    match crate::update::decode_quote(header, ext) {
+    match crate::update::decode_quote(header, ext, table) {
         Some((_, delta, mid)) if signed.contains(&(delta, mid)) => Held::Signed,
         Some(_) => Held::Unsigned,
         None => Held::Unsignable,
@@ -313,10 +320,11 @@ pub(crate) fn runway_check(
     address: Address,
     balance: Option<U256>,
     base_fee: Option<U256>,
+    gas_limit: u64,
 ) -> RunwayCheck {
     // Through `runway_row`, not a second derivation, for the reason its own doc gives: one
     // key must not be priced two ways.
-    let (runway, warning) = preflight::runway_row(address, balance, base_fee);
+    let (runway, warning) = preflight::runway_row(address, balance, base_fee, gas_limit);
     let alert = warning.or_else(|| {
         // `runway_row` leaves an unreadable base fee to the report-level warning, which
         // only startup prints; mid-run there is no such line, so say it here.
@@ -346,8 +354,8 @@ pub(crate) fn runway_check(
 mod tests {
     use super::*;
     use crate::{
-        RUNWAY_CHECK_BLOCKS, UPDATE_GAS_LIMIT,
-        update::{self, BLOCK_TIME_SECS},
+        RUNWAY_CHECK_BLOCKS,
+        update::{self, BLOCK_TIME_SECS, UPDATE_GAS_LIMIT},
     };
 
     #[test]
@@ -368,10 +376,10 @@ mod tests {
         const BLOCK: u64 = 1_000;
         let quote = |delta: u64, mid: u64| (U256::from(delta), U256::from(mid));
         let stored = |block: u64, delta: u64, mid: u64| {
-            crate::update::encode_quote(block, U256::from(delta), U256::from(mid)).unwrap()
+            crate::update::encode_quote(block, U256::from(delta), U256::from(mid), None).unwrap()
         };
         let held = |q: crate::update::EncodedQuote, signed: &HashSet<(U256, U256)>| {
-            held_at(BLOCK, q.header, &q.ext, signed)
+            held_at(BLOCK, q.header, &q.ext, signed, None)
         };
         // Two versions signed during the block: the price moved once.
         let signed: HashSet<(U256, U256)> = [quote(5, 4_000), quote(5, 4_001)].into();
@@ -381,8 +389,11 @@ mod tests {
         // A wide mid is read from `ext`.
         let wide = U256::from(u128::MAX) + 1;
         let wide_signed: HashSet<(U256, U256)> = [(U256::from(5), wide)].into();
-        let q = crate::update::encode_quote(BLOCK, U256::from(5), wide).unwrap();
-        assert_eq!(held_at(BLOCK, q.header, &q.ext, &wide_signed), Held::Signed);
+        let q = crate::update::encode_quote(BLOCK, U256::from(5), wide, None).unwrap();
+        assert_eq!(
+            held_at(BLOCK, q.header, &q.ext, &wide_signed, None),
+            Held::Signed
+        );
 
         // Another price for this block: the mid, the spread, or both.
         assert_eq!(held(stored(BLOCK, 5, 400_000), &signed), Held::Unsigned);
@@ -390,7 +401,7 @@ mod tests {
         // A quote for the block in a shape this pair never signs: a stray `ext` word.
         let q = stored(BLOCK, 5, 4_000);
         assert_eq!(
-            held_at(BLOCK, q.header, &[U256::one()], &signed),
+            held_at(BLOCK, q.header, &[U256::one()], &signed, None),
             Held::Unsignable
         );
 
@@ -398,7 +409,33 @@ mod tests {
         // and so is a pair never quoted at all.
         assert_eq!(held(stored(BLOCK - 1, 5, 400_000), &signed), Held::Missed);
         assert_eq!(held(stored(BLOCK - 1, 5, 4_000), &signed), Held::Missed);
-        assert_eq!(held_at(BLOCK, U256::zero(), &[], &signed), Held::Missed);
+        assert_eq!(
+            held_at(BLOCK, U256::zero(), &[], &signed, None),
+            Held::Missed
+        );
+    }
+
+    /// A pair with size charges signs every price with its table, so a stored quote is its
+    /// own only with that table, word for word: the price it signed without the table, or
+    /// with another, is a shape it never signs, which reads as a foreign write.
+    #[test]
+    fn a_pair_with_size_charges_lands_only_its_own_table() {
+        const BLOCK: u64 = 1_000;
+        let parse = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let (own, other) = (parse("10:0, rest:5"), parse("10:0, rest:6"));
+        let (delta, mid) = (U256::from(5), U256::from(4_000));
+        let signed: HashSet<(U256, U256)> = [(delta, mid)].into();
+        let stored = |table: Option<&crate::size_table::SizeTable>| {
+            crate::update::encode_quote(BLOCK, delta, mid, table).unwrap()
+        };
+        let held =
+            |q: crate::update::EncodedQuote| held_at(BLOCK, q.header, &q.ext, &signed, Some(&own));
+
+        assert_eq!(held(stored(Some(&own))), Held::Signed);
+        assert_eq!(held(stored(None)), Held::Unsignable);
+        assert_eq!(held(stored(Some(&other))), Held::Unsignable);
+        let moved = crate::update::encode_quote(BLOCK, delta, mid + 1, Some(&own)).unwrap();
+        assert_eq!(held(moved), Held::Unsigned);
     }
 
     /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own
@@ -425,30 +462,26 @@ mod tests {
         let signed: HashSet<(U256, U256)> = [(delta, mid)].into();
         // The mock's nonce is zero: this key landed nothing, so another price is not its own.
         let signer = (Address::from_slice(&[0x55; 20]), 0);
-        let read = || {
-            verify_landed(
-                &client,
-                &metrics,
-                &opts,
-                U256::from(7),
-                101,
-                &signed,
-                signer,
-            )
+        let params = update::UpdateParams {
+            target: opts.target,
+            lane: U256::from(7),
+            chain_id: opts.chain_id,
+            size_table: None,
         };
+        let read = || verify_landed(&client, &metrics, &opts, &params, 101, &signed, signer);
 
-        let own = update::encode_quote(101, delta, mid).unwrap();
+        let own = update::encode_quote(101, delta, mid, None).unwrap();
         rpc.set_latest_quote(own.header, own.ext);
         assert_eq!(read().await, Landing::Landed);
 
         rpc.set_latest_quote(U256::zero(), Vec::new());
         assert_eq!(read().await, Landing::Missed);
 
-        let older = update::encode_quote(100, delta, mid).unwrap();
+        let older = update::encode_quote(100, delta, mid, None).unwrap();
         rpc.set_latest_quote(older.header, older.ext);
         assert_eq!(read().await, Landing::Missed);
 
-        let other = update::encode_quote(101, delta, U256::exp10(19)).unwrap();
+        let other = update::encode_quote(101, delta, U256::exp10(19), None).unwrap();
         rpc.set_latest_quote(other.header, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
 
@@ -467,7 +500,7 @@ mod tests {
         rpc.set_nonce(1);
         assert_eq!(read().await, Landing::Landed);
         let unsignable = U256::from(3) << 200 ^ other.header;
-        assert_eq!(update::decode_quote(unsignable, &other.ext), None);
+        assert_eq!(update::decode_quote(unsignable, &other.ext, None), None);
         rpc.set_latest_quote(unsignable, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
         // The same for the one such shape PropAMM stores: the wide flag on a mid that fits
@@ -632,7 +665,8 @@ mod tests {
             runway_check(
                 address,
                 Some(per_update * (preflight::LOW_RUNWAY + 1)),
-                Some(base_fee)
+                Some(base_fee),
+                UPDATE_GAS_LIMIT,
             )
             .alert,
             None
@@ -642,6 +676,7 @@ mod tests {
             address,
             Some(per_update * (preflight::LOW_RUNWAY - 1)),
             Some(base_fee),
+            UPDATE_GAS_LIMIT,
         )
         .alert
         .expect("a key below LOW_RUNWAY must be reported");
@@ -649,12 +684,12 @@ mod tests {
 
         // A balance that could not be read must not pass as a comfortable one — the
         // failure mode this whole check exists for is a key going quiet.
-        let unread = runway_check(address, None, Some(base_fee))
+        let unread = runway_check(address, None, Some(base_fee), UPDATE_GAS_LIMIT)
             .alert
             .expect("an unreadable balance is not a healthy balance");
         assert!(unread.contains("unknown"), "unexpected wording: {unread}");
         assert!(
-            runway_check(address, Some(per_update * 5_000u64), None)
+            runway_check(address, Some(per_update * 5_000u64), None, UPDATE_GAS_LIMIT)
                 .alert
                 .is_some()
         );
@@ -666,7 +701,12 @@ mod tests {
         let base_fee = U256::from(1_000_000_000u64); // 1 gwei
         let per_update = U256::from(UPDATE_GAS_LIMIT) * base_fee;
 
-        let priced = runway_check(address, Some(per_update * 8_333u64), Some(base_fee));
+        let priced = runway_check(
+            address,
+            Some(per_update * 8_333u64),
+            Some(base_fee),
+            UPDATE_GAS_LIMIT,
+        );
         assert_eq!(priced.runway, 8_333.0, "a readable balance prices exactly");
         assert_eq!(priced.balance_wei, (per_update * 8_333u64).as_u128() as f64);
         assert_eq!(priced.alert, None, "8333 updates is not worth a line");
@@ -676,7 +716,7 @@ mod tests {
         // NaN because every comparison PusherSignerNearlyDry makes against it is false —
         // the same device `Metrics::for_pair`'s doc comment describes for a gauge that has
         // never been recorded, applied to one that has stopped being.
-        let unread = runway_check(address, None, Some(base_fee));
+        let unread = runway_check(address, None, Some(base_fee), UPDATE_GAS_LIMIT);
         assert!(
             unread.runway.is_nan(),
             "an unreadable balance is not a runway"

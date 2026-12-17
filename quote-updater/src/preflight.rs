@@ -319,6 +319,21 @@ pub fn authorization_failure(
     }
 }
 
+/// The failure to record for a pair with `size_charges` on a target whose `fills(lane, 0)`
+/// did not answer a uint256: a PropAMM from before size tables has no such getter and refuses
+/// `FLAG_SIZE_TABLE`, so every update the pair sends would revert. As with `isUpdater`, a
+/// check that did not run fails the pair too, and says it could not tell which.
+pub fn size_table_failure(target: Address, lane: U256, answered: bool) -> Option<String> {
+    (!answered).then(|| {
+        format!(
+            "this pair sets size_charges, and {target:#x} did not answer fills({lane:#x}, 0): \
+             a PropAMM from before size tables refuses FLAG_SIZE_TABLE, so every update would \
+             revert. Upgrade the target, or remove size_charges; if the RPC endpoint failed \
+             instead, run the check again"
+        )
+    })
+}
+
 /// What a pair's row should say about funding, from a balance and a base fee that may each
 /// have been unreadable: the runway to render, and one warning if there is anything to say.
 ///
@@ -331,6 +346,7 @@ pub fn runway_row(
     updater: Address,
     balance: Option<U256>,
     base_fee: Option<U256>,
+    gas_limit: u64,
 ) -> (Option<u64>, Option<String>) {
     let Some(balance) = balance else {
         return (
@@ -343,7 +359,7 @@ pub fn runway_row(
     };
     // `None` (rather than a computed value) when the base fee could not be read — the
     // report-level warning about that covers every pair at once, so no per-row line here.
-    let runway = base_fee.map(|fee| runway_updates(balance, UPDATE_GAS_LIMIT, fee));
+    let runway = base_fee.map(|fee| runway_updates(balance, gas_limit, fee));
     let warning = match runway {
         Some(0) => Some(format!(
             "{updater:#x} has no ETH; its updates cannot pay base fee"
@@ -730,7 +746,7 @@ pub fn render_prices(rows: &[PriceRow], price_decimals: u32) -> String {
 }
 
 use crate::{
-    UPDATE_GAS_LIMIT, call_view,
+    call_view,
     config::{Config, resolve_keys},
     decode_return_data,
     pricing::CallOutcome,
@@ -746,6 +762,7 @@ use eyre::Result;
 
 const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
+const FILLS_SIG: &str = "fills(uint256,uint256)";
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
 
@@ -949,7 +966,12 @@ pub async fn build_report(
                     row.authorized,
                 ));
 
-                let (runway, warning) = runway_row(updater, balance.ok(), base_fee);
+                let (runway, warning) = runway_row(
+                    updater,
+                    balance.ok(),
+                    base_fee,
+                    crate::update::update_gas_limit(spec.size_table.as_ref()),
+                );
                 row.runway = runway;
                 row.warnings.extend(warning);
             }
@@ -975,6 +997,21 @@ pub async fn build_report(
             let answer = call_view(client, config.target, calldata, None, None)
                 .await
                 .ok();
+            if spec.size_table.is_some() {
+                let calldata = encode_calldata(
+                    FILLS_SIG,
+                    &[Value::Uint(spec.lane), Value::Uint(U256::zero())],
+                )?;
+                let fills = call_view(client, config.target, calldata, None, None)
+                    .await
+                    .ok();
+                let answered = matches!(
+                    decode_one("r(uint256)", fills.as_deref()),
+                    Some(Value::Uint(_))
+                );
+                row.failures
+                    .extend(size_table_failure(config.target, spec.lane, answered));
+            }
             match check_registered_pair(answer.as_deref()) {
                 RegisteredPair::Registered(vault) => {
                     row.vault = Some(vault);
@@ -1165,6 +1202,7 @@ fn band_warning(spec: &crate::config::PairSpec) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::UPDATE_GAS_LIMIT;
 
     /// A pair with no `min_mid`/`max_mid` says so when something could push its mid
     /// anywhere: a feed, or a custom pricer, which nothing but `delta < 1` and a nonzero
@@ -1732,6 +1770,66 @@ mod tests {
             failures[0]
         );
         assert!(failures[0].contains("registry-era"), "{}", failures[0]);
+    }
+
+    /// A pair with `size_charges` publishes `FLAG_SIZE_TABLE`, which a PropAMM from before
+    /// size tables refuses: every update would revert. The target answers whether it reads
+    /// them through `fills(uint256,uint256)`, and one that does not fails the pair; a pair
+    /// without the table is not asked.
+    #[tokio::test]
+    async fn a_pair_with_size_charges_fails_on_a_target_without_fills() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let config_with = |charges: &str| {
+            crate::config::parse_config(
+                &format!(
+                    "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+                     [[pairs]]\n\
+                     tokens  = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+                     \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+                     key_env = \"UPDATER_KEY_USDC_USDT\"\n\
+                     {charges}\
+                     pricing = {{ kind = \"fixed\", mid = \"1.0001\", delta = \"0.0002\" }}\n\
+                     [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n"
+                ),
+                18,
+            )
+            .unwrap()
+        };
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        let kinds = crate::kinds::Kinds::shipped();
+        rpc.set_vault(Address::from_low_u64_be(0x99));
+        let table_failures = |report: &Report| -> Vec<String> {
+            report.rows[0]
+                .failures
+                .iter()
+                .filter(|f| f.contains("size_charges"))
+                .cloned()
+                .collect()
+        };
+        let with = config_with("size_charges = \"10:0, rest:5\"\n");
+        let without = config_with("");
+
+        let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(table_failures(&report), Vec::<String>::new());
+
+        rpc.set_revert("fills(uint256,uint256)", Vec::new());
+        let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert!(!report.ok());
+        let failures = table_failures(&report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("FLAG_SIZE_TABLE"), "{}", failures[0]);
+
+        let report = build_report(&client, &without, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(table_failures(&report), Vec::<String>::new());
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.
@@ -2339,6 +2437,22 @@ mod tests {
         assert!(text.contains("≈ 1 in the market's own direction"), "{text}");
     }
 
+    /// A pair's runway is priced at its own gas limit: a size table raises it, so the same
+    /// balance funds fewer of that pair's updates.
+    #[test]
+    fn the_runway_is_priced_at_the_pairs_gas_limit() {
+        let updater = Address::from_low_u64_be(0xaaa1);
+        let base_fee = U256::from(1_000_000_000u64);
+        let balance = U256::from(UPDATE_GAS_LIMIT) * base_fee * 1_000u64;
+        let (plain, _) = runway_row(updater, Some(balance), Some(base_fee), UPDATE_GAS_LIMIT);
+        assert_eq!(plain, Some(1_000));
+        let table = crate::size_table::SizeTable::parse("10:0, rest:5").unwrap();
+        let limit = crate::update::update_gas_limit(Some(&table));
+        let (with_table, _) = runway_row(updater, Some(balance), Some(base_fee), limit);
+        assert_eq!(with_table, Some(balance.as_u64() / (limit * 1_000_000_000)),);
+        assert!(with_table < plain);
+    }
+
     /// An `isUpdater` call that failed did not answer "no". The remedy for a real "no" is a
     /// mainnet transaction, so handing it out for an unreadable answer costs money and
     /// teaches the operator nothing — they authorize an already-authorized key, watch the
@@ -2382,7 +2496,7 @@ mod tests {
         let updater = Address::from_low_u64_be(0xaaa1);
         let base_fee = U256::from(1_000_000_000u64);
 
-        let (runway, warning) = runway_row(updater, None, Some(base_fee));
+        let (runway, warning) = runway_row(updater, None, Some(base_fee), UPDATE_GAS_LIMIT);
         assert_eq!(
             runway, None,
             "an unreadable balance must not price a runway at all"
@@ -2417,7 +2531,12 @@ mod tests {
         // "has no ETH" warning must survive the fix that stopped fabricating it.
         let updater = Address::from_low_u64_be(0xaaa1);
         let base_fee = U256::from(1_000_000_000u64);
-        let (runway, warning) = runway_row(updater, Some(U256::zero()), Some(base_fee));
+        let (runway, warning) = runway_row(
+            updater,
+            Some(U256::zero()),
+            Some(base_fee),
+            UPDATE_GAS_LIMIT,
+        );
         assert_eq!(runway, Some(0));
         let warning = warning.expect("a key with no ETH must be warned about");
         assert!(
@@ -2427,13 +2546,22 @@ mod tests {
 
         // And a low-but-nonzero balance keeps its own distinct warning.
         let per_update = U256::from(UPDATE_GAS_LIMIT) * base_fee;
-        let (runway, warning) = runway_row(updater, Some(per_update * 10u64), Some(base_fee));
+        let (runway, warning) = runway_row(
+            updater,
+            Some(per_update * 10u64),
+            Some(base_fee),
+            UPDATE_GAS_LIMIT,
+        );
         assert_eq!(runway, Some(10));
         assert!(warning.expect("10 updates is low").contains("~10 updates"));
 
         // A comfortable balance says nothing at all.
-        let (runway, warning) =
-            runway_row(updater, Some(per_update * (LOW_RUNWAY + 1)), Some(base_fee));
+        let (runway, warning) = runway_row(
+            updater,
+            Some(per_update * (LOW_RUNWAY + 1)),
+            Some(base_fee),
+            UPDATE_GAS_LIMIT,
+        );
         assert_eq!(runway, Some(LOW_RUNWAY + 1));
         assert_eq!(warning, None);
     }
@@ -2443,7 +2571,7 @@ mod tests {
         // The report-level warning already covers every pair at once, so a per-row line
         // would be noise — but the runway must still be `None`, not a number.
         let updater = Address::from_low_u64_be(0xaaa1);
-        let (runway, warning) = runway_row(updater, Some(U256::exp10(18)), None);
+        let (runway, warning) = runway_row(updater, Some(U256::exp10(18)), None, UPDATE_GAS_LIMIT);
         assert_eq!(runway, None);
         assert_eq!(warning, None);
     }

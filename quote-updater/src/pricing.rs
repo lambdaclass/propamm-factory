@@ -567,6 +567,11 @@ pub struct PairShape {
     /// its venues may disagree before the core withdraws the quote. `None` is the default
     /// limit, which follows the spread the pair publishes; see `agreement`.
     pub max_source_divergence: Option<U256>,
+    /// What the smallest fill pays on top of `delta` under the pair's `size_charges` (its
+    /// first row's charge), scaled by `10^price_decimals`; zero for a pair without a table.
+    /// The core holds `delta` plus this below one whole unit, which is where PropAMM refuses
+    /// the quote.
+    pub min_size_charge: U256,
 }
 
 /// The pair's reference market this tick: the composite of its `symbol`/`sources`, fresh.
@@ -872,6 +877,17 @@ pub(crate) fn backstop(
     }
     crate::ensure_fits_header(out.delta)
         .map_err(|err| Unusable::new(UnusableKind::DeltaOverflow, format!("{err:#}")))?;
+    if out.delta + pair.min_size_charge >= unit {
+        return Err(Unusable::new(
+            UnusableKind::DeltaOverflow,
+            format!(
+                "the pricer's half-spread {} and the first size_charges row's {} come to one \
+                 whole unit ({unit}) or more; refusing to publish a spread that leaves the \
+                 smallest fill nothing",
+                out.delta, pair.min_size_charge
+            ),
+        ));
+    }
     if out.mid.is_zero() {
         return Err(Unusable::new(
             UnusableKind::OutOfBand,
@@ -1434,6 +1450,7 @@ mod tests {
             inverted,
             price_decimals,
             target: Address::repeat_byte(3),
+            min_size_charge: U256::zero(),
         }
     }
 
@@ -1591,6 +1608,25 @@ mod tests {
         backstop(at(U256::zero(), "6156"), Some(&market), &p)
             .expect("a far mid is the band's business");
         backstop(at(U256::from(1), "123"), None, &p).expect("no market: nothing to compare");
+    }
+
+    /// Under `size_charges` the smallest fill pays the first row's charge on top of `delta`,
+    /// and PropAMM refuses a table whose first row brings that to a whole unit: the core
+    /// withdraws the quote first, under `delta_overflow`.
+    #[test]
+    fn the_backstop_holds_delta_and_the_first_size_charge_below_a_unit() {
+        let mut p = pair(false, 18);
+        let unit = crate::config::spread_scale(18);
+        let mid = U256::exp10(18);
+        p.min_size_charge = U256::exp10(14);
+        let err = backstop(PricerOutput::new(unit - U256::exp10(14), mid), None, &p).unwrap_err();
+        assert_eq!(err.kind(), Some(UnusableKind::DeltaOverflow));
+        assert!(format!("{err}").contains("size_charges"), "{err}");
+        backstop(PricerOutput::new(unit - U256::exp10(14) - 1, mid), None, &p)
+            .expect("a hair under a unit");
+        p.min_size_charge = U256::zero();
+        backstop(PricerOutput::new(unit - U256::exp10(14), mid), None, &p)
+            .expect("without a table the delta alone is held below a unit");
     }
 
     #[test]

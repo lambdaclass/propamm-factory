@@ -972,6 +972,7 @@ pub async fn run(
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
+        size_table: live.values.size_table(),
     };
     let requote = Duration::from_millis(opts.requote_ms.max(1));
     let names: Vec<String> = config.builders.iter().map(|b| b.name.clone()).collect();
@@ -1340,6 +1341,7 @@ async fn drive(
                 signer_address,
                 balance,
                 Some(U256::from(stamp.parent_base_fee)),
+                crate::update::update_gas_limit(live.values.size_table().as_deref()),
             );
             if let Some(alert) = check.alert {
                 tracing::warn!("[{label}] {alert}");
@@ -1711,7 +1713,7 @@ async fn drive(
                 client,
                 &live.metrics,
                 opts,
-                params.lane,
+                params,
                 target_block,
                 &signed,
                 (signer_address, nonce),
@@ -2489,6 +2491,38 @@ mod tests {
             (U256::from(5u64), U256::exp10(18))
         );
         assert_eq!(update.meta, Vec::<u8>::new());
+        pair.shutdown().await;
+    }
+
+    /// A pair with size charges signs every update with its table, after its price, and at a
+    /// gas limit raised for the table's words; a pair without one signs neither.
+    #[tokio::test]
+    async fn a_pair_with_size_charges_signs_its_table_at_its_gas_limit() {
+        let rpc = MockRpc::spawn(100).await;
+        let b = mock::spawn(mock::Behaviour::Ack).await;
+        let table = crate::size_table::SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+        let values = fixed_values().with_size_table(Some(Arc::new(table.clone())));
+        let pair = spawn_pair(&rpc, &[&b], values);
+        assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");
+        let update = crate::update::stamped(&b.received()[0].tx);
+        assert_eq!(
+            (update.delta, update.mid),
+            (U256::from(5u64), U256::exp10(18))
+        );
+        assert_eq!(update.table, table.words());
+        assert_eq!(
+            update.gas_limit,
+            crate::update::update_gas_limit(Some(&table))
+        );
+        assert!(update.gas_limit > crate::update::UPDATE_GAS_LIMIT);
+        pair.shutdown().await;
+
+        let plain = mock::spawn(mock::Behaviour::Ack).await;
+        let pair = spawn_pair(&rpc, &[&plain], fixed_values());
+        assert!(plain.wait_for(1, Duration::from_secs(5)).await, "no quote");
+        let update = crate::update::stamped(&plain.received()[0].tx);
+        assert_eq!(update.table, Vec::<U256>::new());
+        assert_eq!(update.gas_limit, crate::update::UPDATE_GAS_LIMIT);
         pair.shutdown().await;
     }
 
@@ -3972,6 +4006,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4203,6 +4238,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4348,6 +4384,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4587,6 +4624,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4714,6 +4752,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4885,6 +4924,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -5039,6 +5079,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -5163,6 +5204,7 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
+            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
