@@ -37,6 +37,7 @@ import tempfile
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2]
 PROPAMM = "src/PropAMM.sol"
 FACTORY = "src/PropAMMFactory.sol"
+SIZE_TABLE = "src/SizeTable.sol"
 
 
 def drop(text):
@@ -57,6 +58,7 @@ def open_to_anyone(signature):
 I4 = " " * 4
 I8 = " " * 8
 I12 = " " * 12
+I16 = " " * 16
 
 # (name, file, (old, new)), or a list of (old, new) where one bug takes more than one edit.
 MUTANTS = [
@@ -446,7 +448,10 @@ MUTANTS = [
     (
         "update: reads past the end of ext",
         PROPAMM,
-        drop(f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n"),
+        (
+            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I12}uint256 wideMid",
+            f"{I12}uint256 wideMid",
+        ),
     ),
     ("update: a wide mid is not stored", PROPAMM, drop(f"{I12}q.inlineExt[0] = wideMid;\n")),
     (
@@ -491,10 +496,109 @@ MUTANTS = [
             f"{I12}used = _store(pairKeys[i], headers[i], ext, used);\n{I8}}}\n",
         ),
     ),
+    ("latestQuote: omits a wide mid", PROPAMM, drop(f"{I8}if (wide != 0) ext[0] = q.inlineExt[0];\n")),
     (
-        "latestQuote: omits a wide mid",
+        "latestQuote: omits the size table",
         PROPAMM,
-        ("if (uint8(header >> 192) & FLAG_WIDE_MID != 0) {\n", "if (false) {\n"),
+        ("uint256[] memory table = _tableOf(q, header);", "uint256[] memory table = new uint256[](0);"),
+    ),
+    # Size tables: what `update` stores, and how a stored table prices.
+    (
+        "size table: reads a first word past the end of ext",
+        PROPAMM,
+        (
+            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I12}(uint256 n,",
+            f"{I12}(uint256 n,",
+        ),
+    ),
+    (
+        "size table: reads its words past the end of ext",
+        PROPAMM,
+        drop(f"{I12}require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));\n"),
+    ),
+    (
+        "size table: the first row may take the whole spread",
+        PROPAMM,
+        drop(f"{I12}require(delta + firstCharge < SPREAD_SCALE, SpreadTooWide(delta + firstCharge));\n"),
+    ),
+    (
+        "size table: stored over a wide mid",
+        PROPAMM,
+        ("uint256 from = flags & FLAG_WIDE_MID;", "uint256 from = 0;"),
+    ),
+    (
+        "size table: read from under a wide mid",
+        PROPAMM,
+        ("uint256 from = uint8(header >> 192) & FLAG_WIDE_MID;", "uint256 from = 0;"),
+    ),
+    (
+        "size table: words past the fourth read as zero",
+        PROPAMM,
+        ("return i < 4 ? q.inlineExt[i] : q.overflowExt[i];", "return i < 4 ? q.inlineExt[i] : 0;"),
+    ),
+    ("size table: words past the fourth are not stored", PROPAMM, drop(f"{I8}else q.overflowExt[i] = word;\n")),
+    (
+        "size table: priced with the fixed impact",
+        PROPAMM,
+        ("(p.table.length != 0 ? _sizeCharge(", "(false ? _sizeCharge("),
+    ),
+    (
+        "size table: quoteFillable sized by the closed form",
+        PROPAMM,
+        ("uint256 midCap = p.table.length != 0", "uint256 midCap = false"),
+    ),
+    (
+        "size table: a block's fills that reached a full charge are offered",
+        PROPAMM,
+        drop(f"{I8}if (fillableAmountIn == 0) return (0, 0);\n"),
+    ),
+    ("size table: a fill is not counted", PROPAMM, drop(f"{I8}if (p.table.length != 0) _recordFill(p, amountIn);\n")),
+    ("size table: both directions share a count", PROPAMM, ("p.side = tokenIn < tokenOut ? 0 : 1;", "p.side = 0;")),
+    (
+        "size table: a count outlives its block",
+        PROPAMM,
+        ("if (f >> 208 == block.number && f != 0) {", "if (f != 0) {"),
+    ),
+    (
+        "size table: an unwritten count passes for block zero's",
+        PROPAMM,
+        ("if (f >> 208 == block.number && f != 0) {", "if (f >> 208 == block.number) {"),
+    ),
+    (
+        "size table: a vault too large to count is priced",
+        PROPAMM,
+        drop(f"{I12}require(p.vaultBalance <= FILL_MASK, FilledOverflow(p.vaultBalance));\n"),
+    ),
+    (
+        "size table: a count past its bits is stored",
+        PROPAMM,
+        drop(f"{I8}require(filled <= FILL_MASK, FilledOverflow(filled));\n"),
+    ),
+    (
+        "size table: a count of no rows is taken",
+        SIZE_TABLE,
+        ("require(n != 0 && n <= MAX_ROWS, MalformedSizeTable(0));", "require(n <= MAX_ROWS, MalformedSizeTable(0));"),
+    ),
+    (
+        "size table: bits outside the rows are taken",
+        SIZE_TABLE,
+        drop(f"{I12}require(word >> (ROW_BITS * here) == 0, MalformedSizeTable(k));\n"),
+    ),
+    (
+        "size table: the count is read as a row",
+        SIZE_TABLE,
+        ("uint256 word = k == 0 ? w[0] ^ (n << COUNT_SHIFT) : w[k];", "uint256 word = w[k];"),
+    ),
+    ("size table: charges may fall", SIZE_TABLE, ("require(charge >= prevCharge && (", "require(true && (")),
+    ("size table: ends need not rise", SIZE_TABLE, ("end == 0 : end > prevEnd)", "end == 0 : true)")),
+    ("size table: the last row may end", SIZE_TABLE, ("i + 1 == n ? end == 0 : end > prevEnd", "end > prevEnd || i + 1 == n")),
+    ("size table: a fill pays each row on its whole span", SIZE_TABLE, ("uint256 hi = open || to < end ? to : end;", "uint256 hi = to;")),
+    ("size table: a row ending at the fill's end runs on", SIZE_TABLE, ("if (open || end >= to) break;", "if (open) break;")),
+    ("size table: quoteFillable walks into a full charge", SIZE_TABLE, drop(f"{I16}if (spread >= SCALE) return worth;\n")),
+    (
+        "size table: quoteFillable spends no capacity on a row",
+        SIZE_TABLE,
+        drop(f"{I16}capacity -= Math.mulDiv(room, rate, SCALE, Math.Rounding.Ceil);\n"),
     ),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
@@ -506,6 +610,18 @@ MUTANTS = [
             (
                 f"{I4}address private __DEPRECATED_oracle;\n",
                 f"{I4}TokenPair[] public tokenPairs;\n{I4}address private __DEPRECATED_oracle;\n",
+            ),
+        ],
+    ),
+    (
+        "layout: the fills take the quotes' slot",
+        PROPAMM,
+        [
+            drop(f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n"),
+            (
+                f"{I4}mapping(uint256 pairKey => uint256[2]) public fills;\n",
+                f"{I4}mapping(uint256 pairKey => uint256[2]) public fills;\n"
+                f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n",
             ),
         ],
     ),
@@ -704,7 +820,7 @@ def main(argv):
         print(f"no mutant matches {' '.join(wanted)!r}", file=sys.stderr)
         return 2
 
-    pristine = {file: (CONTRACTS / file).read_text() for file in (PROPAMM, FACTORY)}
+    pristine = {file: (CONTRACTS / file).read_text() for _, file, _ in mutants}
     jobs = max(1, min(len(mutants), os.cpu_count() or 1, 4))
 
     with tempfile.TemporaryDirectory(prefix="propamm-mutants-") as tmp:
