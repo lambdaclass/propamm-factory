@@ -61,6 +61,9 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.verdict(1, {"setUp()": result("Failure"), "b": INTERRUPTED}), "killed")
         self.assertEqual(self.verdict(1, {"a": result("Success"), "b": INTERRUPTED}), "error")
         self.assertEqual(self.verdict(0, {"a": result("Success"), "b": INTERRUPTED}), "error")
+        # Only that reason: a test skipped for any other is a skip, and no kill.
+        skipped = result("Skipped", reason="vm.skip")
+        self.assertEqual(self.verdict(1, {"a": result("Failure"), "b": skipped}), "error")
         self.assertEqual(self.verdict(-9, {"a": result("Failure")}), "error")
         self.assertEqual(self.verdict(101, {"a": result("Failure")}), "error")
         self.assertEqual(self.verdict(1, {"a": result("Success")}), "error")

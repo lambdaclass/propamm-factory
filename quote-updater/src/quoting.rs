@@ -2191,7 +2191,6 @@ mod tests {
 
     // ---- Whole-pair runs: the real `run` against a mock RPC and mock builders ----
 
-    /// A source that never moves, for tests where only the block matters.
     /// A block's signed prices are bounded: a price already there costs nothing, and only a
     /// new one past the bound starts the set over.
     #[test]
@@ -2212,6 +2211,7 @@ mod tests {
         assert_eq!(signed, HashSet::from([quote(MAX_SIGNED_PER_BLOCK)]));
     }
 
+    /// A source that never moves, for tests where only the block matters.
     fn fixed_values() -> ValueSource {
         ValueSource::fixed_for_tests(U256::from(5u64), U256::exp10(18), 6)
     }

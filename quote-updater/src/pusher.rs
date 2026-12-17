@@ -519,8 +519,15 @@ async fn run_inner(
 
     // Printed on every run, not just --check: the operator sees exactly which lanes, which
     // orientations and which keys are about to publish, before anything is sent.
-    let report =
-        preflight::build_report(&client, &config, |name: &str| key_lookup(name), &kinds).await?;
+    let target_kind = preflight::read_target_kind(&client, config.target).await;
+    let report = preflight::build_report(
+        &client,
+        &config,
+        |name: &str| key_lookup(name),
+        &kinds,
+        target_kind,
+    )
+    .await?;
     // The report ends in a newline and the output layer adds one per event.
     let rendered = report.render();
     tracing::info!("{}", rendered.strip_suffix('\n').unwrap_or(&rendered));
@@ -828,6 +835,7 @@ async fn run_inner(
             tasks.adopt(handle);
         }
         let mut service = Service {
+            target_kind,
             client: client.clone(),
             opts: opts.clone(),
             builders,
@@ -1433,6 +1441,7 @@ api_key = "k"
         let handle = fx.updater().start(fx.args(&[]));
         fx.builder.wait_for(1, Duration::from_secs(10)).await;
 
+        let code_reads = fx.rpc.calls("eth_getCode").len();
         let line = tokio::time::timeout(Duration::from_secs(10), handle.reload())
             .await
             .expect("the run answers a reload")
@@ -1440,6 +1449,12 @@ api_key = "k"
         assert!(
             line.contains("matches what is running; nothing to do"),
             "{line}"
+        );
+        // The target is fixed at boot, and so is what its code said.
+        assert_eq!(
+            fx.rpc.calls("eth_getCode").len(),
+            code_reads,
+            "a reload read the target's code again"
         );
 
         handle.shutdown();
@@ -2257,15 +2272,17 @@ api_key = "k"
         let ten = Duration::from_secs(10);
         assert!(fx.builder.wait_for(1, ten).await, "the lane quotes first");
 
-        // Preflight's read of the target's code: answered only past its 3s bound.
-        fx.rpc.set_delay("eth_getCode", Duration::from_secs(30));
-        let asked = fx.rpc.calls("eth_getCode").len();
+        // Preflight's read of the key's balance: answered only past its 3s bound.
+        fx.rpc.set_delay("eth_getBalance", Duration::from_secs(30));
+        let asked = fx.rpc.calls("eth_getBalance").len();
         let reloading = tokio::spawn({
             let handle = std::sync::Arc::clone(&handle);
             async move { handle.reload().await }
         });
         assert!(
-            fx.rpc.wait_for_calls("eth_getCode", asked + 1, ten).await,
+            fx.rpc
+                .wait_for_calls("eth_getBalance", asked + 1, ten)
+                .await,
             "the reload is waiting on the chain"
         );
 

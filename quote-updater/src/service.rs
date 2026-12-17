@@ -139,6 +139,9 @@ pub(crate) struct Service {
     pub(crate) key_lookup: config::KeyLookup,
     /// The pricing kinds the binary registered, for checking and building custom pairs.
     pub(crate) kinds: Arc<crate::kinds::Kinds>,
+    /// What the target's code said at boot. The target is fixed for the run, so every reload
+    /// is checked against this rather than reading the code again.
+    pub(crate) target_kind: preflight::TargetKind,
     /// Every pair's kill switch (`halts.rs`), shared with the shared config: each lane is
     /// handed its pair's as it starts.
     pub(crate) halt_flags: Arc<crate::halts::HaltFlags>,
@@ -727,6 +730,7 @@ impl Service {
             &config,
             |name: &str| (self.key_lookup)(name),
             &self.kinds,
+            self.target_kind,
         )
         .await?;
         if let Some((label, a, b)) = colliding_label(&report.rows) {
@@ -1726,6 +1730,7 @@ mod tests {
             pair_states: backoffice::PairStates::default(),
             key_lookup: Arc::new(config::env_lookup),
             kinds: Arc::new(crate::kinds::Kinds::shipped()),
+            target_kind: preflight::TargetKind::Contract,
             halt_flags: Arc::default(),
             kept_trips: Default::default(),
             on_stopping: None,

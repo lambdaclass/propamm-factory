@@ -603,7 +603,8 @@ fn parse_price_decimals(s: &str) -> Result<u32, String> {
 }
 
 /// Refuses a variable an earlier release read and this one does not, if it is set to
-/// something non-empty in `var` (the process environment, at startup).
+/// something non-empty in `var`: the process environment at startup, and an enclave's
+/// secrets at its boot.
 pub(crate) fn refuse_removed_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
     let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
     let removed: Vec<&str> = REMOVED_VARS.into_iter().filter(|name| set(name)).collect();

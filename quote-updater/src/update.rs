@@ -1409,9 +1409,17 @@ mod tests {
         // signs it.
         assert_eq!(decode_quote(wide.header, &[U256::from(u128::MAX)]), None);
         assert_eq!(decode_quote(wide.header, &[U256::exp10(19)]), None);
-        // A spread of a whole unit, which PropAMM refuses and this updater never signs.
+        // A spread of exactly a whole unit, which PropAMM refuses and this updater never
+        // signs, and the largest one below it, which it does.
         let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
-        assert_eq!(decode_quote(base.header | (unit << DELTA_SHIFT), &[]), None);
+        let with_delta = |delta: U256| {
+            (base.header & !(U256::from(u64::MAX) << DELTA_SHIFT)) | (delta << DELTA_SHIFT)
+        };
+        assert_eq!(decode_quote(with_delta(unit), &[]), None);
+        assert_eq!(
+            decode_quote(with_delta(unit - 1), &[]),
+            Some((9, unit - 1, U256::exp10(18)))
+        );
     }
 
     /// The calldata is `update(lane, header, maxTs, ext, meta)` and reads back through that

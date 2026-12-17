@@ -74,6 +74,8 @@ struct State {
     /// than a timeout — waiting out RPC_TIMEOUT to test one costs the suite three seconds
     /// per retry for something the endpoint can just refuse.
     failing: HashSet<String>,
+    /// How many more calls of each method fail before it answers again.
+    fail_next: HashMap<String, usize>,
     /// `eth_call` selectors that revert, with the data each reverts with, for a refusal one
     /// call reaches while every other call (preflight's included) still answers. Answered
     /// the way a node answers a call that reverts: error code 3, "execution reverted".
@@ -111,6 +113,7 @@ impl MockRpc {
             decimals: HashMap::new(),
             delays: HashMap::new(),
             failing: HashSet::new(),
+            fail_next: HashMap::new(),
             reverts: HashMap::new(),
             call_froms: Vec::new(),
             calls: Vec::new(),
@@ -244,6 +247,15 @@ impl MockRpc {
     /// Re-anchors the chain so that block `number` is stamped `timestamp`.
     pub(crate) fn set_timestamp_of(&self, number: u64, timestamp: u64) {
         self.state.lock().unwrap().genesis = timestamp - BLOCK_TIME_SECS * number;
+    }
+
+    /// Makes the next `times` calls of `method` answer with a JSON-RPC error.
+    pub(crate) fn fail_next(&self, method: &str, times: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_next
+            .insert(method.to_owned(), times);
     }
 
     /// Makes `method` answer with a JSON-RPC error until this is called again with `false`.
@@ -419,8 +431,12 @@ impl State {
     }
 
     /// The JSON result for `method`, or None for one this mock does not serve.
-    fn answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+    fn answer(&mut self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
         if self.failing.contains(method) {
+            return None;
+        }
+        if let Some(left) = self.fail_next.get_mut(method).filter(|left| **left > 0) {
+            *left -= 1;
             return None;
         }
         Some(match method {

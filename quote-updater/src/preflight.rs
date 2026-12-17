@@ -119,7 +119,7 @@ pub fn unreadable_symbols(rpc_failed: bool, allow_mismatch: bool) -> Result<Stri
 }
 
 /// What the code at the target address says about it: updates are sent to the target, so
-/// only a contract can be one (see `target_finding`).
+/// only a contract can be one (see `target_failure`).
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TargetKind {
     /// Ordinary contract code: run the target-side checks.
@@ -161,43 +161,46 @@ pub fn classify_target(code: Option<&[u8]>) -> TargetKind {
     }
 }
 
-/// What a target's classification adds to the report, if anything.
-#[derive(Debug, PartialEq, Eq)]
-pub enum TargetFinding {
-    /// The target is not a contract: updates are sent to it and it stores them, so it has
-    /// to be the PropAMM's own contract, and whatever answers `isUpdater` at an address that
-    /// is not one confirms nothing.
-    Failure(String),
-    /// Its code could not be read. That says nothing against the target, and a reload must
-    /// not be refused on a timeout: every pair's checks still run there, and `isUpdater`
-    /// still has to confirm its key.
-    Warning(String),
-}
-
-/// The finding a target's classification deserves, or `None` when it is a contract.
+/// Why a target's classification fails the report, or `None` when it is a contract.
 ///
-/// The three reasons are not interchangeable: `Unknown` means the RPC failed and the target
-/// may be a perfectly good PropAMM, `DelegatedEoa` means it has code that is not its own,
-/// and `Eoa` means there is no code at all, which is what a mistyped or not-yet-deployed
-/// address looks like. The last two skip the target-side checks and say so.
-pub fn target_finding(target: Address, kind: TargetKind) -> Option<TargetFinding> {
+/// Updates are sent to the target and it stores them, so it has to be the PropAMM's own
+/// contract, and whatever answers `isUpdater` at an address that is not one confirms
+/// nothing. The three reasons are not interchangeable: `Unknown` means the RPC failed
+/// (twice) and the target may be a perfectly good PropAMM, `DelegatedEoa` means it has code
+/// that is not its own, and `Eoa` means there is no code at all, which is what a mistyped
+/// or not-yet-deployed address looks like. The last two skip the target-side checks and say
+/// so.
+pub fn target_failure(target: Address, kind: TargetKind) -> Option<String> {
     let skipped = "the target-side checks (registered pair, vault balance) were skipped";
     match kind {
         TargetKind::Contract => None,
-        TargetKind::Unknown => Some(TargetFinding::Warning(format!(
-            "could not read code at target {target:#x}: the RPC failed, which says nothing \
-             against the target, so its pairs were checked there all the same"
-        ))),
-        TargetKind::DelegatedEoa => Some(TargetFinding::Failure(format!(
+        TargetKind::Unknown => Some(format!(
+            "could not read code at target {target:#x}, asked twice: the RPC failed, so \
+             nothing has said the target is a contract, and a run does not start on one \
+             nobody could check (its pairs were checked there all the same)"
+        )),
+        TargetKind::DelegatedEoa => Some(format!(
             "target {target:#x} is an EIP-7702 delegated EOA — its code is the 23-byte \
              0xef0100 designator, not contract code — and {skipped}; whatever it delegates to \
              can change without notice and is not this PropAMM"
-        ))),
-        TargetKind::Eoa => Some(TargetFinding::Failure(format!(
+        )),
+        TargetKind::Eoa => Some(format!(
             "target {target:#x} has no code and {skipped}; updates are sent to the target, so \
              this is a mistyped or not-yet-deployed PropAMM address"
-        ))),
+        )),
     }
+}
+
+/// Reads the target's code and classifies it, asking again once before calling it
+/// unreadable. Once per process, at boot: the target is fixed for the run, so a reload
+/// reuses what this said rather than reading it again (see `Service::target_kind`).
+pub async fn read_target_kind(client: &EthClient, target: Address) -> TargetKind {
+    let read = || crate::bounded(client.get_code(target, BlockIdentifier::Tag(BlockTag::Latest)));
+    let mut code = read().await;
+    if code.is_err() {
+        code = read().await;
+    }
+    classify_target(code.as_deref().ok())
 }
 
 /// What `isUpdater` answered, if it is a clean ABI bool: one word, zero or one. A decoder
@@ -819,12 +822,14 @@ fn symbol_from(ret: &[u8]) -> Option<String> {
 }
 
 /// Builds the report. Every check is recorded on its pair's row rather than aborting, so
-/// a half-configured deployment still produces a full, actionable report.
+/// a half-configured deployment still produces a full, actionable report. `target_kind` is
+/// what [`read_target_kind`] said at boot.
 pub async fn build_report(
     client: &EthClient,
     config: &Config,
     lookup: impl Fn(&str) -> Option<String>,
     kinds: &crate::kinds::Kinds,
+    target_kind: TargetKind,
 ) -> Result<Report> {
     let signers = resolve_keys(config, lookup);
     let mut warnings = Vec::new();
@@ -855,22 +860,15 @@ pub async fn build_report(
         );
     }
 
-    // Updates go to the target, so it must be a contract: one that is not fails the report,
-    // with no pair needed, and its pair checks are skipped. Why is reported, so "not a
-    // contract" is never confused with "the RPC failed" or with the EIP-7702 case, where the
-    // target has code and still is not a contract; see `target_finding`.
-    let target_code =
-        crate::bounded(client.get_code(config.target, BlockIdentifier::Tag(BlockTag::Latest)))
-            .await;
-    let target_kind = classify_target(target_code.as_deref().ok());
-    let mut failures = Vec::new();
-    match target_finding(config.target, target_kind) {
-        Some(TargetFinding::Failure(failure)) => failures.push(failure),
-        Some(TargetFinding::Warning(warning)) => warnings.push(warning),
-        None => {}
-    }
-    // Only a target that is definitely not a contract skips them: code that could not be
-    // read says nothing against the target, so its pairs are still checked there.
+    // Updates go to the target, so it must be a contract: anything else fails the report,
+    // with no pair needed. Why is reported, so "not a contract" is never confused with "the
+    // RPC failed" or with the EIP-7702 case, where the target has code and still is not a
+    // contract; see `target_failure`.
+    let failures: Vec<String> = target_failure(config.target, target_kind)
+        .into_iter()
+        .collect();
+    // Only a target that is definitely not a contract skips them: one whose code could not
+    // be read has its pairs checked there all the same, so the report names every problem.
     let check_target = matches!(target_kind, TargetKind::Contract | TargetKind::Unknown);
 
     // `symbol()` is read per pair, and pairs share tokens — all three in the example config
@@ -1471,32 +1469,22 @@ mod tests {
         );
     }
 
-    /// A target that is not a contract fails the report and one whose code could not be read
-    /// warns; each skips the target-side checks and says which it is: a codeless address, a
-    /// delegated EOA, and an RPC that failed are different remedies.
+    /// A target that is not a contract, or whose code could not be read, fails the report,
+    /// and says which it is: a codeless address, a delegated EOA, and an RPC that failed are
+    /// different remedies.
     #[test]
-    fn every_target_that_skips_the_chain_checks_says_why() {
+    fn every_target_that_is_not_a_contract_fails_and_says_why() {
         let target = Address::from_low_u64_be(0xbeef);
-        assert_eq!(target_finding(target, TargetKind::Contract), None);
+        assert_eq!(target_failure(target, TargetKind::Contract), None);
 
-        let Some(TargetFinding::Failure(eoa)) = target_finding(target, TargetKind::Eoa) else {
-            panic!("a codeless target must fail");
-        };
+        let eoa = target_failure(target, TargetKind::Eoa).expect("a codeless target fails");
         assert!(eoa.contains("no code"), "unexpected wording: {eoa}");
 
-        // The three reasons must stay distinguishable: same skip, different causes, and
-        // only one of them ("the RPC failed") leaves the target possibly fine.
-        let Some(TargetFinding::Warning(unknown)) = target_finding(target, TargetKind::Unknown)
-        else {
-            panic!("an unread target must warn");
-        };
-        let Some(TargetFinding::Failure(delegated)) =
-            target_finding(target, TargetKind::DelegatedEoa)
-        else {
-            panic!("a delegated EOA must fail");
-        };
-        assert!(unknown.contains("RPC failed"));
-        assert!(delegated.contains("7702"));
+        // The three reasons must stay distinguishable: different causes, and only one of
+        // them ("the RPC failed") leaves the target possibly fine.
+        let unknown = target_failure(target, TargetKind::Unknown).expect("an unread target fails");
+        let delegated =
+            target_failure(target, TargetKind::DelegatedEoa).expect("a delegated EOA fails");
         for failure in [&eoa, &delegated] {
             assert!(
                 failure.contains("skipped") && failure.contains(&format!("{target:#x}")),
@@ -1721,14 +1709,14 @@ mod tests {
                 .collect()
         };
 
-        let report = build_report(&client, &config, lookup, &kinds)
+        let report = build_report(&client, &config, lookup, &kinds, TargetKind::Contract)
             .await
             .unwrap();
         assert_eq!(report.rows[0].authorized, Some(true));
         assert_eq!(auth_failures(&report), Vec::<String>::new());
 
         rpc.set_revert("isUpdater(address)", Vec::new());
-        let report = build_report(&client, &config, lookup, &kinds)
+        let report = build_report(&client, &config, lookup, &kinds, TargetKind::Contract)
             .await
             .unwrap();
         assert_eq!(report.rows[0].authorized, None);
@@ -1769,9 +1757,16 @@ mod tests {
         let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
         let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
         let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
-        build_report(&client, config, lookup, &crate::kinds::Kinds::shipped())
-            .await
-            .unwrap()
+        let kind = read_target_kind(&client, config.target).await;
+        build_report(
+            &client,
+            config,
+            lookup,
+            &crate::kinds::Kinds::shipped(),
+            kind,
+        )
+        .await
+        .unwrap()
     }
 
     /// Updates go to the target, so a target that is not a contract fails the report, even
@@ -1802,23 +1797,35 @@ mod tests {
                     "the failure names the target: {lines:?}"
                 );
             }
-            // Code that could not be read is the RPC's, and only warns: the pair's isUpdater
-            // still has to confirm the key at the target.
+            // Nor does a target whose code could not be read: nothing said it is a contract,
+            // and with no pair active nothing else asks it anything.
             rpc.set_failing("eth_getCode", true);
             let report = report_against(&rpc, &config).await;
-            assert!(report.ok(), "{:?}", report.failure_lines());
             assert!(
-                report.warnings.iter().any(|w| w.contains("RPC failed")),
+                !report.ok(),
+                "unread code passed with {} pairs",
+                config.pairs.len()
+            );
+            assert!(
+                report
+                    .failure_lines()
+                    .iter()
+                    .any(|line| line.contains("RPC failed")),
                 "{:?}",
-                report.warnings
+                report.failure_lines()
             );
             rpc.set_failing("eth_getCode", false);
             rpc.set_code("0x6001600052");
+            // One failed read is asked again before it counts.
+            rpc.fail_next("eth_getCode", 1);
+            let report = report_against(&rpc, &config).await;
+            assert!(report.ok(), "{:?}", report.failure_lines());
         }
     }
 
-    /// Code that could not be read says nothing against the target, so its pair checks still
-    /// run there: a pair it does not list fails the report however the code read went.
+    /// Code that could not be read fails the report, and the target's pair checks still run
+    /// there, so the report names every problem at once: a pair it does not list, a key it
+    /// does not confirm.
     #[tokio::test]
     async fn an_unreadable_target_still_has_its_pairs_checked() {
         use crate::rpc_mock::MockRpc;
@@ -1829,9 +1836,15 @@ mod tests {
         let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
         let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
         rpc.set_vault(Address::zero());
-        let report = build_report(&client, &config, lookup, &crate::kinds::Kinds::shipped())
-            .await
-            .unwrap();
+        let report = build_report(
+            &client,
+            &config,
+            lookup,
+            &crate::kinds::Kinds::shipped(),
+            read_target_kind(&client, config.target).await,
+        )
+        .await
+        .unwrap();
         assert!(
             !report.ok(),
             "an unlisted pair passed: {:?}",
@@ -1849,9 +1862,15 @@ mod tests {
         // answers (nothing) fails the report as surely as a code read would have.
         rpc.set_vault(Address::from_low_u64_be(0x99));
         rpc.set_is_updater(Vec::new());
-        let report = build_report(&client, &config, lookup, &crate::kinds::Kinds::shipped())
-            .await
-            .unwrap();
+        let report = build_report(
+            &client,
+            &config,
+            lookup,
+            &crate::kinds::Kinds::shipped(),
+            read_target_kind(&client, config.target).await,
+        )
+        .await
+        .unwrap();
         assert!(
             !report.ok(),
             "an unconfirmed key passed: {:?}",
@@ -1879,11 +1898,18 @@ mod tests {
             w[31] = last;
             w
         };
-        let mut high = word(1);
-        high[0] = 1;
+        // A dirty byte anywhere above the last, under a one or a zero.
+        let dirty = |at: usize, last: u8| {
+            let mut ret = word(last);
+            ret[at] = 1;
+            ret
+        };
         for (ret, authorized) in [
             (word(1), Some(true)),
-            (high, None),
+            (dirty(0, 1), None),
+            (dirty(30, 1), None),
+            (dirty(0, 0), None),
+            (dirty(30, 0), None),
             (word(0), Some(false)),
             (word(2), None),
             ([word(0x20), word(1)].concat(), None),
