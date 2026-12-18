@@ -198,6 +198,12 @@ Gas, measured with mock tokens:
 
 ## Setting it up
 
+The Facilitator, once per chain. `FACILITATOR_OWNER` manages its trusted signers and defaults to the deployer:
+
+```bash
+make deploy-facilitator DEPLOY_RPC_URL=https://... PRIVATE_KEY=0x... FACILITATOR_OWNER=0x...
+```
+
 The maker, once per PropAMM, and optionally its own signers (with none, the Facilitator's list counts):
 
 ```bash
