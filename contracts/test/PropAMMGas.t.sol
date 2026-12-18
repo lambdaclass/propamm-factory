@@ -157,10 +157,10 @@ contract PropAMMGasTest is Test {
     /// question to the Facilitator, the nonce's fresh storage word, and one more log.
     function test_gas_swapThroughTheFacilitator() public {
         (address signer, uint256 key) = makeAddrAndKey("venue");
-        Facilitator facilitator = new Facilitator();
+        Facilitator facilitator = new Facilitator(owner);
         vm.startPrank(owner);
         propAmm.addRetailSigner(signer);
-        propAmm.addFacilitator(address(facilitator));
+        propAmm.setFacilitator(address(facilitator));
         vm.stopPrank();
         MockPUR(ORACLE).setState(5e14 | (((1 << 31) | 200) << 64), 1600e18);
 

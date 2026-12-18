@@ -4,6 +4,7 @@ pragma solidity ^0.8.35;
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import "@openzeppelin/contracts/utils/math/Math.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
@@ -75,13 +76,10 @@ error InvalidRetailSigner();
 error RetailSignerAlreadyAdded(address signer);
 /// `removeRetailSigner` for an address that is not a retail signer.
 error NotRetailSigner(address signer);
-/// `addFacilitator` for an address with no code: nothing there could answer `attestation()`.
+/// `setFacilitator` for a nonzero address that does not report `IFacilitator` through ERC-165.
 error InvalidFacilitator(address facilitator);
-/// `addFacilitator` for one the instance already has: the event would record a change that did
-/// not happen.
-error FacilitatorAlreadyAdded(address facilitator);
-/// `removeFacilitator` for an address that is not one of the instance's Facilitators.
-error NotFacilitator(address facilitator);
+/// `setFacilitator` for the Facilitator the instance already has.
+error FacilitatorUnchanged(address facilitator);
 /// An update whose retail delta is above its `delta`: retail flow never pays more than the rest.
 error RetailDeltaAboveDelta(uint256 retailDelta, uint256 delta);
 
@@ -141,8 +139,7 @@ contract PropAMM is
     event PauserRemoved(address indexed pauser);
     event RetailSignerAdded(address indexed signer);
     event RetailSignerRemoved(address indexed signer);
-    event FacilitatorAdded(address indexed facilitator);
-    event FacilitatorRemoved(address indexed facilitator);
+    event FacilitatorChanged(address indexed facilitator);
     /// @notice Emitted once per retail swap, before its `Swapped`.
     /// @param signer The retail signer whose attestation the swap used.
     /// @param account The account the attestation named.
@@ -188,12 +185,13 @@ contract PropAMM is
     mapping(address account => bool) public isPauser;
 
     /// @dev Retail flow's state, namespaced (ERC-7201) so it does not depend on the order of the
-    /// variables above. Read through `retailSigners`, `retailNonces` and `facilitators`.
+    /// variables above. Read through `retailSigners`, `retailNonces` and `retailFacilitator`.
     /// @custom:storage-location erc7201:propamm.storage.Retail
     struct RetailStorage {
         mapping(address signer => bool) signers;
         mapping(address signer => mapping(uint256 word => uint256)) nonces;
-        mapping(address facilitator => bool) facilitators;
+        address facilitator;
+        uint256 signerCount;
     }
 
     // keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1)) & ~bytes32(uint256(0xff))
@@ -316,7 +314,7 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 amountOut)
     {
-        (bool retail,,,,) = _attested();
+        (bool retail,,,,) = _attested(tokenIn, tokenOut, amountIn);
         return _quote(tokenIn, tokenOut, amountIn, retail);
     }
 
@@ -339,9 +337,10 @@ contract PropAMM is
     /// that called back into `swap` from one of the transfers would otherwise log its nested
     /// swap ahead of the one that contains it. Two swaps one after the other are not nested.
     ///
-    /// A swap a Facilitator makes with a retail signer's unspent attestation behind it is
-    /// retail flow: it fills at the update's retail delta in place of `delta` (see `_pricing`),
-    /// spends the attestation's nonce and logs a `RetailFill`. Everything else about it is the
+    /// A swap with a retail signer's unspent attestation behind it, made by the Facilitator or
+    /// paying the attested account (see `_spendAttestation`), is retail flow: it fills at the
+    /// update's retail delta in place of `delta` (see `_pricing`), spends the attestation's
+    /// nonce and logs a `RetailFill`. Everything else about it is the
     /// same swap: the same push payment, the same checks and the same `Swapped`. An attestation
     /// that does not make the swap retail is no error: the swap fills at `delta`, and
     /// `minAmountOut` is what stands between the taker and a price it did not expect.
@@ -353,22 +352,23 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
-        bool retail = _spendAttestation();
+        bool retail = _spendAttestation(tokenIn, tokenOut, amountIn, recipient);
         return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this), retail);
     }
 
     /// @notice Whether the call in progress is retail flow, and the attestation that makes it so.
     /// @dev Retail flow is a call that all of these hold for:
     ///
-    /// - The caller is one of `facilitators`. Nobody else is asked: a call from any other
-    ///   caller costs one storage read and is priced at `delta`.
-    /// - The caller answers `attestation()`: an attestation holds for the call it is making.
-    ///   The Facilitator has checked it against the account that called it and against the
-    ///   order: the pair, the direction, the amount and the expiry (see `IFacilitator`). None
-    ///   of that is checked again here, where the caller is the Facilitator and the account
-    ///   cannot be seen.
-    /// - The signer it reports is one of `retailSigners`. The Facilitator reports whoever
-    ///   signed; whether that signer's word counts is decided here.
+    /// - The `retailFacilitator` answers `attestation()`: an attestation holds for the call it
+    ///   is making. It is asked whoever the caller is, so a quote that reaches this instance
+    ///   through a router the Facilitator called sees the attestation too. With no Facilitator
+    ///   set nobody is asked, and a call costs one storage read and is priced at `delta`.
+    /// - The attestation covers this leg: the same pair and direction, and `amountIn` within
+    ///   its `maxAmountIn`. The Facilitator checked the order it was given, and a router may
+    ///   ask this instance for something else while that order's attestation is up.
+    /// - The signer it reports is one of `retailSigners`, or, when this instance has none, one
+    ///   the Facilitator reports as trusted. Its own list replaces the Facilitator's: a maker
+    ///   that keeps one decides alone whose word counts.
     /// - The attestation's nonce is unspent for that signer.
     ///
     /// Asked with a low-level call and read only if it is long enough, so a Facilitator that
@@ -376,41 +376,64 @@ contract PropAMM is
     ///
     /// Whether the flow is retail is the signer's word. Nothing here can check it, which is why
     /// every fill logs the signer that vouched for it.
-    function _attested()
+    function _attested(address tokenIn, address tokenOut, uint256 amountIn)
         internal
         view
         returns (bool retail, address signer, address account, uint256 nonce, bytes32 label)
     {
         RetailStorage storage $ = _retail();
-        if (!$.facilitators[msg.sender]) return (false, signer, account, nonce, label);
-        (bool ok, bytes memory answer) = msg.sender.staticcall(abi.encodeCall(IFacilitator.attestation, ()));
-        if (!ok || answer.length < 128) return (false, signer, account, nonce, label);
-        (account, signer, nonce, label) = abi.decode(answer, (address, address, uint256, bytes32));
-        retail = $.signers[signer] && $.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0;
+        address facilitator = $.facilitator;
+        if (facilitator == address(0)) return (false, signer, account, nonce, label);
+        (bool ok, bytes memory answer) = facilitator.staticcall(abi.encodeCall(IFacilitator.attestation, ()));
+        if (!ok || answer.length < 256) return (false, signer, account, nonce, label);
+        bool trusted;
+        address attestedIn;
+        address attestedOut;
+        uint256 maxAmountIn;
+        (account, signer, nonce, label, trusted, attestedIn, attestedOut, maxAmountIn) =
+            abi.decode(answer, (address, address, uint256, bytes32, bool, address, address, uint256));
+        if ($.signerCount > 0) trusted = $.signers[signer];
+        retail = attestedIn == tokenIn && attestedOut == tokenOut && amountIn <= maxAmountIn && trusted
+            && $.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0;
     }
 
     /// @notice `_attested` for a swap: says whether it is retail flow, and when it is, spends
     /// the attestation's nonce and logs the fill.
-    /// @dev Spending the nonce is what makes an attestation good for one swap on this
+    /// @dev A swap the Facilitator makes itself was checked there against its caller and
+    /// recipient. Any other caller, such as a router the Facilitator called, must pay the
+    /// attested account: otherwise whoever sits in between could fill its own swap at the
+    /// retail price while the attestation is up.
+    ///
+    /// Spending the nonce is what makes an attestation good for one swap on this
     /// instance, whatever part of its amount the swap filled. It is spent before anything is
     /// priced or moved, and a swap that reverts takes that back with it, so an attestation is
     /// used up only by a swap that happened.
-    function _spendAttestation() internal returns (bool retail) {
+    function _spendAttestation(address tokenIn, address tokenOut, uint256 amountIn, address recipient)
+        internal
+        returns (bool retail)
+    {
         address signer;
         address account;
         uint256 nonce;
         bytes32 label;
-        (retail, signer, account, nonce, label) = _attested();
-        if (!retail) return false;
+        (retail, signer, account, nonce, label) = _attested(tokenIn, tokenOut, amountIn);
+        if (!retail || (msg.sender != _retail().facilitator && recipient != account)) return false;
         _retail().nonces[signer][nonce >> 8] |= 1 << (nonce & 0xff);
         emit RetailFill(signer, account, nonce, label);
     }
 
     /// @notice The addresses whose attestation makes a swap retail (see `_attested`): keys the
     /// retail venues sign with for swaps they have confirmed are retail. One set for the whole
-    /// instance, whatever the pair.
+    /// instance, whatever the pair. While it is empty, the Facilitator's `trustedSigners` count
+    /// instead.
     function retailSigners(address signer) external view returns (bool) {
         return _retail().signers[signer];
+    }
+
+    /// @notice How many `retailSigners` this instance has: zero means it goes by the
+    /// Facilitator's list.
+    function retailSignerCount() external view returns (uint256) {
+        return _retail().signerCount;
     }
 
     /// @notice The attestation nonces each signer has spent, 256 to a word: nonce `n` is bit
@@ -425,12 +448,12 @@ contract PropAMM is
         return _retail().nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) != 0;
     }
 
-    /// @notice The Facilitators this instance believes (see `IFacilitator`): the callers it asks
-    /// whether an attestation stands behind the swap or quote they are making. Believing one is
-    /// taking its word for who signed an attestation and for whom, so it is as much a matter of
-    /// trust as a retail signer is.
-    function facilitators(address facilitator) external view returns (bool) {
-        return _retail().facilitators[facilitator];
+    /// @notice The Facilitator this instance believes (see `IFacilitator`), or zero for none: the
+    /// contract it asks whether an attestation stands behind a swap or quote.
+    /// Believing it is taking its word for who signed an attestation and for whom, so it is as
+    /// much a matter of trust as a retail signer is.
+    function retailFacilitator() external view returns (address) {
+        return _retail().facilitator;
     }
 
     /// @inheritdoc IPropAMMPullPayment
@@ -522,7 +545,7 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 fillableAmountIn, uint256 amountOut)
     {
-        (bool retail,,,,) = _attested();
+        (bool retail,,,,) = _attested(tokenIn, tokenOut, amountIn);
         return _quoteFillable(tokenIn, tokenOut, amountIn, retail);
     }
 
@@ -928,48 +951,49 @@ contract PropAMM is
         registry.removeUpdater(updater);
     }
 
-    /// @notice Adds a retail signer: from here on a swap a Facilitator makes with its attestation
-    /// behind it fills at the retail price.
-    /// @dev Adding a signer is trusting a venue to say which flow is retail. Reverts for one the
-    /// instance already has, so every event records a real change.
+    /// @notice Adds a retail signer: from here on a swap with its attestation behind it fills at
+    /// the retail price.
+    /// @dev Adding a signer is trusting a venue to say which flow is retail. Adding the first
+    /// one stops the Facilitator's list from counting. Reverts for one the instance already
+    /// has, so every event records a real change.
     function addRetailSigner(address signer) external onlyOwner {
         RetailStorage storage $ = _retail();
         require(signer != address(0), InvalidRetailSigner());
         require(!$.signers[signer], RetailSignerAlreadyAdded(signer));
         $.signers[signer] = true;
+        $.signerCount++;
         emit RetailSignerAdded(signer);
     }
 
     /// @notice Removes a retail signer: every attestation it has signed stops working at once,
     /// spent or not.
     /// @dev Its spent nonces are kept, so adding the signer back does not revive an attestation
-    /// that was already used.
+    /// that was already used. Removing the last one hands the decision to the Facilitator's
+    /// list, which may have the same signer on it.
     function removeRetailSigner(address signer) external onlyOwner {
         RetailStorage storage $ = _retail();
         require($.signers[signer], NotRetailSigner(signer));
         $.signers[signer] = false;
+        $.signerCount--;
         emit RetailSignerRemoved(signer);
     }
 
-    /// @notice Adds a Facilitator: from here on its swaps and quotes are asked for an attestation.
-    /// @dev Adding one is trusting it to report truthfully who signed an attestation and for
-    /// which account: one that lied could name any retail signer. Reverts for an address with
-    /// no code, which could not answer, and for one the instance already has, so every event
-    /// records a real change.
-    function addFacilitator(address facilitator) external onlyOwner {
+    /// @notice Sets the Facilitator asked for an attestation (see `_attested`), replacing the one
+    /// before. Zero turns retail flow off.
+    /// @dev Setting one is trusting it to report truthfully who signed an attestation and for
+    /// which account: one that lied could name any retail signer. Reverts for a nonzero address
+    /// that does not report `IFacilitator` through ERC-165, which catches a wrong address but
+    /// not a contract that lies, and for the one already set, so every event records a real
+    /// change.
+    function setFacilitator(address facilitator) external onlyOwner {
         RetailStorage storage $ = _retail();
-        require(facilitator.code.length > 0, InvalidFacilitator(facilitator));
-        require(!$.facilitators[facilitator], FacilitatorAlreadyAdded(facilitator));
-        $.facilitators[facilitator] = true;
-        emit FacilitatorAdded(facilitator);
-    }
-
-    /// @notice Removes a Facilitator: its swaps and quotes are priced like anyone else's.
-    function removeFacilitator(address facilitator) external onlyOwner {
-        RetailStorage storage $ = _retail();
-        require($.facilitators[facilitator], NotFacilitator(facilitator));
-        $.facilitators[facilitator] = false;
-        emit FacilitatorRemoved(facilitator);
+        require(
+            facilitator == address(0) || ERC165Checker.supportsInterface(facilitator, type(IFacilitator).interfaceId),
+            InvalidFacilitator(facilitator)
+        );
+        require(facilitator != $.facilitator, FacilitatorUnchanged(facilitator));
+        $.facilitator = facilitator;
+        emit FacilitatorChanged(facilitator);
     }
 
     /// @notice Withdraws ERC20 tokens from the contract to a specified address.

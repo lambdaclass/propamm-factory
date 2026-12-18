@@ -7,8 +7,8 @@ pragma solidity ^0.8.35;
 /// @dev A venue that has confirmed a swap is retail signs an attestation for it. The user sends
 /// the swap here with the attestation. The Facilitator checks that the attestation is for this
 /// user and this order, keeps what it found for the length of the call, and calls the propAMM's
-/// ordinary `IPropAMM.swap`. A propAMM that prices retail flow asks its caller `attestation()`
-/// from inside `swap`, and gives the retail price when the signer is one it trusts.
+/// ordinary `IPropAMM.swap`. A propAMM that prices retail flow asks the Facilitator it has set
+/// `attestation()` from inside `swap`, and gives the retail price when the signer is one it trusts.
 ///
 /// So the two checks are made where each can be made first-hand. The Facilitator is the
 /// contract the user calls, and sees who that is. The propAMM knows which signers it trusts,
@@ -45,16 +45,39 @@ interface IFacilitator {
         bytes32 label;
     }
 
-    /// @notice The attestation that holds for the call in progress: what a propAMM asks its
-    /// caller from inside `swap` or a quote.
+    /// @notice The attestation that holds for the call in progress: what a propAMM asks the
+    /// Facilitator it has set from inside `swap` or a quote, directly or through a router.
     /// @dev Reverts when there is none: outside a call to this contract, or inside one whose
-    /// attestation did not hold. `signer` is whoever's signature it is, and nothing here says
-    /// that signer is to be believed. That is for the propAMM to decide, against its own list.
+    /// attestation did not hold. `signer` is whoever's signature it is, and `trusted` only says
+    /// whether it is on this Facilitator's list. Whether to believe it is for the propAMM to
+    /// decide, against its own list or this one.
     /// @return account The account the attestation names.
     /// @return signer The address that signed it.
     /// @return nonce The attestation's nonce.
     /// @return label The attestation's label.
-    function attestation() external view returns (address account, address signer, uint256 nonce, bytes32 label);
+    /// @return trusted Whether `signer` is one of `trustedSigners`.
+    /// @return tokenIn The token the attestation lets the order sell.
+    /// @return tokenOut The token the attestation lets the order buy.
+    /// @return maxAmountIn The most `tokenIn` the attestation covers. A propAMM reached through
+    /// a router checks its own leg against these three, since the Facilitator checked only the
+    /// order it was given.
+    function attestation()
+        external
+        view
+        returns (
+            address account,
+            address signer,
+            uint256 nonce,
+            bytes32 label,
+            bool trusted,
+            address tokenIn,
+            address tokenOut,
+            uint256 maxAmountIn
+        );
+
+    /// @notice The signers this Facilitator's owner vouches for: the list a propAMM with no
+    /// signers of its own goes by.
+    function trustedSigners(address signer) external view returns (bool);
 
     /// @notice Sells `amountIn` of `tokenIn` on `propAMM`, as `IPropAMM.swap` does, with
     /// `attestation_` standing behind the swap while it runs.
@@ -108,4 +131,62 @@ interface IFacilitator {
         RetailAttestation calldata attestation_,
         bytes calldata signature
     ) external returns (uint256 fillableAmountIn, uint256 amountOut);
+
+    /// @notice `swapV1` on `router`, with `attestation_` standing behind every venue the router
+    /// reaches while it runs.
+    /// @dev Takes `amountIn` from the caller, who has approved this contract for it, and
+    /// approves `router` to pull it. The attestation holds as for `swap`. A propAMM the router
+    /// calls fills at the retail price only if the output goes to the attested account.
+    function swapV1(
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external returns (uint256 amountOut, address executedVenue);
+
+    /// @notice `quoteV1` on `router`, with `attestation_` standing behind every venue quote the
+    /// router asks for. Moves nothing and spends nothing.
+    /// @dev Like `quote`: meant to be simulated from the account that will send the swap.
+    function quoteV1(
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amount,
+        address recipient,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external returns (uint256 bestQuote, address venue);
+
+    /// @notice `swapViaVenueV1` on `router`: `swapV1` with the venue chosen by the caller.
+    /// @dev Like `swapV1`.
+    function swapViaVenueV1(
+        address router,
+        address venue,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external returns (uint256 amountOut, address executedVenue);
+
+    /// @notice `quoteVenueV1` on `router`: `quoteV1` for the venue chosen by the caller.
+    /// @dev Like `quoteV1`.
+    function quoteVenueV1(
+        address router,
+        address venue,
+        address tokenIn,
+        address tokenOut,
+        uint256 amount,
+        address recipient,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external returns (uint256 amountOut, address quotedVenue);
 }

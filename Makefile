@@ -1,4 +1,4 @@
-.PHONY: deps build test mutants local local-down update-price swap deploy-factory price-service \
+.PHONY: deps build test mutants local local-down update-price swap deploy-factory deploy-facilitator price-service \
 	quickstart backoffice-ui cargo-build cargo-test lint e2e mocks downstream install-nix shell default
 
 # Every target runs inside the shell flake.nix defines: foundry, the Rust version in
@@ -306,6 +306,11 @@ swap:
 
 deploy-factory:
 	cd contracts && forge script script/DeployFactory.s.sol:DeployFactory \
+		--rpc-url $(DEPLOY_RPC_URL) --private-key "$$PRIVATE_KEY" --broadcast \
+		$(if $(VERIFY),--verify --etherscan-api-key "$$ETHERSCAN_API_KEY")
+
+deploy-facilitator:
+	cd contracts && forge script script/DeployFacilitator.s.sol:DeployFacilitator \
 		--rpc-url $(DEPLOY_RPC_URL) --private-key "$$PRIVATE_KEY" --broadcast \
 		$(if $(VERIFY),--verify --etherscan-api-key "$$ETHERSCAN_API_KEY")
 local-down:

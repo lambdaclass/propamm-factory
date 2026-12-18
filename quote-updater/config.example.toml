@@ -376,12 +376,12 @@ max_deviation = "0.002"
 # max_source_divergence = "0.0005"
 
 # Optional, and off unless set: the half-spread retail flow pays in place of `delta`, as a
-# fraction of the mid like `delta` (here 2 bp), as fine as 0.000001. A swap is retail when it
-# comes through a Facilitator the PropAMM lists (`addFacilitator`) with an attestation signed
-# by one of its retail signers, the keys of the venues you trust to say so
-# (`addRetailSigner`); every other swap keeps paying `delta`. It is never published above
-# `delta`: in a block where `delta` comes in lower, retail pays that `delta`. Needs a PropAMM
-# that prices retail flow, which `--check` asks.
+# fraction of the mid like `delta` (here 2 bp), as fine as 0.000001. A swap is retail when the
+# Facilitator the PropAMM has set (`setFacilitator`) holds an attestation for it signed by a
+# key the PropAMM trusts: one of its retail signers (`addRetailSigner`), or, when it has none,
+# one on the Facilitator's list; every other swap keeps paying `delta`. It is never published
+# above `delta`: in a block where `delta` comes in lower, retail pays that `delta`. Needs a
+# PropAMM that prices retail flow, which `--check` asks.
 # See "Retail flow" in docs/manual.md.
 # retail_delta = "0.0002"
 
