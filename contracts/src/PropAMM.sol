@@ -400,8 +400,7 @@ contract PropAMM is
     /// best-paying fill spreads past it. The router reads a revert as no candidate.
     ///
     /// Answers `(0, 0)` when the fill would pay nothing: a capacity of a wei or so can be worth
-    /// less than a wei of tokenOut, and `swap` refuses such a fill, so it is not offered. So does
-    /// a table whose block fills have reached a row that charges the whole fill.
+    /// less than a wei of tokenOut, and `swap` refuses such a fill, so it is not offered.
     function quoteFillable(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
@@ -496,8 +495,8 @@ contract PropAMM is
     /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
     /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
     /// is always one it can price from: the version, no flag this implementation cannot price, a
-    /// `delta` below one, a nonzero `mid`, and a well-formed size table whose first row leaves the
-    /// smallest fill something (`SizeTable.check`). A wide `mid` so large that `_pricing` overflows
+    /// `delta` below one, a nonzero `mid`, and a well-formed size table whose last row's charge,
+    /// with `delta`, stays below one, so every row pays at a positive rate (`SizeTable.check`). A wide `mid` so large that `_pricing` overflows
     /// scaling it by a token's decimals is the exception: telling would take the tokens'
     /// `decimals()`, an external call. The header is stored as given, block number and version
     /// included, which is how `_quoteOf` tells this block's quote from an older one.

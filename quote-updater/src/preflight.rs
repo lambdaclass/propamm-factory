@@ -2010,6 +2010,47 @@ mod tests {
         assert_eq!(size_table_vault_failure(vault, token, None, false), None);
     }
 
+    /// The lines of Solidity `source` containing `name`, trimmed, with comments of either kind
+    /// taken out first.
+    fn declarations(source: &str, name: &str) -> Vec<String> {
+        let mut code = String::new();
+        let mut rest = source;
+        while !rest.is_empty() {
+            let start = rest
+                .find("//")
+                .unwrap_or(rest.len())
+                .min(rest.find("/*").unwrap_or(rest.len()));
+            code.push_str(&rest[..start]);
+            rest = &rest[start..];
+            if rest.starts_with("//") {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            } else if rest.starts_with("/*") {
+                let end = rest.find("*/").expect("an unclosed block comment");
+                code.push(' ');
+                rest = &rest[end + 2..];
+            }
+        }
+        code.lines()
+            .map(str::trim)
+            .filter(|line| line.contains(name))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A declaration commented out either way does not count, and one behind a comment does.
+    #[test]
+    fn declarations_skip_comments() {
+        let source = "// uint256 constant X = 1;\n\
+                      /// uint256 constant X = 2;\n\
+                      /*\nuint256 constant X = 3;\n*/\n\
+                      /* drifted */ uint256 constant X = 4;\n\
+                      uint256 y; // uint256 constant X = 5;\n";
+        assert_eq!(
+            declarations(source, "constant X"),
+            ["uint256 constant X = 4;"]
+        );
+    }
+
     /// `FILL_BITS` is the contract's: `PropAMM.FILL_MASK` is `2^FILL_BITS - 1`.
     #[test]
     fn the_fill_bits_are_the_contracts() {
@@ -2018,14 +2059,7 @@ mod tests {
             "uint256 constant FILL_MASK = (1 << {}) - 1;",
             crate::size_table::FILL_BITS
         );
-        // Every declaration, a comment not counting as one.
-        let declared: Vec<&str> = source
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with("//") && !line.starts_with('*'))
-            .filter(|line| !line.starts_with("/*") && line.contains("constant FILL_MASK"))
-            .collect();
-        assert_eq!(declared, [mask.as_str()]);
+        assert_eq!(declarations(source, "constant FILL_MASK"), [mask]);
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.

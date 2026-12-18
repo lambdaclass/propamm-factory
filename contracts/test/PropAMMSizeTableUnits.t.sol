@@ -209,6 +209,41 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         assertEq(out, 1);
     }
 
+    /// Selling B, at a mid so wide that a whole order of B, the most a word holds, is worth a
+    /// hair under 2 A, and a spread leaving a rate of one: its payout floors to the capacity of
+    /// 1, a fraction short of the next unit, so it fits whole, compared on the floor.
+    function test_quoteFillableTakesTheLargestOrderWhosePayoutFloorsToTheCap() public {
+        MockToken(A).mint(vault, 1);
+        vm.prank(vault);
+        MockToken(A).approve(address(amm), 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(1 << 255, ONE - 1, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(B, A, type(uint256).max);
+        assertEq(fillable, type(uint256).max);
+        assertEq(out, 1);
+    }
+
+    /// Converting a cap back past a word rounds up twice, once over `midNum` and once over the
+    /// rate: at a mid a wei under 1e30, one unit of A pays 1e12 - 1, and fits a capacity of
+    /// that exactly; at 1e30, it pays 1e12, a unit past it.
+    function test_quoteFillableConvertsTheCapBackPastAWordRoundingUp() public {
+        MockToken(A).setDecimals(36);
+        MockToken(B).setDecimals(36);
+        _vault(1e12 - 1, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(1e30 - 1, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 5);
+        assertEq(fillable, 1);
+        assertEq(out, 1e12 - 1);
+        _nextBlock();
+        _publish(1e30, 0, one);
+        (fillable, out) = amm.quoteFillable(A, B, 5);
+        assertEq(fillable, 0);
+        assertEq(out, 0);
+    }
+
     /// At 36 decimals and a mid of 1e30 a unit of A is worth 1e12 of B, and `midNum` times a
     /// row's rate passes a word: the cap converts back to A all the same.
     function test_quoteFillableConvertsTheCapBackPastAWord() public {
@@ -336,7 +371,7 @@ contract PropAMMSizeTableUnitsTest is Quotes {
             assertEq(fillable, 0, "one unit more fits");
             assertEq(_quoteOrOver(_mostFitting(fillable + 1, want, capacity)), 0, "a fill that pays fits");
         }
-        if (fillable == 0) return;
+        if (fillable == 0) return assertEq(out, 0);
         assertEq(amm.quote(A, B, fillable), out);
         if (out != 0) assertEq(_swap(fillable), out);
     }

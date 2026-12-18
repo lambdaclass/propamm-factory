@@ -562,11 +562,33 @@ MUTANTS = [
         PROPAMM,
         ("whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap", "whole * per <= cap"),
     ),
+    (
+        "quoteFillable: an order's fraction of a unit rounds up against it",
+        PROPAMM,
+        ("mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap", "mulmod(amountIn, p.midNum, p.midDen), per, p.midDen, Math.Rounding.Ceil) <= cap"),
+    ),
     ("quoteFillable: an order worth past the cap multiplies by the rate unchecked", PROPAMM, ("if (whole <= cap && whole * per", "if (whole * per")),
+    ("quoteFillable: an order worth more than a word is compared", PROPAMM, ("        if (high < p.midDen) {\n            uint256 whole", "        if (true) {\n            uint256 whole")),
     (
         "quoteFillable: the cap converts back a unit of tokenIn short",
         PROPAMM,
         ("return Math.mulDiv(cap + 1, p.midDen, den, Math.Rounding.Ceil) - 1;", "return Math.mulDiv(cap, p.midDen, den);"),
+    ),
+    (
+        "quoteFillable: a cap past a word rounds down over midNum",
+        PROPAMM,
+        (
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum), per) - 1;",
+        ),
+    ),
+    (
+        "quoteFillable: a cap past a word rounds down over the rate",
+        PROPAMM,
+        (
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil) / per;",
+        ),
     ),
     (
         "quoteFillable: a cap past a word converts without its rate",

@@ -536,6 +536,7 @@ mod tests {
         let stamped = update::stamped(&sent[0]);
         assert_eq!(stamped.gas_limit, update::update_gas_limit(Some(&table)));
         assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
+        assert_eq!(stamped.table, Some(table));
     }
 
     #[tokio::test]
