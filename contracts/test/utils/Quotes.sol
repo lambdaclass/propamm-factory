@@ -10,6 +10,7 @@ import {PropAMM} from "../../src/PropAMM.sol";
 abstract contract Quotes is Test {
     uint256 internal constant UPDATE_VERSION = 1;
     uint256 internal constant FLAG_WIDE_MID = 0x01;
+    uint256 internal constant FLAG_SIZE_TABLE = 0x02;
 
     /// A quote header from its fields, with no range checks, so tests can build bad ones.
     function _header(uint256 blockNumber, uint256 version, uint256 flags, uint256 delta, uint256 mid)
@@ -29,6 +30,41 @@ abstract contract Quotes is Test {
             ext[0] = mid;
         } else {
             header = _header(vm.getBlockNumber(), UPDATE_VERSION, 0, delta, mid);
+        }
+    }
+
+    /// One size-table row: where it ends, in millionths of the vault (0 on the last row), and what
+    /// it charges, in millionths (0.01 bp).
+    function _row(uint256 end, uint256 charge) internal pure returns (uint256) {
+        return (end << 20) | charge;
+    }
+
+    /// A size table's words as the updater packs them: the row count in bits 240..247 of the
+    /// first, then six 40-bit rows to a word.
+    function _tableWords(uint256[] memory rows) internal pure returns (uint256[] memory words) {
+        words = new uint256[]((rows.length + 5) / 6);
+        words[0] = rows.length << 240;
+        for (uint256 i = 0; i < rows.length; i++) {
+            words[i / 6] |= rows[i] << (40 * (i % 6));
+        }
+    }
+
+    /// `_quote` with a size table: `FLAG_SIZE_TABLE` set and the table's words after any wide `mid`.
+    function _quoteWithTable(uint256 delta, uint256 mid, uint256[] memory rows)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        uint256[] memory base;
+        (header, base) = _quote(delta, mid);
+        header |= FLAG_SIZE_TABLE << 192;
+        uint256[] memory table = _tableWords(rows);
+        ext = new uint256[](base.length + table.length);
+        for (uint256 i = 0; i < base.length; i++) {
+            ext[i] = base[i];
+        }
+        for (uint256 i = 0; i < table.length; i++) {
+            ext[base.length + i] = table[i];
         }
     }
 

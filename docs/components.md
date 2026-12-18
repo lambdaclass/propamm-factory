@@ -40,13 +40,15 @@ bit 255        208 207   200 199   192 191     128 127          0
     | blockNumber | version | flags |   delta   |      mid      |
 ```
 
-`delta` and `mid` are at 1e18. `version` is 1. The only flag is `0x01`, a `mid` too wide for 128
-bits, which then travels as the quote's one `ext` word. `meta` is the updater's own data (a quote
+`delta` and `mid` are at 1e18. `version` is 1. Flag `0x01` is a `mid` too wide for 128 bits,
+which then travels as the quote's first `ext` word; flag `0x02` is a size table, whose words
+follow it (see below). `meta` is the updater's own data (a quote
 id) and is not stored. A quote lands only from an updater, only in the block its
 header names, and only while `block.timestamp <= maxTs`: the block number keeps it from pricing in
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
-unknown flag, a `delta` below one, a nonzero `mid`, exactly the `ext` its flags call for), so a
+unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table whose last row
+leaves `delta` plus its charge below one, exactly the `ext` its flags call for), so a
 stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
 vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
 Two things are not caught on write and revert every trade while `isActive` answers true: a wide
@@ -99,6 +101,14 @@ part pays, so an order larger than the vault still routes its fillable part here
 reads every capacity before any leg fills, so two instances it lists must not fill the same
 output token from the same vault: when one instance replaces another, take the old one off the
 router's venue list first.
+
+A fill pays the spread the update publishes plus a charge for its size. By default that is a
+fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. An update can
+carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
+this much more", the part of a fill inside each row paying that row's charge. A block's fills
+in one direction are counted together, in `fills`, so each continues the table from where the
+last one stopped and a split order pays no less than the whole would. See "Size charges" in
+[the manual](manual.md).
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
 

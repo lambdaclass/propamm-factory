@@ -82,6 +82,8 @@ struct State {
     reverts: HashMap<Vec<u8>, Vec<u8>>,
     /// The `from` of every `eth_call`, in order.
     call_froms: Vec<Address>,
+    /// Every transaction `eth_sendRawTransaction` was handed, as sent.
+    raw_transactions: Vec<Vec<u8>>,
     /// Every request, by method, with the moment it arrived.
     calls: Vec<(String, Instant)>,
 }
@@ -116,6 +118,7 @@ impl MockRpc {
             fail_next: HashMap::new(),
             reverts: HashMap::new(),
             call_froms: Vec::new(),
+            raw_transactions: Vec::new(),
             calls: Vec::new(),
         }));
         let served = state.clone();
@@ -291,6 +294,11 @@ impl MockRpc {
         self.state.lock().unwrap().nonce_blocks.clone()
     }
 
+    /// Every transaction `eth_sendRawTransaction` was handed so far, in order.
+    pub(crate) fn raw_transactions(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().raw_transactions.clone()
+    }
+
     /// What `eth_getCode` answers from now on, for any address.
     pub(crate) fn set_code(&self, code: &str) {
         self.state.lock().unwrap().code = code.to_owned();
@@ -457,6 +465,17 @@ impl State {
                 serde_json::json!(format!("{:#x}", self.nonce))
             }
             "eth_getBalance" => serde_json::json!(format!("{:#x}", U256::exp10(20))),
+            // What node mode sends with: a tip, anvil's timestamp pin, and the send itself,
+            // kept for the test to decode. No receipt is served, so a push stops there.
+            "eth_maxPriorityFeePerGas" => serde_json::json!("0x1"),
+            "evm_setNextBlockTimestamp" => serde_json::Value::Null,
+            "eth_sendRawTransaction" => {
+                let raw = params[0].as_str().unwrap_or("0x");
+                let raw = hex::decode(raw.strip_prefix("0x").unwrap_or(raw)).ok()?;
+                let hash = ethrex_common::utils::keccak(&raw);
+                self.raw_transactions.push(raw);
+                serde_json::json!(format!("{hash:#x}"))
+            }
             // Any address is a contract here unless `set_code` says otherwise: preflight
             // refuses a target that is not one, and a test that runs the whole startup needs
             // it to pass.
@@ -545,6 +564,8 @@ impl State {
                     let holder = Address::from_slice(&data[16..36]);
                     let balance = self.balances.get(&holder).copied().unwrap_or_default();
                     encode_calldata("r(uint256)", &[Value::Uint(balance)]).unwrap()
+                } else if data.starts_with(&fills_selector()) && data.len() == 68 {
+                    encode_calldata("r(uint256)", &[Value::Uint(U256::zero())]).unwrap()
                 } else if data.starts_with(&latest_quote_selector()) && data.len() == 36 {
                     let (header, ext) = &self.latest_quote;
                     encode_calldata(
@@ -569,6 +590,11 @@ impl State {
 /// test, so a wrong signature there finds no answer.
 fn latest_quote_selector() -> Vec<u8> {
     encode_calldata("latestQuote(uint256)", &[Value::Uint(U256::zero())]).unwrap()[..4].to_vec()
+}
+
+fn fills_selector() -> Vec<u8> {
+    let zero = Value::Uint(U256::zero());
+    encode_calldata("fills(uint256,uint256)", &[zero.clone(), zero]).unwrap()[..4].to_vec()
 }
 
 /// The four-byte selector of `sig`, which takes `addresses` address arguments. Computed by
