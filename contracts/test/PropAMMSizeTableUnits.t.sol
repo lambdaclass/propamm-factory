@@ -2,7 +2,7 @@
 pragma solidity ^0.8.35;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {InsufficientVaultBalance, PropAMM, SpreadTooWide} from "../src/PropAMM.sol";
+import {FilledOverflow, InsufficientVaultBalance, PropAMM, SpreadTooWide} from "../src/PropAMM.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {Quotes} from "./utils/Quotes.sol";
 
@@ -141,7 +141,41 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         assertEq(out, 1);
     }
 
-    /// A request worth more at mid than a word holds is clipped to what fits, not refused.
+    /// A fill fits while its exact payout stays below one unit more than the vault can send, a
+    /// fraction short of it included: 2 A at a hair over 1, less a hair of spread, pays out
+    /// 1.999...9, rounded down to the allowance of 1. 3 A pays 2.
+    function test_quoteFillableTakesAPayoutAFractionShortOfAUnitMore() public {
+        _vault(2, 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(ONE + 1, 1, one);
+        assertEq(amm.quote(A, B, 2), 1);
+        assertEq(amm.quote(A, B, 3), 2);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 2);
+        assertEq(fillable, 2);
+        assertEq(out, 1);
+        (fillable, out) = amm.quoteFillable(A, B, 3);
+        assertEq(fillable, 2);
+        assertEq(out, 1);
+    }
+
+    /// Without a table, a request worth a fraction over the most a word holds is clipped to the
+    /// cap, not refused for overflowing: here the cap is that most, `_midCap`'s peak.
+    function test_quoteFillableClipsAnOrderPastAWordWithoutATable() public {
+        uint256 most = type(uint256).max;
+        _vault(most, most);
+        (uint256 header, uint256[] memory ext) = _quote(ONE + 2 - 2 * 1e14, ONE + 1);
+        vm.prank(updater);
+        amm.update(key, header, _now(), ext, "");
+        uint256 under = most / (ONE + 1) * ONE + (most % (ONE + 1)) * ONE / (ONE + 1);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, under + 1);
+        assertEq(fillable, under);
+        assertEq(out, amm.quote(A, B, under));
+        assertGt(out, 0);
+    }
+
+    /// A request worth more at mid than a word holds, or whose worth times a row's rate is, is
+    /// clipped to what fits, not refused.
     function test_quoteFillableClipsARequestTooLargeToPrice() public {
         _vault(100, 100);
         uint256[] memory one = new uint256[](1);
@@ -150,6 +184,29 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, type(uint256).max);
         assertEq(fillable, 50);
         assertEq(out, 100);
+        (fillable, out) = amm.quoteFillable(A, B, 1 << 200);
+        assertEq(fillable, 50);
+        assertEq(out, 100);
+    }
+
+    /// Where a unit of A moves the payout by a quarter of its last unit at SCALE (a mid of one
+    /// wei of B, a rate of a quarter), an order whose payout is a fraction short of the next
+    /// unit is answered whole, not with the most A that fits, which is more than it asked.
+    function test_quoteFillableNeverOffersMoreThanTheOrder() public {
+        _vault(2, 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(1, 0.75e18, one);
+        // 8e18 - 1 A is the most that pays out 1; 8e18 - 3 pays it too, its payout a quarter
+        // short of the most's.
+        assertEq(amm.quote(A, B, 8e18 - 1), 1);
+        assertEq(amm.quote(A, B, 8e18), 2);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 8e18 - 3);
+        assertEq(fillable, 8e18 - 3);
+        assertEq(out, 1);
+        (fillable, out) = amm.quoteFillable(A, B, 8e18);
+        assertEq(fillable, 8e18 - 1);
+        assertEq(out, 1);
     }
 
     /// At 36 decimals and a mid of 1e30 a unit of A is worth 1e12 of B, and `midNum` times a
@@ -258,8 +315,11 @@ contract PropAMMSizeTableUnitsTest is Quotes {
     ) public {
         balance = bound(balance, 1, 1e6);
         allowance = bound(allowance, 1, balance + 10);
-        // Whole B per A half the time, where a unit of A is whole units of worth.
-        mid = mid % 2 == 0 ? (1 + mid % 3) * ONE : bound(mid, 0.1e18, 10e18);
+        // Whole B per A a third of the time, where a unit of A is whole units of worth, and a
+        // hair over it a third, where a payout lands just short of a whole unit.
+        if (mid % 3 == 0) mid = (1 + mid % 7) * ONE;
+        else if (mid % 3 == 1) mid = (1 + mid % 7) * ONE + 1 + (mid >> 8) % 3;
+        else mid = bound(mid, 0.1e18, 10e18);
         _vault(balance, allowance);
         delta = _publishRandom(seed, mid, delta);
         if (_most(balance, mid) == 0) return;
@@ -270,12 +330,11 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         uint256 capacity = _allowance() < _balance() ? _allowance() : _balance();
         assertLe(fillable, want);
         assertLe(out, capacity);
-        // Exact: one unit of A more overdraws, or (the most that fits paying nothing) pays
-        // nothing either.
-        if (fillable < want) {
-            try amm.quote(A, B, fillable + 1) returns (uint256 more) {
-                assertTrue(more > capacity || (out == 0 && more == 0), "one unit more fits");
-            } catch {}
+        // Exact: one unit of A more overdraws, or, the answer being nothing, the most that fits
+        // pays nothing.
+        if (fillable < want && _quoteOrOver(fillable + 1) <= capacity) {
+            assertEq(fillable, 0, "one unit more fits");
+            assertEq(_quoteOrOver(_mostFitting(fillable + 1, want, capacity)), 0, "a fill that pays fits");
         }
         if (fillable == 0) return;
         assertEq(amm.quote(A, B, fillable), out);
@@ -383,6 +442,30 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         uint256 out = amm.quote(A, B, amountIn);
         if (out == 0 || out > _allowance()) return 0;
         return _swap(amountIn);
+    }
+
+    /// What `amountIn` of A pays out, or the most a word holds where `quote` refuses it for
+    /// overdrawing the vault or its count.
+    function _quoteOrOver(uint256 amountIn) internal view returns (uint256) {
+        try amm.quote(A, B, amountIn) returns (uint256 out) {
+            return out;
+        } catch (bytes memory reason) {
+            bytes4 selector = bytes4(reason);
+            assertTrue(
+                selector == InsufficientVaultBalance.selector || selector == FilledOverflow.selector, "quote reverted"
+            );
+            return type(uint256).max;
+        }
+    }
+
+    /// The most A up to `hi` that pays out no more than `capacity`, `lo` being known to.
+    function _mostFitting(uint256 lo, uint256 hi, uint256 capacity) internal view returns (uint256) {
+        while (lo < hi) {
+            uint256 m = lo + (hi - lo + 1) / 2;
+            if (_quoteOrOver(m) <= capacity) lo = m;
+            else hi = m - 1;
+        }
+        return lo;
     }
 
     function _balance() internal view returns (uint256) {

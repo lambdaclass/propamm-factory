@@ -411,18 +411,15 @@ contract PropAMM is
     {
         Pricing memory p = _pricing(tokenIn, tokenOut);
         uint256 capacity = Math.min(p.vaultBalance, IERC20(tokenOut).allowance(p.vault, address(this)));
-        // The most a fill may be worth at mid, `cap / per` units of tokenOut.
-        uint256 cap;
-        uint256 per = 1;
         if (p.table.length == 0) {
-            cap = _midCap(p, capacity);
+            fillableAmountIn = _mostWorth(p, amountIn, _midCap(p, capacity));
         } else {
-            (cap, per) = SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity);
-            // A fill counts for its worth rounded up, so past the count's last whole unit even a
-            // fraction does not fit.
-            if (cap / per >= FILL_MASK - p.filled) (cap, per) = (FILL_MASK - p.filled, 1);
+            (uint256 cap, uint256 per) = SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity);
+            // A fill counts for its worth rounded up, so the count holds a worth of at most
+            // `FILL_MASK - filled`, a fraction past it included.
+            fillableAmountIn =
+                Math.min(_mostPaying(p, amountIn, cap, per), _mostWorth(p, amountIn, FILL_MASK - p.filled));
         }
-        fillableAmountIn = _fits(p, amountIn, cap, per) ? amountIn : _mostIn(p, cap, per);
         amountOut = _amountOut(p, tokenOut, fillableAmountIn);
         if (amountOut == 0) fillableAmountIn = 0;
     }
@@ -741,26 +738,36 @@ contract PropAMM is
         require(amountOut <= p.vaultBalance, InsufficientVaultBalance(tokenOut, amountOut, p.vaultBalance));
     }
 
-    /// @notice Whether `amountIn` is worth at most `cap / per` units of tokenOut at mid, compared
-    /// exactly, an order worth more than a word holds included.
-    function _fits(Pricing memory p, uint256 amountIn, uint256 cap, uint256 per) internal pure returns (bool) {
-        (uint256 high,) = Math.mul512(amountIn, p.midNum);
-        if (high >= p.midDen) return false;
-        uint256 whole = Math.mulDiv(amountIn, p.midNum, p.midDen);
-        // `per` is at least one, and `cap` below 2^165, so past this nothing overflows.
-        if (whole > cap) return false;
-        return whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen, Math.Rounding.Ceil) <= cap;
+    /// @notice `amountIn`, or the most tokenIn below it, worth at most `cap` units of tokenOut at
+    /// mid, compared exactly however large the order.
+    function _mostWorth(Pricing memory p, uint256 amountIn, uint256 cap) internal pure returns (uint256) {
+        (uint256 inHigh, uint256 inLow) = Math.mul512(amountIn, p.midNum);
+        (uint256 capHigh, uint256 capLow) = Math.mul512(cap, p.midDen);
+        if (inHigh < capHigh || (inHigh == capHigh && inLow <= capLow)) return amountIn;
+        // Below `amountIn`, so it fits a word.
+        return Math.mulDiv(cap, p.midDen, p.midNum);
     }
 
-    /// @notice The most tokenIn worth at most `cap / per` units of tokenOut at mid:
-    /// `cap * midDen / (midNum * per)`, floored. Called only for a cap below an order that did
-    /// not fit, so the answer fits a word.
-    function _mostIn(Pricing memory p, uint256 cap, uint256 per) internal pure returns (uint256) {
-        (uint256 high, uint256 den) = Math.mul512(p.midNum, per);
-        if (high == 0) return Math.mulDiv(cap, p.midDen, den);
-        // `midNum * per` past a word puts `cap * midDen / midNum` below 2^225, and dividing the
-        // floored quotient by `per` floors the same as dividing by the product.
-        return Math.mulDiv(cap, p.midDen, p.midNum) / per;
+    /// @notice `amountIn`, or the most tokenIn below it, whose worth at mid `x` has
+    /// `floor(x * per) <= cap` (see `SizeTable.fillable`), compared exactly however large the
+    /// order. That is `x * per < cap + 1`, so the most is
+    /// `ceil((cap + 1) * midDen / (midNum * per)) - 1`.
+    function _mostPaying(Pricing memory p, uint256 amountIn, uint256 cap, uint256 per) internal pure returns (uint256) {
+        (uint256 high,) = Math.mul512(amountIn, p.midNum);
+        if (high < p.midDen) {
+            uint256 whole = Math.mulDiv(amountIn, p.midNum, p.midDen);
+            // `cap` is below 2^165 and `per` at most SCALE, so past `whole <= cap` nothing
+            // overflows.
+            if (whole <= cap && whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap) {
+                return amountIn;
+            }
+        }
+        // Below `amountIn` from here, so it fits a word.
+        (uint256 wide, uint256 den) = Math.mul512(p.midNum, per);
+        if (wide == 0) return Math.mulDiv(cap + 1, p.midDen, den, Math.Rounding.Ceil) - 1;
+        // `midNum * per` past a word puts `(cap + 1) * midDen / midNum` below 2^225, and the
+        // ceiling of a ceiling divided again is the ceiling of the whole.
+        return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;
     }
 
     /// @notice What a fill of `amountIn` counts for in its direction's fills: its worth at mid in

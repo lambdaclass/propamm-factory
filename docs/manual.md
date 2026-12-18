@@ -412,9 +412,12 @@ The contract counts in whole units of the token a fill pays out. A fill counts f
 the mid rounded up, a row ends at its share of the vault rounded down, and the part of a fill
 in each row pays that row's charge exactly, with the output rounded down once. So a split order
 is paid no more than the whole would be: each leg's count rounds up and its output down, both
-against the taker, so n legs can come out up to about n units short of the whole, and a fill
-worth less than a unit can come out at nothing. `quoteFillable` answers the largest fill, to a
-unit of the token paid in, that pays out no more than the vault can send.
+against the taker. A leg can lose up to a unit of output to rounding down, and the units its
+count rounds up move the legs after it into dearer rows, so many small legs can come out far
+short of the whole (a hundred legs of one unit's worth and a fraction each count for two
+hundred units, and push a later leg past rows it would have filled), and a fill worth less than
+a unit can come out at nothing. `quoteFillable` answers the largest fill, to a unit of the token
+paid in, that pays out no more than the vault can send and fits the block's count.
 
 The percentage is of what the fill is worth at the mid, over the vault's balance of the token
 it pays out. That makes one table mean the same on every pair, and it makes the charge follow

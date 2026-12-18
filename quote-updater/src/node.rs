@@ -468,6 +468,76 @@ mod tests {
         );
     }
 
+    /// Node mode sends a pair with a size table at the gas limit its table needs, not the
+    /// default: the limit read back from the transaction it hands the node.
+    #[tokio::test]
+    async fn node_mode_sends_at_the_size_tables_gas_limit() {
+        use crate::{rpc_mock::MockRpc, size_table::SizeTable};
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+        let table = SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+        let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
+        let resolved = ResolvedPair {
+            pair: Pair {
+                tokens: (
+                    Address::from_slice(&[0xa0; 20]),
+                    Address::from_slice(&[0xda; 20]),
+                ),
+                lane: U256::from(9),
+                signer: Signer::from(LocalSigner::new(secret)),
+                label: "NODE/TABLE".to_owned(),
+                band: config::MidBand {
+                    min: None,
+                    max: None,
+                },
+            },
+            pricing: PricingSpec::fixed_for_tests("1", "0.0001"),
+            feeds: None,
+            invert: false,
+            size_table: Some(table.clone()),
+            breaker: None,
+            guards: Vec::new(),
+        };
+        let metrics = metrics::Metrics::new().unwrap();
+        let live = build_live(
+            resolved,
+            &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+            18,
+            &metrics,
+            (&client, Address::zero()),
+            &volatile::Histories::default(),
+            &crate::vault::InventoryReaders::default(),
+            None,
+            &crate::kinds::Kinds::shipped(),
+        )
+        .await
+        .unwrap()
+        .live;
+        let opts = SendOpts {
+            target: Address::from_slice(&[0x77; 20]),
+            chain_id: 1,
+            no_pin: false,
+            mine: false,
+            once: true,
+            requote_ms: 50,
+            disable_cross_region: false,
+            price_decimals: 18,
+            recorder: None,
+            quote_id: true,
+        };
+        // Sent, then stopped waiting for a receipt the mock does not serve.
+        let err = push_update(&client, &live, &opts, false)
+            .await
+            .expect_err("no receipt");
+        let sent = rpc.raw_transactions();
+        assert_eq!(sent.len(), 1, "{err:#}");
+        let stamped = update::stamped(&sent[0]);
+        assert_eq!(stamped.gas_limit, update::update_gas_limit(Some(&table)));
+        assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
+    }
+
     #[tokio::test]
     async fn node_mode_records_an_unusable_price_before_it_gives_up() {
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};

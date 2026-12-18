@@ -178,11 +178,14 @@ vault's `tokenOut` balance at the block's first fill in that direction:
   `amountOut = floor(w · (1 - delta - c) + D)`, rounded down once.
 
 A fill split in two counts for at least the whole's units and pays out at most what the whole
-does. `quoteFillable` walks the rows from `filled` with the payout it may still make, at `1e18`
-so no row rounds it: the most a fill may be worth is the whole units that budget covers plus
-the fraction of the next one it leaves (`cap / per` units, below `2^104 - filled` whole). It
-answers the largest `amountIn` worth no more, compared exactly however large the order: one unit
-of `tokenIn` more would pay out past what the vault can send.
+does; how far short it comes grows with the legs, since each leg's rounded-up count moves the
+ones after it toward dearer rows. `quoteFillable` walks the rows from `filled` with the payout
+it may still make, at `1e18` so no row rounds it: a fill fits while its exact payout stays below
+`capacity + 1` units, which the output's rounding down takes to `capacity`. That comes to
+`floor(w · rate) <= cap` for the rate of the row the fill ends in, and the count to
+`w <= 2^104 - 1 - filled`. It answers the largest `amountIn` meeting both, compared exactly
+however large the order: one unit of `tokenIn` more would pay out past what the vault can send,
+or past the count. A fill that would pay nothing is answered as none.
 
 `fills[pairKey][side]` (`side` 0 when `tokenIn < tokenOut`) packs
 `block (48) | ref (104) | filled (104)`: the block, the vault's `tokenOut` balance at its first
@@ -389,7 +392,7 @@ without a table ~450 gas and a `swap` ~480.
 |---|---|---|---|
 | `isActive` (cold) | 29,383 | **18,370** | 11,013 |
 | `quote` (cold) | 39,174 | **28,615** | 10,559 |
-| `quoteFillable` (cold) | 44,435 | **34,536** | 9,899 |
+| `quoteFillable` (cold) | 44,435 | **33,855** | 10,580 |
 | `quote` after `isActive` | 15,674 | **13,615** | 2,059 |
 | `quote` (warm) | 9,174 | **7,115** | 2,059 |
 | `swap` (warm, after `quoteFillable`) | 68,599 | **66,575** | 2,024 |
@@ -406,7 +409,7 @@ A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 | `update`, one pair | **13,709** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
 | `update`, wide `mid` | **18,784** | 2 `SSTORE`s |
 | `update`, 3-row size table | **18,936** | header `SSTORE`, the table's word rewritten unchanged, and its checks |
-| `update`, a new pair's first, wide `mid` and 18-row table | **129,529** | every slot fresh, from cold: the most an update `quote-updater` sends costs (79,263 with 6 rows, 104,396 with 12) |
+| `update`, a new pair's first, wide `mid` and 18-row table | **129,535** | every slot fresh, from cold, with the quote id as `meta`: the most an update `quote-updater` sends costs (52,990 with no table, 79,269 with 6 rows, 104,402 with 12) |
 | `updateMany`, four pairs | **30,701** | vs 4 × 13,709 = 54,836, plus 3 × 21,000 base saved |
 
 Each extra pair in a batch costs ~5.6k gas of execution (its `SSTORE`; auth is paid once) plus its

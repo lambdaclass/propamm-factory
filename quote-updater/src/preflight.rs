@@ -236,6 +236,11 @@ pub fn check_registered_pair(ret: Option<&[u8]>) -> RegisteredPair {
     let Some(ret) = ret else {
         return RegisteredPair::Unreadable;
     };
+    // The decoder takes an address from the low 20 bytes of whatever it is given; an address
+    // is one word, its first 12 bytes zero.
+    if ret.len() != 32 || ret[..12].iter().any(|&b| b != 0) {
+        return RegisteredPair::Unreadable;
+    }
     match decode_return_data("r(address)", ret).as_deref() {
         Ok([Value::Address(vault)]) if vault.is_zero() => RegisteredPair::NotRegistered,
         Ok([Value::Address(vault)]) => RegisteredPair::Registered(*vault),
@@ -1902,10 +1907,16 @@ mod tests {
         assert_eq!(table_failures(&report), Vec::<String>::new());
     }
 
-    /// A vault balance that could not be read fails a pair with `size_charges`, whose bound
-    /// it leaves unknown, and only warns for one without.
+    /// A vault balance, or the vault itself, that could not be read fails a pair with
+    /// `size_charges`, whose bound it leaves unknown, and only warns for one without.
     #[tokio::test]
     async fn an_unread_vault_balance_fails_only_a_pair_with_size_charges() {
+        for (unread_call, failures) in [("balanceOf(address)", 2), ("pairVaults(uint256)", 1)] {
+            unread_vault_check(unread_call, failures).await;
+        }
+    }
+
+    async fn unread_vault_check(unread_call: &str, failures: usize) {
         use crate::rpc_mock::MockRpc;
         let rpc = MockRpc::spawn(100).await;
         let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
@@ -1929,7 +1940,7 @@ mod tests {
         let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
         let kinds = crate::kinds::Kinds::shipped();
         rpc.set_vault(Address::from_low_u64_be(0x99));
-        rpc.set_revert("balanceOf(address)", Vec::new());
+        rpc.set_revert(unread_call, Vec::new());
         let unread = |report: &Report| -> Vec<String> {
             report.rows[0]
                 .failures
@@ -1943,7 +1954,12 @@ mod tests {
         let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
             .await
             .unwrap();
-        assert_eq!(unread(&report).len(), 2, "{:?}", report.rows[0].failures);
+        assert_eq!(
+            unread(&report).len(),
+            failures,
+            "{unread_call}: {:?}",
+            report.rows[0].failures
+        );
         assert!(!report.ok());
 
         let without = config_with("");
@@ -1955,8 +1971,8 @@ mod tests {
             report.rows[0]
                 .warnings
                 .iter()
-                .any(|w| w.contains("vault-balance check did not run")),
-            "{:?}",
+                .any(|w| w.contains("check did not run") || w.contains("checks did not run")),
+            "{unread_call}: {:?}",
             report.rows[0].warnings
         );
     }
@@ -2002,11 +2018,14 @@ mod tests {
             "uint256 constant FILL_MASK = (1 << {}) - 1;",
             crate::size_table::FILL_BITS
         );
-        assert_eq!(
-            source.matches(&mask).count(),
-            1,
-            "{mask} not in PropAMM.sol"
-        );
+        // Every declaration, a comment not counting as one.
+        let declared: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//") && !line.starts_with('*'))
+            .filter(|line| !line.starts_with("/*") && line.contains("constant FILL_MASK"))
+            .collect();
+        assert_eq!(declared, [mask.as_str()]);
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.
@@ -2345,9 +2364,22 @@ mod tests {
         // The call itself failed — the check did not run, which is not the same as the
         // target saying the lane is unregistered, and must not render as a clean row.
         assert_eq!(check_registered_pair(None), RegisteredPair::Unreadable);
-        // Answered, but with something that is not an address.
+        // Answered, but with something that is not an address: too short, a word with bytes
+        // above an address's, or more than one word.
         assert_eq!(
             check_registered_pair(Some(b"not abi encoded")),
+            RegisteredPair::Unreadable
+        );
+        let mut high = encode(vault);
+        high[11] = 1;
+        assert_eq!(
+            check_registered_pair(Some(&high)),
+            RegisteredPair::Unreadable
+        );
+        let mut long = encode(vault);
+        long.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            check_registered_pair(Some(&long)),
             RegisteredPair::Unreadable
         );
     }

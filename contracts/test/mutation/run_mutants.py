@@ -542,24 +542,40 @@ MUTANTS = [
     (
         "size table: quoteFillable sized by the closed form",
         PROPAMM,
-        ("if (p.table.length == 0) {\n            cap = _midCap(p, capacity);", "if (true) {\n            cap = _midCap(p, capacity);"),
+        ("if (p.table.length == 0) {\n            fillableAmountIn = _mostWorth(", "if (true) {\n            fillableAmountIn = _mostWorth("),
     ),
     (
         "size table: quoteFillable offers a fill the count cannot hold",
         PROPAMM,
-        drop(f"{I12}if (cap / per >= FILL_MASK - p.filled) (cap, per) = (FILL_MASK - p.filled, 1);\n"),
+        (
+            "Math.min(_mostPaying(p, amountIn, cap, per), _mostWorth(p, amountIn, FILL_MASK - p.filled))",
+            "_mostPaying(p, amountIn, cap, per)",
+        ),
     ),
     (
         "size table: quoteFillable forgets the block's earlier fills in the count",
         PROPAMM,
+        ("_mostWorth(p, amountIn, FILL_MASK - p.filled)", "_mostWorth(p, amountIn, FILL_MASK)"),
+    ),
+    (
+        "quoteFillable: an order's fraction of a unit is not compared",
+        PROPAMM,
+        ("whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap", "whole * per <= cap"),
+    ),
+    ("quoteFillable: an order worth past the cap multiplies by the rate unchecked", PROPAMM, ("if (whole <= cap && whole * per", "if (whole * per")),
+    (
+        "quoteFillable: the cap converts back a unit of tokenIn short",
+        PROPAMM,
+        ("return Math.mulDiv(cap + 1, p.midDen, den, Math.Rounding.Ceil) - 1;", "return Math.mulDiv(cap, p.midDen, den);"),
+    ),
+    (
+        "quoteFillable: a cap past a word converts without its rate",
+        PROPAMM,
         (
-            "if (cap / per >= FILL_MASK - p.filled) (cap, per) = (FILL_MASK - p.filled, 1);",
-            "if (cap / per >= FILL_MASK) (cap, per) = (FILL_MASK, 1);",
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil) - 1;",
         ),
     ),
-    ("quoteFillable: an order's fraction of a unit is not compared", PROPAMM, ("return whole * per + Math.mulDiv(", "return whole * per + 0 * Math.mulDiv(")),
-    ("quoteFillable: an order worth more than a word passes", PROPAMM, ("if (high >= p.midDen) return false;", "if (high >= p.midDen) return true;")),
-    ("quoteFillable: a cap past a word converts without its rate", PROPAMM, ("return Math.mulDiv(cap, p.midDen, p.midNum) / per;", "return Math.mulDiv(cap, p.midDen, p.midNum);")),
     ("size table: quoteFillable drops the fraction of a unit the budget leaves", SIZE_TABLE, ("return (worth * rate + budget, rate);", "return (worth + budget / rate, 1);")),
     ("size table: the earlier rows' lower charges are not given back", PROPAMM, ("c, SPREAD_SCALE) + refund +", "c, SPREAD_SCALE) +")),
     (

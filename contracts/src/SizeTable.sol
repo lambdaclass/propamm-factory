@@ -98,13 +98,14 @@ library SizeTable {
         }
     }
 
-    /// @notice The most a fill may be worth at mid after `filled` of the block's fills, for it
-    /// and every smaller fill to pay out no more than `capacity`: `cap / per` units of tokenOut,
-    /// exactly. `ref` is the balance the shares are of.
-    /// @dev Past its whole units a fill's worth pays the next unit's row on its fraction, so the
-    /// most it may be worth is the whole units the budget covers plus what is left of the budget
-    /// over that row's rate: with `worth` the units before the row, `cap = worth * rate + budget`
-    /// and `per = rate`.
+    /// @notice Which fills, after `filled` of the block's fills, pay out no more than
+    /// `capacity`: exactly those whose worth at mid `x` has `floor(x * per) <= cap`, every
+    /// smaller fill with them. `ref` is the balance the shares are of.
+    /// @dev A fill pays out its exact payout at SCALE, rounded down, so it fits while that payout
+    /// stays below `(capacity + 1) * SCALE`. Past its whole units a fill's worth pays the row it
+    /// ends in on its fraction: with `worth` the units before that row and `budget` what the rows
+    /// before it leave, one short of the bound, the fill fits while `(x - worth) * rate` is below
+    /// `budget + 1`, which is `floor(x * rate) <= worth * rate + budget`.
     function fillable(uint256[] memory w, uint256 delta, uint256 filled, uint256 ref, uint256 capacity)
         internal
         pure

@@ -35,11 +35,14 @@ jobs:
       - run: forge fmt --check
       - run: forge test
       # quote-updater's gas limits are tested against the fresh-update figures committed in the
-      # snapshot (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and `forge test`
-      # has just rewritten it from this run. Fails when a figure measured above what is
-      # committed, or is missing from either side: commit the snapshot `forge test` writes.
+      # snapshot (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`). Measured here on
+      # their own, into a snapshot deleted first, so a figure this run did not measure is
+      # missing rather than read back from the checkout. Fails when one is missing on either
+      # side or measures above what is committed: commit the snapshot `forge test` writes.
       - name: Fresh-update gas figures are no lower than measured
         run: |
+          rm snapshots/PropAMMGasTest.json
+          forge test --match-test test_gas_updateAFreshPair
           python3 - <<'PY'
           import json, subprocess, sys
           measured = json.load(open("snapshots/PropAMMGasTest.json"))

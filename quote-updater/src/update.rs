@@ -1662,8 +1662,9 @@ mod tests {
             "../../contracts/snapshots/PropAMMGasTest.json"
         ))
         .unwrap();
-        // The most rows each limit is set for: one, two and three words.
+        // No table, and the most rows each limit is set for: one, two and three words.
         for (rows, name) in [
+            (0, "update_wideMid_fresh"),
             (6, "update_sizeTable6_fresh"),
             (12, "update_sizeTable12_fresh"),
             (crate::size_table::MAX_ROWS, "update_sizeTable18_fresh"),
@@ -1680,9 +1681,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let table = Arc::new(steps(&text));
+            let table = (rows > 0).then(|| Arc::new(steps(&text)));
             let params = UpdateParams {
-                size_table: Some(table.clone()),
+                size_table: table.clone(),
                 ..params()
             };
             let calldata = update_calldata(
@@ -1697,7 +1698,7 @@ mod tests {
             // can fill their words.
             let tokens = 4 * calldata.len() as u64;
             let needed = 21_000 + (4 * tokens + measured).max(10 * tokens);
-            let limit = update_gas_limit(Some(&table));
+            let limit = update_gas_limit(table.as_deref());
             assert!(
                 needed <= limit,
                 "{rows} rows: {needed} gas needed, {limit} the limit"

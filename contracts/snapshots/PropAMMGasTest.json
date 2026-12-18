@@ -1,8 +1,8 @@
 {
   "isActive": "18370",
   "quote": "28615",
-  "quoteFillable": "34536",
-  "quoteFillable_capped": "34295",
+  "quoteFillable": "33855",
+  "quoteFillable_capped": "34035",
   "quote_afterIsActive": "13615",
   "quote_sizeTable": "35253",
   "quote_warm": "7115",
@@ -12,8 +12,9 @@
   "update": "13709",
   "updateMany_4": "30701",
   "update_sizeTable": "18936",
-  "update_sizeTable12_fresh": "104396",
-  "update_sizeTable18_fresh": "129529",
-  "update_sizeTable6_fresh": "79263",
-  "update_wideMid": "18784"
+  "update_sizeTable12_fresh": "104402",
+  "update_sizeTable18_fresh": "129535",
+  "update_sizeTable6_fresh": "79269",
+  "update_wideMid": "18784",
+  "update_wideMid_fresh": "52990"
 }
