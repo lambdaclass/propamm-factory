@@ -51,8 +51,8 @@ sequenceDiagram
 3. The Facilitator moves the input from the user to the PropAMM.
 4. The Facilitator checks the attestation against the call: it names the caller or the
    recipient, has not expired, is for this pair and direction, and covers the amount. If it
-   holds, the Facilitator keeps the account, the signer, the nonce and the label until the
-   call returns.
+   holds, the Facilitator keeps the account, the signer, the nonce, the label, the pair and
+   the most it may sell until the call returns.
 5. The Facilitator calls the PropAMM's ordinary `swap`.
 6. Inside `swap`, the PropAMM asks the Facilitator it has set `attestation()`.
 7. If the attestation covers the leg (same pair and direction, amount within `maxAmountIn`), the signer is trusted and the nonce is unspent, the swap is retail: the PropAMM spends the nonce, logs `RetailFill(signer, account, nonce, label)` and prices at the retail delta.

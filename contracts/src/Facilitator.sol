@@ -154,8 +154,9 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
     }
 
     /// @inheritdoc IFacilitator
-    /// @dev Like `swap`, the input moves before the attestation is put up. The approval left
-    /// to the router is cleared once it returns.
+    /// @dev The input is taken from the caller before the attestation is put up; the router
+    /// pulls it from here while it is up. The approval left to the router is cleared once it
+    /// returns.
     function swapV1(
         address router,
         address tokenIn,
@@ -248,11 +249,10 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
     /// @dev What it takes to hold:
     ///
     /// - It has not expired, is for this pair and direction, and covers `amountIn`.
-    /// - Its `account` is the caller or the recipient. The caller is known first-hand here,
-    ///   which is why this check is made here and not by the propAMM, whose caller is this
-    ///   contract. Whoever lifts an attestation out of the mempool is not the account, and
-    ///   can only name the account as recipient, which pays the account the output of a swap
-    ///   the copier funded.
+    /// - Its `account` is the caller or the recipient. The caller is known first-hand only
+    ///   here: the propAMM sees this contract or the router as its caller. Whoever lifts an
+    ///   attestation out of the mempool is not the account, and can only name the account as
+    ///   recipient, which pays the account the output of a swap the copier funded.
     /// - Its signature is well formed. Whose it is does not matter here: the signer is
     ///   reported as found, and a propAMM that does not trust it prices as if there were none.
     ///   A signature over anything but `a` recovers to some other address, so an attestation
