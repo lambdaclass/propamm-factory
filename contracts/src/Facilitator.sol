@@ -7,6 +7,7 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+import "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {IFacilitator} from "./interfaces/IFacilitator.sol";
 import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
@@ -35,7 +36,7 @@ error NotTrustedSigner(address signer);
 /// checked against, that the signer it reports did sign, and, if the propAMM has no signers of
 /// its own, which signers to believe. A propAMM sets the Facilitator it believes for that
 /// reason, and asks nobody else.
-contract Facilitator is IFacilitator, Ownable2Step, ReentrancyGuardTransient {
+contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
 
     bytes32 constant EIP712_DOMAIN_TYPEHASH =
@@ -227,6 +228,11 @@ contract Facilitator is IFacilitator, Ownable2Step, ReentrancyGuardTransient {
         _present(attestation_, signature, tokenIn, tokenOut, amount, recipient);
         (amountOut, quotedVenue) = IPropAMMRouter(router).quoteVenueV1(venue, tokenIn, tokenOut, amount);
         _attested = false;
+    }
+
+    /// @notice ERC-165: `IFacilitator`, which `PropAMM.setFacilitator` asks for.
+    function supportsInterface(bytes4 interfaceId) external pure override returns (bool) {
+        return interfaceId == type(IFacilitator).interfaceId || interfaceId == type(IERC165).interfaceId;
     }
 
     /// @notice The EIP-712 domain separator attestations for this Facilitator are signed under.
