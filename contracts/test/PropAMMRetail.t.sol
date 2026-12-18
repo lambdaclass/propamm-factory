@@ -111,9 +111,11 @@ contract StubFacilitator {
 /// Stands where the router would: quotes and swaps on the one propAMM it knows, as its caller,
 /// pulling the input from its own caller and pushing it to the propAMM. `payTo` makes it send
 /// the output somewhere other than where it was asked to, as a router that cheats would.
+/// `shortBy` makes it pull and sell less than it was asked to.
 contract MockRouter {
     PropAMM immutable amm;
     address public payTo;
+    uint256 public shortBy;
 
     constructor(PropAMM amm_) {
         amm = amm_;
@@ -121,6 +123,10 @@ contract MockRouter {
 
     function setPayTo(address payTo_) external {
         payTo = payTo_;
+    }
+
+    function setShortBy(uint256 shortBy_) external {
+        shortBy = shortBy_;
     }
 
     function quoteV1(address tokenIn, address tokenOut, uint256 amount) external view returns (uint256, address) {
@@ -168,9 +174,10 @@ contract MockRouter {
         address recipient,
         uint256 deadline
     ) internal returns (uint256, address) {
-        IERC20(tokenIn).transferFrom(msg.sender, address(amm), amountIn);
+        uint256 pulled = amountIn - shortBy;
+        IERC20(tokenIn).transferFrom(msg.sender, address(amm), pulled);
         address to = payTo == address(0) ? recipient : payTo;
-        return (amm.swap(tokenIn, tokenOut, amountIn, amountOutMin, to, deadline), address(amm));
+        return (amm.swap(tokenIn, tokenOut, pulled, amountOutMin, to, deadline), address(amm));
     }
 }
 
@@ -744,6 +751,26 @@ contract PropAMMRetailTest is Quotes {
         _retail(1e18, a);
     }
 
+    /// The Facilitator puts up no attestation for another pair, whatever the propAMM checks.
+    function test_theFacilitatorPutsUpNoAttestationForAnotherPair() public {
+        ProbeAMM probe = new ProbeAMM();
+        MockToken(WETH).mint(user, 2e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(fac), 2e18);
+
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        a.tokenIn = address(0xdead);
+        vm.prank(user);
+        fac.swap(address(probe), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, _sign(a));
+        assertFalse(probe.attested());
+
+        a = _attestation(user, 0);
+        a.tokenOut = address(0xdead);
+        vm.prank(user);
+        fac.swap(address(probe), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, _sign(a));
+        assertFalse(probe.attested());
+    }
+
     function test_anAttestationExpires() public {
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
         bytes memory signature = _sign(a);
@@ -1155,14 +1182,23 @@ contract PropAMMRetailTest is Quotes {
         assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
     }
 
-    /// The attestation covers one leg: another pair or direction, or more than its amount, is
-    /// priced at `delta` even though the attestation is up.
-    function test_aLegTheAttestationDoesNotCoverIsPricedAtDelta() public {
+    /// Another tokenIn, tokenOut or direction, or more than the attested amount, is priced at
+    /// `delta` even though the attestation is up.
+    function test_aSwapTheAttestationDoesNotCoverIsPricedAtDelta() public {
         StubFacilitator stub = _stub();
+        uint256 plainBack = amm.quote(USDT, WETH, 6_400e6);
+        uint256 plainOne = amm.quote(WETH, USDT, 1e18);
+        uint256 plainOver = amm.quote(WETH, USDT, 10e18 + 1);
+
         stub.set(_answer(user, signer, 9), false);
-        assertEq(stub.quote(amm, USDT, WETH, 6_400e6), amm.quote(USDT, WETH, 6_400e6));
-        assertEq(stub.quote(amm, WETH, USDT, 10e18 + 1), amm.quote(WETH, USDT, 10e18 + 1));
+        assertEq(stub.quote(amm, USDT, WETH, 6_400e6), plainBack);
+        assertEq(stub.quote(amm, WETH, USDT, 10e18 + 1), plainOver);
         assertEq(stub.quote(amm, WETH, USDT, 10e18), _usdt(10, RETAIL + _impact(10)));
+
+        stub.set(abi.encode(user, signer, 9, LABEL, false, address(0xdead), USDT, uint256(10e18)), false);
+        assertEq(stub.quote(amm, WETH, USDT, 1e18), plainOne);
+        stub.set(abi.encode(user, signer, 9, LABEL, false, WETH, address(0xdead), uint256(10e18)), false);
+        assertEq(stub.quote(amm, WETH, USDT, 1e18), plainOne);
     }
 
     // ------------------------------------------------------------------
@@ -1300,6 +1336,24 @@ contract PropAMMRetailTest is Quotes {
         assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
         vm.expectRevert(NoAttestation.selector);
         fac.attestation();
+    }
+
+    /// A router that pulls less than it was approved for keeps no approval.
+    function test_aRouterThatPullsLessKeepsNoApproval() public {
+        MockRouter router = new MockRouter(amm);
+        router.setShortBy(1);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        _swapV1(router, user, user, 1e18, a, _sign(a));
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+
+        a = _attestation(user, 1);
+        bytes memory signature = _sign(a);
+        MockToken(WETH).mint(user, 1e18);
+        vm.startPrank(user);
+        MockToken(WETH).approve(address(fac), 1e18);
+        fac.swapViaVenueV1(address(router), address(amm), WETH, USDT, 1e18, 0, user, block.timestamp, a, signature);
+        vm.stopPrank();
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
     }
 
     /// The router called directly, with no attestation up, fills like anyone else.
