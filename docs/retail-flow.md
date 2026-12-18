@@ -14,14 +14,9 @@ are, and what each party has to do. The settings and commands are in
 
 ## The parts
 
-- **The venue** is whoever knows the user: an exchange, a wallet, a frontend. It decides which
-  of its orders are retail and signs an attestation for each one, off-chain, with a key the
-  maker has listed.
-- **The Facilitator** is the contract the user calls. It checks that the attestation belongs
-  to this user and this order, and tells the PropAMM who signed it. It has no owner and no
-  settings, and it never holds a token.
-- **The PropAMM** asks the Facilitator, decides whether the signer is one it trusts, makes
-  sure the attestation has not been used before, and prices the swap.
+- **The venue** is whoever knows the user: an exchange, a wallet, a frontend. It decides which of its orders are retail and signs an attestation for each one, off-chain, with a key the maker or the Facilitator's owner has listed.
+- **The Facilitator** is the contract the user calls. It checks that the attestation belongs to this user and this order, and tells the PropAMM who signed it and whether that signer is on its own list. It calls one PropAMM, or the router, with the attestation up. Its owner keeps the list of trusted signers.
+- **The PropAMM** asks the Facilitator it has set, decides whether the signer is one it trusts, checks that the attestation covers its leg, makes sure it has not been used before, and prices the swap.
 
 ## A swap, step by step
 
@@ -43,8 +38,8 @@ sequenceDiagram
     Facilitator->>PropAMM: swap(order), the ordinary IPropAMM.swap
 
     PropAMM->>Facilitator: attestation()
-    Facilitator-->>PropAMM: account, signer, nonce, label
-    Note over PropAMM: the caller is a Facilitator it believes,<br/>the signer is on its list, the nonce is unspent:<br/>spends the nonce and prices at the retail delta
+    Facilitator-->>PropAMM: account, signer, nonce, label, trusted, pair, maxAmountIn
+    Note over PropAMM: the leg is covered, the signer is trusted,<br/>the nonce is unspent:<br/>spends the nonce and prices at the retail delta
 
     PropAMM-->>User: tokenOut, to the recipient
 ```
@@ -59,15 +54,46 @@ sequenceDiagram
    holds, the Facilitator keeps the account, the signer, the nonce and the label until the
    call returns.
 5. The Facilitator calls the PropAMM's ordinary `swap`.
-6. Inside `swap`, the PropAMM sees that its caller is a Facilitator it believes and asks it
-   `attestation()`.
-7. If the signer is one of the PropAMM's retail signers and the nonce is unspent, the swap is
-   retail: the PropAMM spends the nonce, logs `RetailFill(signer, account, nonce, label)` and
-   prices at the retail delta.
+6. Inside `swap`, the PropAMM asks the Facilitator it has set `attestation()`.
+7. If the attestation covers the leg (same pair and direction, amount within `maxAmountIn`), the signer is trusted and the nonce is unspent, the swap is retail: the PropAMM spends the nonce, logs `RetailFill(signer, account, nonce, label)` and prices at the retail delta.
 8. The output goes from the PropAMM to the recipient, as in any swap.
 
 A quote works the same way, through `Facilitator.quote` or `Facilitator.quoteFillable`, and
 answers what the swap would get. It moves nothing and spends nothing.
+
+## Through the router
+
+The Facilitator can also call the router. The router does not change and does not know an attestation is up: it quotes and calls venues as it always does. The PropAMM asks the Facilitator whoever calls it, so the attestation is still visible while the router routes.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Facilitator
+    participant Router
+    participant PropAMM
+
+    User->>Facilitator: swapV1(router, order, attestation, signature)
+    Note over Facilitator: takes tokenIn from the user,<br/>approves the router, checks the attestation
+    Facilitator->>Router: swapV1(order)
+    Router->>PropAMM: quote, then tokenIn + swap(order)
+    PropAMM->>Facilitator: attestation()
+    Facilitator-->>PropAMM: account, signer, nonce, label, trusted, pair, maxAmountIn
+    Note over PropAMM: the leg is covered, the output goes to the account,<br/>the signer is trusted, the nonce is unspent
+    PropAMM-->>User: tokenOut, to the recipient
+```
+
+1. The user calls `Facilitator.swapV1(router, …)` with the router's own arguments, the attestation and the signature.
+2. The Facilitator takes the input, approves the router for it and checks the attestation as for `swap`.
+3. It calls the router's `swapV1`. The router quotes the PropAMMs and calls the best one, or falls back to Uniswap.
+4. Each PropAMM the router reaches asks the Facilitator, checks its leg and, since its caller is not the Facilitator, that the output goes to the attested account.
+5. When the router returns, the Facilitator clears the attestation and the router's approval.
+
+`Facilitator.quoteV1(router, …)` does the same for the router's `quoteV1`, so venue selection sees the retail price.
+
+`Facilitator.swapViaVenueV1` and `Facilitator.quoteVenueV1` wrap the router's functions of the same names in the same way, for a venue the caller picks instead of the best one.
+
+The router is an argument, as the PropAMM is for `swap`: any router with the same functions works.
 
 ## Who checks what, and why there
 
@@ -79,20 +105,19 @@ tell who the user is. A PropAMM is usually called by something else on the user'
 from where it stands the user is hidden. The Facilitator is called by the user, so it makes
 this check.
 
-**Does this signer's word count, and has this attestation been used?** That is the maker's
-decision and the maker's bookkeeping. Each PropAMM keeps its own list of retail signers and
-its own record of spent nonces. The Facilitator reports whoever signed and leaves the
-judgement to the PropAMM, which is why one Facilitator can serve every PropAMM and every
-venue without any of them being registered with it.
+**Does this signer's word count, and has this attestation been used?** That is the maker's decision and the maker's bookkeeping. A PropAMM with retail signers of its own goes by that list alone; one with none goes by the Facilitator's list, which the Facilitator reports as `trusted`. Each PropAMM keeps its own record of spent nonces.
+
+**Does the attestation cover this leg?** Through the router, the Facilitator checked the order it was given, but the PropAMM is called by the router, which may ask it for something else while the attestation is up. So the PropAMM checks the pair, the direction and the amount itself, and, when its caller is not the Facilitator, that the output goes to the attested account. Without that last check, whatever sits between the Facilitator and the PropAMM could fill its own swap at the retail price.
 
 | | Facilitator | PropAMM |
 |---|---|---|
 | The attestation names the caller or the recipient | checks | |
 | It has not expired | checks | |
-| It is for this pair and direction, and covers the amount | checks | |
+| It is for this pair and direction, and covers the amount | checks the order | checks the leg |
 | The signature is well formed | checks, and reports the signer | |
-| The caller is a Facilitator the instance believes | | checks |
-| The signer is one of the instance's retail signers | | checks |
+| The signer is on the Facilitator's list | reports it as `trusted` | |
+| The signer is trusted | | own list, or `trusted` when it has none |
+| The output goes to the account | | checks, when the caller is not the Facilitator |
 | The nonce is unspent | | checks, and spends it |
 
 ## Nothing changes for anyone who does not use it
@@ -148,19 +173,15 @@ any PropAMM the order is sent to, and each of them spends the nonce for itself.
 Nothing reverts. The swap goes through and fills at `delta`, and the caller's `minAmountOut`
 is what protects them from a price they did not expect.
 
-That covers every way an attestation can fail: expired, for another pair or amount, naming
-someone else, signed by a key the PropAMM does not trust, already used, or carried through a
-Facilitator the PropAMM does not believe. A caller who wants the retail price or nothing sets
-`minAmountOut` from the retail quote.
+That covers every way an attestation can fail: expired, for another pair or amount, naming someone else, signed by a key the PropAMM does not trust, already used, carried through a Facilitator the PropAMM has not set, or reaching the PropAMM through a router that pays someone other than the account. A caller who wants the retail price or nothing sets `minAmountOut` from the retail quote.
 
 ## What a maker trusts
 
 - **Each retail signer**, to vouch only for flow that really is retail. The contract cannot
   check that. Every retail fill logs its signer and label, so a signer's flow can be measured
   and the signer removed. Removing a signer stops every attestation it has signed at once.
-- **Each Facilitator it lists**, to report truthfully who signed and for which account. A
-  contract that lied about that could name any retail signer, so listing a Facilitator is as
-  much a matter of trust as listing a signer. The PropAMM asks nobody else.
+- **The Facilitator it sets**, to report truthfully who signed and for which account. A contract that lied about that could name any retail signer, so setting a Facilitator is as much a matter of trust as listing a signer. The PropAMM asks nobody else.
+- **The Facilitator's owner**, if the PropAMM has no retail signers of its own: the owner's list then decides whose word counts.
 
 The worst either comes to is a swap that is not retail filling at the retail delta the maker
 published.
@@ -169,22 +190,26 @@ published.
 
 Gas, measured with a mock registry and mock tokens:
 
-- A swap or a quote from any other caller pays one more storage read, to see that its caller
-  is not a Facilitator: about 2,200 gas cold, about 230 warm.
-- A retail swap through the Facilitator costs about 128,500 gas, against about 69,000 for a
-  plain `swap`. The difference is taking the input from the user, recovering the signer, the
-  PropAMM's question to the Facilitator, the nonce's storage word and one more log.
+- On a PropAMM with no Facilitator set, a swap or a quote pays one more storage read.
+- With a Facilitator set, every swap and quote asks it, whoever the caller is: a static call to the Facilitator, which reverts when no attestation is up. Not measured yet.
+- A retail swap through `Facilitator.swap` costs about 133,700 gas, against about 69,100 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, the nonce's storage word and one more log.
 
 The retail delta itself rides in the price update the pair already sends and adds no storage
 write.
 
 ## Setting it up
 
-The maker, once per PropAMM:
+The maker, once per PropAMM, and optionally its own signers (with none, the Facilitator's list counts):
 
 ```bash
-cast send $PROPAMM "addFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+```
+
+The Facilitator's owner, for venues every PropAMM without its own list should trust:
+
+```bash
+cast send $FACILITATOR "addTrustedSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $FACILITATOR_OWNER_KEY
 ```
 
 and one line in the pair's config for the quote updater:
@@ -193,8 +218,7 @@ and one line in the pair's config for the quote updater:
 retail_delta = "0.0002"
 ```
 
-The venue, per order: sign a `RetailAttestation` for the user, then have the user call
-`Facilitator.quote` (simulated) and `Facilitator.swap` with it.
+The venue, per order: sign a `RetailAttestation` for the user, then have the user call one of the Facilitator's quotes (simulated) and the matching swap with it.
 
 ## Limits, and what comes later
 
@@ -202,8 +226,7 @@ The venue, per order: sign a `RetailAttestation` for the user, then have the use
   front of the Facilitator and also keeps the output, to take a fee from it, is neither. Two
   ways to serve that case are planned: a list of front contracts trusted to say who the user
   is, and orders the user signs so that anyone can submit them.
-- **One PropAMM per call.** Splitting an order across several PropAMMs under one attestation
-  fits the design, since each PropAMM spends the nonce for itself, and is not built yet.
+- **Through the router, the output has to go to the account.** A swap that pays ETH out gets no retail price, since the router receives the WETH and unwraps it. Its quote, which has no recipient to check, does show the retail price.
+- **Only the router's `swapV1`, `quoteV1`, `swapViaVenueV1` and `quoteVenueV1`.** The fee variants and splits are not wrapped yet, and the input is ERC-20 only.
 - **Signers are plain keys.** A contract signer is not supported.
-- **The input is taken under a token approval** to the Facilitator. The Facilitator moves it
-  from its caller to the PropAMM and never from anyone else.
+- **The input is taken under a token approval** to the Facilitator. The Facilitator moves it from its caller to the PropAMM or the router and never from anyone else.

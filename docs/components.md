@@ -72,14 +72,7 @@ output token from the same vault: when one instance replaces another, take the o
 router's venue list first.
 
 An update can also carry a retail delta: a smaller spread, paid in place of the published one
-by a swap a venue has vouched for. The venue signs an attestation for the order, and the user
-sends the swap through a `Facilitator` (`contracts/src/Facilitator.sol`), which checks that
-the attestation is for that user and that order and then calls the instance's ordinary
-`swap`. From inside `swap`, and `quote` and `quoteFillable`, the instance asks a caller that
-is one of its Facilitators (`addFacilitator`, `removeFacilitator`) who signed, and prices at
-the retail delta when the signer is one of its retail signers (`addRetailSigner`,
-`removeRetailSigner`) and the attestation's nonce is unspent. Every other call pays the
-published spread, through the same `IPropAMM` functions. See [Retail flow](retail-flow.md)
+by a swap a venue has vouched for. The venue signs an attestation for the order, and the user sends the swap through a `Facilitator` (`contracts/src/Facilitator.sol`), which checks that the attestation is for that user and that order and then calls the instance's ordinary `swap`, or the router's `swapV1` or `swapViaVenueV1`. From inside `swap`, `quote` and `quoteFillable`, the instance asks the Facilitator it has set (`setFacilitator`) who signed, whoever the caller is, and prices at the retail delta when the attestation covers the leg, the signer is trusted (its own retail signers, `addRetailSigner` and `removeRetailSigner`, or the Facilitator's list when it has none) and the attestation's nonce is unspent. Every other call pays the published spread, through the same `IPropAMM` functions. See [Retail flow](retail-flow.md)
 for the design and "Retail flow" in [the manual](manual.md) for the settings.
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.

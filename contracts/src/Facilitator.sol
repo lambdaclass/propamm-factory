@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.35;
 
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
@@ -9,24 +10,32 @@ import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {IFacilitator} from "./interfaces/IFacilitator.sol";
 import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
+import {IPropAMMRouter} from "./interfaces/IPropAMMRouter.sol";
 
 /// `attestation()` asked when no attestation holds for the call in progress.
 error NoAttestation();
+/// `addTrustedSigner` for the zero address, which no signature recovers to.
+error InvalidTrustedSigner();
+/// `addTrustedSigner` for a signer already on the list.
+error TrustedSignerAlreadyAdded(address signer);
+/// `removeTrustedSigner` for an address that is not on the list.
+error NotTrustedSigner(address signer);
 
 /// @notice The entry point for retail flow (see `IFacilitator`).
-/// @dev It has no owner, no storage and nothing to configure, and it never holds a token: the
-/// input goes from the caller to the propAMM and the output from the propAMM to the recipient.
-/// What it knows about a call it keeps in transient storage, which the transaction's end
-/// clears, and it clears it itself when the call returns.
+/// @dev It holds a token only inside `swapV1` and `swapViaVenueV1`, between taking the input
+/// and the router pulling it; the output never passes through it. What it knows about a call
+/// it keeps in transient storage, which the transaction's end clears, and it clears it itself
+/// when the call returns.
 ///
-/// It does not decide who is retail. It reports whose signature an order carries, and each
-/// propAMM decides whether that signer's word counts. So one Facilitator serves any number of
-/// propAMMs and venues, none of which has to be registered here.
+/// It does not decide who is retail. It reports whose signature an order carries and whether
+/// that signer is on its owner's list, and each propAMM decides whether to go by that list or
+/// by its own. So one Facilitator serves any number of propAMMs and venues.
 ///
 /// What a propAMM trusts it for: that the account it reports is the one the attestation was
-/// checked against, and that the signer it reports did sign. A propAMM lists the Facilitators
-/// it believes for that reason, and asks nobody else.
-contract Facilitator is IFacilitator, ReentrancyGuardTransient {
+/// checked against, that the signer it reports did sign, and, if the propAMM has no signers of
+/// its own, which signers to believe. A propAMM sets the Facilitator it believes for that
+/// reason, and asks nobody else.
+contract Facilitator is IFacilitator, Ownable2Step, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
 
     bytes32 constant EIP712_DOMAIN_TYPEHASH =
@@ -41,24 +50,61 @@ contract Facilitator is IFacilitator, ReentrancyGuardTransient {
     address transient _signer;
     uint256 transient _nonce;
     bytes32 transient _label;
+    address transient _tokenIn;
+    address transient _tokenOut;
+    uint256 transient _maxAmountIn;
+
+    /// @inheritdoc IFacilitator
+    mapping(address signer => bool) public override trustedSigners;
+
+    event TrustedSignerAdded(address indexed signer);
+    event TrustedSignerRemoved(address indexed signer);
+
+    constructor(address initialOwner) Ownable(initialOwner) {}
 
     /// @inheritdoc IFacilitator
     function attestation()
         external
         view
         override
-        returns (address account, address signer, uint256 nonce, bytes32 label)
+        returns (
+            address account,
+            address signer,
+            uint256 nonce,
+            bytes32 label,
+            bool trusted,
+            address tokenIn,
+            address tokenOut,
+            uint256 maxAmountIn
+        )
     {
         require(_attested, NoAttestation());
-        return (_account, _signer, _nonce, _label);
+        return (_account, _signer, _nonce, _label, trustedSigners[_signer], _tokenIn, _tokenOut, _maxAmountIn);
+    }
+
+    /// @notice Adds a signer to the list propAMMs with no signers of their own go by.
+    /// @dev Reverts for one already on it, so every event records a real change.
+    function addTrustedSigner(address signer) external onlyOwner {
+        require(signer != address(0), InvalidTrustedSigner());
+        require(!trustedSigners[signer], TrustedSignerAlreadyAdded(signer));
+        trustedSigners[signer] = true;
+        emit TrustedSignerAdded(signer);
+    }
+
+    /// @notice Removes a signer from the list: its attestations stop counting on every propAMM
+    /// that goes by it, at once.
+    function removeTrustedSigner(address signer) external onlyOwner {
+        require(trustedSigners[signer], NotTrustedSigner(signer));
+        trustedSigners[signer] = false;
+        emit TrustedSignerRemoved(signer);
     }
 
     /// @inheritdoc IFacilitator
     /// @dev The input is paid before the attestation is put up, so it stands for the propAMM's
     /// `swap` and nothing else: a token that calls out while it moves finds none.
     ///
-    /// Not reentrant, and it shares its guard with the two quotes: an attestation stands for
-    /// one call to one propAMM.
+    /// Not reentrant, and it shares its guard with the quotes: an attestation stands for one
+    /// call.
     function swap(
         address propAMM,
         address tokenIn,
@@ -103,6 +149,83 @@ contract Facilitator is IFacilitator, ReentrancyGuardTransient {
     ) external override nonReentrant returns (uint256 fillableAmountIn, uint256 amountOut) {
         _present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
         (fillableAmountIn, amountOut) = IPropAMMFillable(propAMM).quoteFillable(tokenIn, tokenOut, amountIn);
+        _attested = false;
+    }
+
+    /// @inheritdoc IFacilitator
+    /// @dev Like `swap`, the input moves before the attestation is put up. The approval left
+    /// to the router is cleared once it returns.
+    function swapV1(
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external override nonReentrant returns (uint256 amountOut, address executedVenue) {
+        IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        _present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
+        (amountOut, executedVenue) =
+            IPropAMMRouter(router).swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
+        _attested = false;
+        IERC20(tokenIn).forceApprove(router, 0);
+    }
+
+    /// @inheritdoc IFacilitator
+    function quoteV1(
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amount,
+        address recipient,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external override nonReentrant returns (uint256 bestQuote, address venue) {
+        _present(attestation_, signature, tokenIn, tokenOut, amount, recipient);
+        (bestQuote, venue) = IPropAMMRouter(router).quoteV1(tokenIn, tokenOut, amount);
+        _attested = false;
+    }
+
+    /// @inheritdoc IFacilitator
+    /// @dev Like `swapV1`.
+    function swapViaVenueV1(
+        address router,
+        address venue,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external override nonReentrant returns (uint256 amountOut, address executedVenue) {
+        IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        _present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
+        (amountOut, executedVenue) = IPropAMMRouter(router)
+            .swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
+        _attested = false;
+        IERC20(tokenIn).forceApprove(router, 0);
+    }
+
+    /// @inheritdoc IFacilitator
+    function quoteVenueV1(
+        address router,
+        address venue,
+        address tokenIn,
+        address tokenOut,
+        uint256 amount,
+        address recipient,
+        RetailAttestation calldata attestation_,
+        bytes calldata signature
+    ) external override nonReentrant returns (uint256 amountOut, address quotedVenue) {
+        _present(attestation_, signature, tokenIn, tokenOut, amount, recipient);
+        (amountOut, quotedVenue) = IPropAMMRouter(router).quoteVenueV1(venue, tokenIn, tokenOut, amount);
         _attested = false;
     }
 
@@ -153,5 +276,8 @@ contract Facilitator is IFacilitator, ReentrancyGuardTransient {
         _signer = signer;
         _nonce = a.nonce;
         _label = a.label;
+        _tokenIn = a.tokenIn;
+        _tokenOut = a.tokenOut;
+        _maxAmountIn = a.maxAmountIn;
     }
 }

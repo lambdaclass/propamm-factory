@@ -399,23 +399,17 @@ It is never published above `delta`: in a block where `delta` comes in lower, as
 and `volatile` kinds can make it, retail pays that `delta`. The contract's fixed impact
 applies to retail fills as to any other.
 
-A swap is retail when it comes through a Facilitator with an attestation behind it, signed by
-one of the PropAMM's retail signers: the keys of the venues you trust to say which flow is
-retail. The Facilitator is the contract the user calls. It checks that the attestation is for
-that user and that order, and the PropAMM asks it who signed. The owner lists both:
+A swap is retail when it comes through the Facilitator the PropAMM has set, directly or through the router, with an attestation behind it signed by a trusted key: one of the PropAMM's retail signers, or, if it has none, one on the Facilitator's list. The Facilitator is the contract the user calls. It checks that the attestation is for that user and that order, and the PropAMM asks it who signed. The owner sets the Facilitator (zero turns retail flow off) and, optionally, its own signers:
 
 ```bash
-cast send $PROPAMM "addFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "removeRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
-cast send $PROPAMM "removeFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
-Removing a signer stops every attestation it has signed at once. Whether a swap really is
-retail is the venue's word; the contract cannot check it. Each retail fill logs
-`RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be
-measured and the venue removed. A Facilitator is trusted to report truthfully who signed and
-for which account, so list only one you would trust as you trust a signer.
+With signers of its own, the PropAMM goes by that list alone; `retailSignerCount()` says how many it has. The Facilitator's owner keeps the other list with `addTrustedSigner` and `removeTrustedSigner`.
+
+Removing a signer stops every attestation it has signed at once, unless it was the PropAMM's last and the Facilitator's list has it too. Whether a swap really is retail is the venue's word; the contract cannot check it. Each retail fill logs `RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be measured and the venue removed. The Facilitator is trusted to report truthfully who signed and for which account, so set only one you would trust as you trust a signer.
 
 The venue signs one attestation per order, as EIP-712 typed data under the domain
 `(name "Facilitator", version "1", chainId, verifyingContract)` of the Facilitator:
@@ -438,19 +432,11 @@ RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAm
 - `label`: anything the venue wants recorded with the fill, such as which of its products the
   order came from. The contract logs it and does nothing else with it.
 
-The user approves the Facilitator for the token they sell and calls `Facilitator.swap`, which
-takes the PropAMM's address, `swap`'s arguments, the attestation and its 65-byte signature.
-`Facilitator.quote` and `Facilitator.quoteFillable` answer what that swap would get, and are
-meant to be simulated from the account that will send it.
+The user approves the Facilitator for the token they sell and calls `Facilitator.swap`, which takes the PropAMM's address, `swap`'s arguments, the attestation and its 65-byte signature, or `Facilitator.swapV1` and `Facilitator.swapViaVenueV1`, which take the router's address and that router function's arguments instead. `Facilitator.quote`, `Facilitator.quoteFillable`, `Facilitator.quoteV1` and `Facilitator.quoteVenueV1` answer what that swap would get, and are meant to be simulated from the account that will send it.
 
-An attestation that does not hold is not an error: the swap fills at `delta`, and its
-`minAmountOut` is what stands between the taker and a price it did not expect. That goes for
-one that has expired, is for another pair or a smaller amount, names someone else, was signed
-by a key the PropAMM does not list, or has already been used.
+An attestation that does not hold is not an error: the swap fills at `delta`, and its `minAmountOut` is what stands between the taker and a price it did not expect. That goes for one that has expired, is for another pair or a smaller amount, names someone else, was signed by a key the PropAMM does not trust, or has already been used. Through the router, it also goes for a swap whose output does not go to the attested account, such as one paying ETH out.
 
-`swap`, `quote` and `quoteFillable` are the only entry points, and they keep their `IPropAMM`
-signatures: called by anyone but a listed Facilitator, they answer at `delta`, for one storage
-read. `swapPull` is never retail flow, whoever calls it.
+`swap`, `quote` and `quoteFillable` are the only entry points, and they keep their `IPropAMM` signatures. With a Facilitator set, each asks it whoever the caller is; with none, they answer at `delta` for one storage read. `swapPull` is never retail flow, whoever calls it.
 
 The retail delta rides in the update the pair already sends, in its first slot, and adds no
 storage write. The PropAMM has to be one that prices retail flow: `--check` and startup ask
