@@ -517,10 +517,11 @@ MUTANTS = [
         drop(f"{I12}require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));\n"),
     ),
     (
-        "size table: the first row may take the whole spread",
+        "size table: the last row may take the whole spread",
         PROPAMM,
-        drop(f"{I12}require(delta + firstCharge < SPREAD_SCALE, SpreadTooWide(delta + firstCharge));\n"),
+        drop(f"{I12}require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));\n"),
     ),
+    ("size table: the first row's charge is checked, not the last's", SIZE_TABLE, ("return prevCharge * UNIT;", "return (w[0] & FIELD_MASK) * UNIT;")),
     (
         "size table: stored over a wide mid",
         PROPAMM,
@@ -537,20 +538,28 @@ MUTANTS = [
         ("return i < 4 ? q.inlineExt[i] : q.overflowExt[i];", "return i < 4 ? q.inlineExt[i] : 0;"),
     ),
     ("size table: words past the fourth are not stored", PROPAMM, drop(f"{I8}else q.overflowExt[i] = word;\n")),
-    (
-        "size table: priced with the fixed impact",
-        PROPAMM,
-        ("(p.table.length != 0 ? _sizeCharge(", "(false ? _sizeCharge("),
-    ),
+    ("size table: priced with the fixed impact", PROPAMM, ("        if (p.table.length != 0) {\n            uint256 counted", "        if (false) {\n            uint256 counted")),
     (
         "size table: quoteFillable sized by the closed form",
         PROPAMM,
         ("uint256 midCap = p.table.length != 0", "uint256 midCap = false"),
     ),
     (
-        "size table: a block's fills that reached a full charge are offered",
+        "size table: quoteFillable offers a fill the count cannot hold",
         PROPAMM,
-        drop(f"{I8}if (fillableAmountIn == 0) return (0, 0);\n"),
+        (
+            "Math.min(SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity), FILL_MASK - p.filled)",
+            "SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity)",
+        ),
+    ),
+    ("size table: the earlier rows' lower charges are not given back", PROPAMM, ("c, SPREAD_SCALE) + refund +", "c, SPREAD_SCALE) +")),
+    (
+        "size table: a fill counts for its worth floored",
+        PROPAMM,
+        (
+            "return Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil);\n    }\n\n    /// @notice Adds",
+            "return Math.mulDiv(amountIn, p.midNum, p.midDen);\n    }\n\n    /// @notice Adds",
+        ),
     ),
     ("size table: a fill is not counted", PROPAMM, drop(f"{I8}if (p.table.length != 0) _recordFill(p, amountIn);\n")),
     ("size table: both directions share a count", PROPAMM, ("p.side = tokenIn < tokenOut ? 0 : 1;", "p.side = 0;")),
@@ -572,13 +581,15 @@ MUTANTS = [
     (
         "size table: a count past its bits is stored",
         PROPAMM,
-        drop(f"{I8}require(filled <= FILL_MASK, FilledOverflow(filled));\n"),
+        drop(f"{I12}require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));\n"),
     ),
+    ("size table: one pair's fills count for another's", PROPAMM, ("fills[p.pairKey][p.side] = (block.number", "fills[0][p.side] = (block.number")),
     (
         "size table: a count of no rows is taken",
         SIZE_TABLE,
         ("require(n != 0 && n <= MAX_ROWS, MalformedSizeTable(0));", "require(n <= MAX_ROWS, MalformedSizeTable(0));"),
     ),
+    ("size table: the largest count is refused", SIZE_TABLE, ("uint256 private constant MAX_ROWS = 255;", "uint256 private constant MAX_ROWS = 254;")),
     (
         "size table: bits outside the rows are taken",
         SIZE_TABLE,
@@ -589,17 +600,17 @@ MUTANTS = [
         SIZE_TABLE,
         ("uint256 word = k == 0 ? w[0] ^ (n << COUNT_SHIFT) : w[k];", "uint256 word = w[k];"),
     ),
-    ("size table: charges may fall", SIZE_TABLE, ("require(charge >= prevCharge && (", "require(true && (")),
+    ("size table: charges may fall", SIZE_TABLE, ("require(c >= prevCharge && (", "require(true && (")),
     ("size table: ends need not rise", SIZE_TABLE, ("end == 0 : end > prevEnd)", "end == 0 : true)")),
     ("size table: the last row may end", SIZE_TABLE, ("i + 1 == n ? end == 0 : end > prevEnd", "end > prevEnd || i + 1 == n")),
-    ("size table: a fill pays each row on its whole span", SIZE_TABLE, ("uint256 hi = open || to < end ? to : end;", "uint256 hi = to;")),
-    ("size table: a row ending at the fill's end runs on", SIZE_TABLE, ("if (open || end >= to) break;", "if (open) break;")),
-    ("size table: quoteFillable walks into a full charge", SIZE_TABLE, drop(f"{I16}if (spread >= SCALE) return worth;\n")),
-    (
-        "size table: quoteFillable spends no capacity on a row",
-        SIZE_TABLE,
-        drop(f"{I16}capacity -= Math.mulDiv(room, rate, SCALE, Math.Rounding.Ceil);\n"),
-    ),
+    ("size table: a fill pays the row its first unit falls in", SIZE_TABLE, ("uint256 edge = filled + (counted == 0 ? 1 : counted);", "uint256 edge = filled + 1;")),
+    ("size table: a fill ending on a row's end pays the next row", SIZE_TABLE, ("if (endAt >= edge) return", "if (endAt > edge) return")),
+    ("size table: a row before the count is refunded", SIZE_TABLE, ("            if (endAt > filled) {\n                uint256 part", "            if (true) {\n                uint256 part")),
+    ("size table: a row ends at its share rounded up", SIZE_TABLE, ("return end * ref / MILLION;", "return (end * ref + MILLION - 1) / MILLION;")),
+    ("size table: quoteFillable spends nothing on a row", SIZE_TABLE, drop(f"{I16}budget -= (endAt - pos) * rate;\n")),
+    ("size table: quoteFillable starts from no fills", SIZE_TABLE, ("uint256 pos = filled;", "uint256 pos = 0;")),
+    ("size table: quoteFillable stops at a row it fills exactly", SIZE_TABLE, ("if (reach < endAt - pos) return", "if (reach <= endAt - pos) return")),
+    ("size table: quoteFillable rounds the budget per row", SIZE_TABLE, ("uint256 reach = budget / rate;", "uint256 reach = budget / rate + 1;")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (

@@ -61,12 +61,7 @@ pub(crate) async fn push_update(
     };
     let (delta, mid) = (priced.delta, priced.mid);
     let signer = &live.pair.signer;
-    let params = UpdateParams {
-        target: opts.target,
-        lane: live.pair.lane,
-        chain_id: opts.chain_id,
-        size_table: live.values.size_table(),
-    };
+    let params = live.update_params(opts.target, opts.chain_id);
 
     let parent = client
         .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
@@ -311,8 +306,13 @@ async fn confirm_and_verify(
     let (header, ext) = decode_latest_quote(&ret)
         .ok_or_else(|| eyre!("latestQuote returned something other than (uint256, uint256[])"))?;
     // `meta`, and with it the quote id, is not stored: the quote is all there is to compare.
-    let got = update::decode_quote(header, &ext, params.size_table.as_deref());
-    let want = Some((stamp.block, delta, mid));
+    let got = update::decode_quote(header, &ext);
+    let want = Some(update::StoredQuote {
+        block: stamp.block,
+        delta,
+        mid,
+        table: params.size_table.as_deref().cloned(),
+    });
     if got != want {
         return Err(PostSendFailure {
             outcome: NodePush::Mismatch,

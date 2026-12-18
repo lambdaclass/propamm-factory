@@ -319,10 +319,17 @@ pub fn authorization_failure(
     }
 }
 
+/// Whether `fills(lane, 0)` answered as a PropAMM with size tables does: one 32-byte word. A
+/// PropAMM from before them has no such getter and reverts. Not proof of the capability
+/// (another contract could answer one word), only that the target is not the older PropAMM.
+pub fn fills_answered(ret: Option<&[u8]>) -> bool {
+    ret.is_some_and(|ret| ret.len() == 32)
+}
+
 /// The failure to record for a pair with `size_charges` on a target whose `fills(lane, 0)`
-/// did not answer a uint256: a PropAMM from before size tables has no such getter and refuses
-/// `FLAG_SIZE_TABLE`, so every update the pair sends would revert. As with `isUpdater`, a
-/// check that did not run fails the pair too, and says it could not tell which.
+/// did not answer one word (`fills_answered`): a PropAMM from before size tables has no such
+/// getter and refuses `FLAG_SIZE_TABLE`, so every update the pair sends would revert. As with
+/// `isUpdater`, a check that did not run fails the pair too, and says it could not tell which.
 pub fn size_table_failure(target: Address, lane: U256, answered: bool) -> Option<String> {
     (!answered).then(|| {
         format!(
@@ -330,6 +337,25 @@ pub fn size_table_failure(target: Address, lane: U256, answered: bool) -> Option
              a PropAMM from before size tables refuses FLAG_SIZE_TABLE, so every update would \
              revert. Upgrade the target, or remove size_charges; if the RPC endpoint failed \
              instead, run the check again"
+        )
+    })
+}
+
+/// The failure to record for a pair with `size_charges` whose vault holds more of `token`
+/// than `PropAMM` counts a block's fills in (`size_table::FILL_BITS`): it refuses to price a
+/// size table against such a balance, so every swap paying out `token` reverts.
+pub fn size_table_vault_failure(
+    vault: Address,
+    token: Address,
+    balance: U256,
+    sized: bool,
+) -> Option<String> {
+    let most = (U256::one() << crate::size_table::FILL_BITS) - 1;
+    (sized && balance > most).then(|| {
+        format!(
+            "vault {vault:#x} holds {balance} of {token:#x}, more than the {most} PropAMM \
+             counts a block's fills in under size_charges, so every swap paying out that token \
+             reverts; hold less of it in the vault, or remove size_charges"
         )
     })
 }
@@ -1005,10 +1031,7 @@ pub async fn build_report(
                 let fills = call_view(client, config.target, calldata, None, None)
                     .await
                     .ok();
-                let answered = matches!(
-                    decode_one("r(uint256)", fills.as_deref()),
-                    Some(Value::Uint(_))
-                );
+                let answered = fills_answered(fills.as_deref());
                 row.failures
                     .extend(size_table_failure(config.target, spec.lane, answered));
             }
@@ -1032,7 +1055,14 @@ pub async fn build_report(
                                      pair revert with EmptyVault"
                                 ))
                             }
-                            Some(Value::Uint(_)) => {}
+                            Some(Value::Uint(balance)) => {
+                                row.failures.extend(size_table_vault_failure(
+                                    vault,
+                                    token,
+                                    balance,
+                                    spec.size_table.is_some(),
+                                ))
+                            }
                             _ => row.warnings.push(format!(
                                 "could not read balanceOf({vault:#x}) on {token:#x}, so the \
                                  vault-balance check did not run for that token"
@@ -1817,6 +1847,18 @@ mod tests {
             .unwrap();
         assert_eq!(table_failures(&report), Vec::<String>::new());
 
+        rpc.set_balance(Address::from_low_u64_be(0x99), U256::one() << 104);
+        let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(
+            table_failures(&report).len(),
+            2,
+            "{:?}",
+            table_failures(&report)
+        );
+        rpc.set_balance(Address::from_low_u64_be(0x99), U256::one());
+
         rpc.set_revert("fills(uint256,uint256)", Vec::new());
         let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
             .await
@@ -1830,6 +1872,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table_failures(&report), Vec::<String>::new());
+
+        // A vault past the bits fills are counted in fails a pair with a table, on each
+        // token it holds too much of, and only such a pair.
+        rpc.set_revert("fills(uint256,uint256)", Vec::new());
+        rpc.set_balance(Address::from_low_u64_be(0x99), U256::one() << 104);
+        let report = build_report(&client, &without, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(table_failures(&report), Vec::<String>::new());
+    }
+
+    /// Only one word answers `fills`: nothing, an empty answer, or more than a word is what a
+    /// target without the getter, or something else, returns.
+    #[test]
+    fn fills_answers_with_one_word() {
+        assert!(fills_answered(Some(&[0u8; 32])));
+        assert!(!fills_answered(None));
+        assert!(!fills_answered(Some(&[])));
+        assert!(!fills_answered(Some(&[0u8; 31])));
+        assert!(!fills_answered(Some(&[0u8; 64])));
+    }
+
+    /// A pair with a table fails on a vault holding more than `FILL_MASK` of a token; one
+    /// without does not, and neither does a vault at the mask.
+    #[test]
+    fn a_size_table_vault_past_the_fill_bits_fails() {
+        let (vault, token) = (Address::from_low_u64_be(1), Address::from_low_u64_be(2));
+        let most = (U256::one() << 104) - 1;
+        assert_eq!(size_table_vault_failure(vault, token, most, true), None);
+        let failure = size_table_vault_failure(vault, token, most + 1, true).unwrap();
+        assert!(failure.contains("size_charges"), "{failure}");
+        assert_eq!(
+            size_table_vault_failure(vault, token, most + 1, false),
+            None
+        );
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.

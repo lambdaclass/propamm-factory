@@ -1,11 +1,11 @@
 //! A pair's size charges: the steps where its price curve changes, as the pair's
 //! `size_charges` states them, and the words they ride in on every update.
 //!
-//! Each row says "up to this share of the vault, charge this much more": a fill pays the
-//! average of the rows it spans, on top of `delta`, and a block's fills in one direction
-//! continue the table from where the last one stopped (`contracts/src/SizeTable.sol`). A
-//! share is what the fills are worth at mid over the vault's balance of the token it pays
-//! out, so one table means the same on every pair.
+//! Each row says "up to this share of the vault, charge this much more": the part of a fill
+//! inside a row pays that row's charge on top of `delta`, and a block's fills in one
+//! direction continue the table from where the last one stopped
+//! (`contracts/src/SizeTable.sol`). A share is what the fills are worth at mid over the
+//! vault's balance of the token it pays out, so one table means the same on every pair.
 //!
 //! ```toml
 //! # First 10% of the vault at no charge, 10% to 30% at 2 bp, everything past that at 5 bp.
@@ -27,11 +27,10 @@ const PERCENT_DECIMALS: u32 = 4;
 const BPS_DECIMALS: u32 = 2;
 /// A row's end takes 20 bits: just under 104.86%.
 const MAX_END: u64 = (1 << 20) - 1;
-/// A charge of the whole fill. The field holds more, which would only make a larger fill
-/// pay out less than a smaller one.
-const MAX_CHARGE: u64 = 1_000_000;
-/// Millionths at 1e18, the scale `delta` is published at.
-const UNIT_AT_18: u64 = 1_000_000_000_000;
+/// A charge of the whole fill, which no row may reach: a fill inside that row would pay out
+/// nothing, and `PropAMM` refuses a table whose top charge, on top of `delta`, comes to it.
+const WHOLE: u64 = 1_000_000;
+const FIELD_MASK: u64 = (1 << 20) - 1;
 const ROW_BITS: usize = 40;
 const ROWS_PER_WORD: usize = 6;
 const COUNT_SHIFT: usize = 240;
@@ -39,6 +38,9 @@ const COUNT_SHIFT: usize = 240;
 /// `mid` without spilling. The contract takes up to 255; this is the updater's cap, and
 /// raising it needs no contract change.
 pub(crate) const MAX_ROWS: usize = 18;
+/// The bits `PropAMM` counts a block's fills in, and the most a vault it prices a size table
+/// against may hold of the token it pays out: `FILL_MASK`.
+pub(crate) const FILL_BITS: usize = 104;
 
 /// One row: where it ends, in millionths of the vault (zero for the last row, which runs on
 /// without end), and what it charges, in millionths of the fill.
@@ -98,9 +100,10 @@ impl SizeTable {
             let charge = scaled(charge, BPS_DECIMALS)
                 .wrap_err_with(|| format!("{at}: invalid charge {charge:?}"))?;
             ensure!(
-                charge <= MAX_CHARGE,
-                "{at}: {} bp is above the 10000 bp (the whole fill) a row can charge; the \
-                 charge is in basis points, so write 5 for 0.05%",
+                charge < WHOLE,
+                "{at}: {} bp is not below the 10000 bp (the whole fill) a row can charge, \
+                 which would leave a fill in the row nothing; the charge is in basis points, \
+                 so write 5 for 0.05%",
                 charge as f64 / 1e2,
             );
             if let Some(last) = rows.last() {
@@ -114,12 +117,6 @@ impl SizeTable {
                     "{at} charges less than the row before it; a charge may only rise with \
                      size, or a larger fill would get a better price than a smaller one"
                 );
-            } else {
-                ensure!(
-                    charge < MAX_CHARGE,
-                    "{at}: the first row's charge is what the smallest fill pays, and a charge \
-                     of the whole fill leaves it nothing"
-                );
             }
             rows.push(Row {
                 end: end as u32,
@@ -129,7 +126,60 @@ impl SizeTable {
         if let Some(last) = rows.last_mut() {
             last.end = 0;
         }
-        Ok(SizeTable { rows })
+        let table = SizeTable { rows };
+        ensure!(table.well_formed(), "{text:?} is not a table PropAMM takes");
+        Ok(table)
+    }
+
+    /// The table at the start of `words`, as `PropAMM` reads it from `ext`, and the words it
+    /// takes; `None` for one this updater never publishes: no rows or more than `MAX_ROWS`,
+    /// fewer words than its count calls for, a bit set outside its rows and count, or rows
+    /// out of order.
+    pub(crate) fn from_words(words: &[U256]) -> Option<(SizeTable, usize)> {
+        let n = usize::try_from(*words.first()? >> COUNT_SHIFT).ok()?;
+        if n == 0 || n > MAX_ROWS {
+            return None;
+        }
+        let len = n.div_ceil(ROWS_PER_WORD);
+        let mut rows = Vec::with_capacity(n);
+        for (k, &word) in words.get(..len)?.iter().enumerate() {
+            let here = (n - k * ROWS_PER_WORD).min(ROWS_PER_WORD);
+            let word = if k == 0 {
+                word ^ (U256::from(n) << COUNT_SHIFT)
+            } else {
+                word
+            };
+            if !(word >> (ROW_BITS * here)).is_zero() {
+                return None;
+            }
+            for j in 0..here {
+                let r = (word >> (ROW_BITS * j)).low_u64();
+                rows.push(Row {
+                    end: ((r >> 20) & FIELD_MASK) as u32,
+                    charge: (r & FIELD_MASK) as u32,
+                });
+            }
+        }
+        let table = SizeTable { rows };
+        table.well_formed().then_some((table, len))
+    }
+
+    /// Whether `PropAMM` takes the table, whatever the `delta` beside it, and it is within
+    /// what this updater publishes: one to `MAX_ROWS` rows, ends rising from above zero to
+    /// the last row's zero, charges never falling and each below the whole fill.
+    fn well_formed(&self) -> bool {
+        let n = self.rows.len();
+        (1..=MAX_ROWS).contains(&n)
+            && self.rows.iter().enumerate().all(|(i, row)| {
+                let after = if i == 0 { 0 } else { self.rows[i - 1].end };
+                let floor = if i == 0 { 0 } else { self.rows[i - 1].charge };
+                let end_ok = if i + 1 == n {
+                    row.end == 0
+                } else {
+                    row.end > after && u64::from(row.end) <= MAX_END
+                };
+                end_ok && row.charge >= floor && u64::from(row.charge) < WHOLE
+            })
     }
 
     /// The table's words, as `PropAMM` reads them from `ext`.
@@ -143,21 +193,16 @@ impl SizeTable {
         words
     }
 
-    /// What the smallest fill pays on top of `delta`, the first row's charge, scaled by
-    /// `10^price_decimals`. `PropAMM` refuses a table whose first row brings the spread to a
-    /// whole unit.
-    pub(crate) fn first_charge(&self, price_decimals: u32) -> U256 {
-        let charge = U256::from(self.rows[0].charge);
+    /// The most any part of a fill pays on top of `delta`, the last row's charge, scaled by
+    /// `10^price_decimals`, rounded up.
+    fn top_charge(&self, price_decimals: u32) -> U256 {
+        let charge = U256::from(self.rows[self.rows.len() - 1].charge);
         if price_decimals >= 6 {
             charge * U256::exp10((price_decimals - 6) as usize)
         } else {
-            charge / U256::exp10((6 - price_decimals) as usize)
+            (charge + U256::exp10((6 - price_decimals) as usize) - 1)
+                / U256::exp10((6 - price_decimals) as usize)
         }
-    }
-
-    /// The first row's charge at 1e18, the scale the contract compares it at.
-    pub(crate) fn first_charge_at_18(&self) -> U256 {
-        U256::from(self.rows[0].charge) * U256::from(UNIT_AT_18)
     }
 
     /// The table as it is published: `10:0, 30:2, rest:5`.
@@ -176,10 +221,42 @@ impl SizeTable {
     }
 }
 
-/// A non-negative decimal as an integer at `decimals`, refusing digits it cannot hold: the
-/// shared parser truncates them, and a row that ends at 12.34567% must not quietly end at
-/// 12.3456%.
+/// Refuses a spread `PropAMM` would refuse: `delta` (scaled by `10^price_decimals`), with
+/// the pair's top size charge on top, must stay below one whole unit, or a fill in that row
+/// would pay out nothing. The one rule the core's backstop, `encode_quote` and
+/// `decode_quote` all apply.
+pub(crate) fn check_spread(
+    delta: U256,
+    table: Option<&SizeTable>,
+    price_decimals: u32,
+) -> Result<()> {
+    let unit = crate::config::spread_scale(price_decimals);
+    ensure!(
+        delta < unit,
+        "the half-spread {delta} is not below one whole unit ({unit}), which leaves a fill \
+         nothing"
+    );
+    if let Some(table) = table {
+        let top = table.top_charge(price_decimals);
+        ensure!(
+            delta + top < unit,
+            "the half-spread {delta} and the top size_charges row's {top} come to one whole \
+             unit ({unit}) or more, which leaves a fill in that row nothing"
+        );
+    }
+    Ok(())
+}
+
+/// A non-negative decimal as an integer at `decimals`: digits with at most one `.`, refusing
+/// digits it cannot hold. The shared parser truncates them, and a row that ends at 12.34567%
+/// must not quietly end at 12.3456%.
 fn scaled(text: &str, decimals: u32) -> Result<u64> {
+    ensure!(
+        text.bytes().any(|b| b.is_ascii_digit())
+            && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && text.bytes().filter(|&b| b == b'.').count() <= 1,
+        "{text} is not a plain decimal like 12.5"
+    );
     let fraction_digits = text
         .split_once('.')
         .map_or(0, |(_, digits)| digits.trim_end_matches('0').len());
@@ -252,8 +329,8 @@ mod tests {
             table("rest:3").words(),
             [(U256::one() << 240) | row(0, 300)]
         );
-        // A row may charge the whole fill: a cap on the block's fills at its start.
-        assert_eq!(table("30:0, rest:10000").describe(), "30:0, rest:10000");
+        // Up to a hundredth of a basis point short of the whole fill.
+        assert_eq!(table("30:0, rest:9999.99").describe(), "30:0, rest:9999.99");
     }
 
     #[test]
@@ -266,8 +343,13 @@ mod tests {
             ("10:3, 30:2", "charges less than the row before it"),
             ("rest:1, 30:2", "can only be the last row"),
             ("0:1", "covers nothing"),
-            ("10:0, rest:10000.01", "is above the 10000 bp"),
-            ("rest:10000", "leaves it nothing"),
+            ("10:0, rest:10000", "is not below the 10000 bp"),
+            ("rest:10000.01", "is not below the 10000 bp"),
+            // An exponent would truncate where the decimal-place check cannot see it.
+            ("10:1e-3, rest:1", "is not a plain decimal"),
+            ("1e1:0, rest:1", "is not a plain decimal"),
+            ("10:1.2.3", "is not a plain decimal"),
+            ("10:., rest:1", "is not a plain decimal"),
             ("104.8576:1", "is past the"),
             ("10.00001:1", "more than 4 decimal places"),
             ("10:1.001", "more than 2 decimal places"),
@@ -312,12 +394,79 @@ mod tests {
         assert_eq!(words[1], row(70_000, 700) | (row(0, 800) << 40));
     }
 
+    /// The top charge is scaled to the published `delta`, and rounded up where the scale
+    /// is coarser than a millionth, so the check never passes a spread `PropAMM` refuses.
     #[test]
-    fn the_first_charge_is_scaled_to_the_published_delta() {
+    fn the_spread_check_holds_delta_and_the_top_charge_below_a_unit() {
         let three = table("10:1, 30:2, rest:5");
-        assert_eq!(three.first_charge(18), U256::from(100_000_000_000_000u64));
-        assert_eq!(three.first_charge_at_18(), three.first_charge(18));
-        assert_eq!(three.first_charge(6), U256::from(100u64));
-        assert_eq!(three.first_charge(4), U256::one());
+        assert_eq!(three.top_charge(18), U256::from(500_000_000_000_000u64));
+        assert_eq!(three.top_charge(6), U256::from(500u64));
+        assert_eq!(three.top_charge(4), U256::from(5u64));
+        assert_eq!(table("rest:0.01").top_charge(4), U256::one());
+
+        let unit = U256::exp10(18);
+        let top = U256::from(500_000_000_000_000u64);
+        check_spread(unit - top - 1, Some(&three), 18).unwrap();
+        let err = format!(
+            "{:#}",
+            check_spread(unit - top, Some(&three), 18).unwrap_err()
+        );
+        assert!(err.contains("top size_charges row"), "{err}");
+        check_spread(unit - 1, None, 18).unwrap();
+        let err = format!("{:#}", check_spread(unit, None, 18).unwrap_err());
+        assert!(err.contains("not below one whole unit"), "{err}");
+        assert!(check_spread(U256::MAX, Some(&three), 18).is_err());
+    }
+
+    /// `from_words` reads back exactly the tables `parse` makes, and nothing else: the
+    /// contract's rules, and this updater's 18-row cap.
+    #[test]
+    fn from_words_reads_back_exactly_the_tables_this_updater_publishes() {
+        for text in [
+            "rest:0",
+            "10:0, 30:2, rest:5",
+            "1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, rest:8",
+            "30:0, rest:9999.99",
+        ] {
+            let t = table(text);
+            let words = t.words();
+            assert_eq!(
+                SizeTable::from_words(&words),
+                Some((t.clone(), words.len()))
+            );
+            let mut longer = words.clone();
+            longer.push(U256::MAX);
+            assert_eq!(
+                SizeTable::from_words(&longer),
+                Some((t, words.len())),
+                "{text}"
+            );
+            assert_eq!(SizeTable::from_words(&words[..words.len() - 1]), None);
+        }
+        let eighteen: Vec<String> = (1..=18).map(|i| format!("{i}:{i}")).collect();
+        let words = table(&eighteen.join(", ")).words();
+        assert!(SizeTable::from_words(&words).is_some());
+        // Nineteen rows: the contract takes them, this updater never publishes them.
+        let mut nineteen = words.clone();
+        nineteen[0] = (nineteen[0] & !(U256::from(0xffu8) << 240)) | (U256::from(19u8) << 240);
+        nineteen.push(row(0, 1900));
+        assert_eq!(SizeTable::from_words(&nineteen), None);
+
+        let three = table("10:0, 30:2, rest:5").words()[0];
+        for bad in [
+            U256::zero(),
+            three | (U256::one() << 248),
+            three | (U256::one() << 120),
+            // The last row with an end.
+            three | (row(1, 0) << 80),
+            // The second row ending where the first does.
+            three ^ (row(300_000 ^ 100_000, 0) << 40),
+            // A charge below the row before it.
+            three ^ (row(0, 200 ^ 600) << 40),
+            // The whole fill.
+            three ^ (row(0, 500 ^ 1_000_000) << 80),
+        ] {
+            assert_eq!(SizeTable::from_words(&[bad]), None, "{bad:#x}");
+        }
     }
 }

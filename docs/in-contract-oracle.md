@@ -159,24 +159,33 @@ rows. The first word holds `n` (`1..255`) in bits `240..247`; row `i` sits at bi
 of word `i / 6`, as `end (20) | charge (20)`:
 
 - `charge`: millionths of the fill (0.01 bp, `1e12` at `1e18`). Rows never charge less than the
-  one before. A row whose charge brings `delta` to a whole unit leaves a fill nothing: a cap on
-  what the block fills in that direction.
+  one before.
 - `end`: millionths of the vault where the row ends. Ends rise strictly; the last row's end is
   `0`, and it runs on without end.
-- Every bit no row uses is `0`, and `delta + charge₀ · 1e12 < 1e18` (else `SpreadTooWide`), so
-  the smallest fill always gets something.
+- Every bit no row uses is `0`, and `delta + charge_last · 1e12 < 1e18` (else `SpreadTooWide`),
+  so a fill in any row gets something.
 
 `update` checks all of that before storing (`SizeTable.check`), so pricing never meets a
-malformed table. A fill pays `delta` plus the average charge over the shares `[from, to)` of the
-vault it spans, both rounded up. A share is what the fill is worth at the mid over the vault's
-`tokenOut` balance at the block's first fill in that direction.
+malformed table. Pricing works in whole units of `tokenOut` worth at the mid, with `ref` the
+vault's `tokenOut` balance at the block's first fill in that direction:
+
+- A fill counts for `W = ceil(amountIn · mid)`, from `filled`, the block's count so far.
+- Row `i` ends at `floor(end_i · ref / 1e6)`.
+- The part of the span `[filled, filled + W)` inside each row pays that row's charge. With `w`
+  the fill's exact worth at the mid, `c` the charge of the row the span's last unit falls in,
+  and `D` what the rows before it charge less than `c` on their whole units,
+  `amountOut = floor(w · (1 - delta - c) + D)`, rounded down once.
+
+A fill split in two counts for at least the whole's units and pays out at most what the whole
+does. `quoteFillable` walks the rows from `filled` with the payout it may still make, at `1e18`
+so no row rounds it, and answers the largest `W` that stays within it.
 
 `fills[pairKey][side]` (`side` 0 when `tokenIn < tokenOut`) packs
 `block (48) | ref (104) | filled (104)`: the block, the vault's `tokenOut` balance at its first
 fill, and what the block's fills are worth at the mid. A word from another block reads as
 nothing filled, so the count starts over each block and a second update in the same block keeps
-it. A vault or a count past `2^104` reverts `FilledOverflow`. `quoteFillable` walks the rows from
-the count and stops before a cap row; past one it answers `(0, 0)`.
+it. A vault or a count past `2^104 - 1` reverts `FilledOverflow`, in `quote` as in `swap`, and
+`quoteFillable` offers no more than the count can still hold.
 
 ### `meta` (calldata only)
 
@@ -368,22 +377,22 @@ cold storage, without the transaction's 21,000 base cost or calldata. The "befor
 snapshot on `main` at `cbf2036`, which reads prices through `MockPUR`, so the real registry's
 figures differ somewhat (the doc's earlier estimate was ~7.5k–9.6k saved per cold call). The
 in-contract figures include size tables' support (`FLAG_SIZE_TABLE`), which costs a quote
-without a table ~300 gas and a `swap` ~350.
+without a table ~450 gas and a `swap` ~480.
 
 ### Taker / router
 
 | Call | Before (registry) | In-contract v1.0 | Saved |
 |---|---|---|---|
 | `isActive` (cold) | 29,383 | **18,370** | 11,013 |
-| `quote` (cold) | 39,174 | **28,478** | 10,696 |
-| `quoteFillable` (cold) | 44,435 | **33,969** | 10,466 |
-| `quote` after `isActive` | 15,674 | **13,478** | 2,196 |
-| `quote` (warm) | 9,174 | **6,978** | 2,196 |
-| `swap` (warm, after `quoteFillable`) | 68,599 | **66,438** | 2,161 |
+| `quote` (cold) | 39,174 | **28,615** | 10,559 |
+| `quoteFillable` (cold) | 44,435 | **33,930** | 10,505 |
+| `quote` after `isActive` | 15,674 | **13,615** | 2,059 |
+| `quote` (warm) | 9,174 | **7,115** | 2,059 |
+| `swap` (warm, after `quoteFillable`) | 68,599 | **66,575** | 2,024 |
 
 Under a size table (USDC/USDT, a 3-row table, so not the same pair as the rows above): `quote`
-(cold) **36,033**, two more cold reads (the table's word and the direction's `fills`); `swap`
-(warm, after `quoteFillable`, the `fills` word already written in an earlier block) **58,172**.
+(cold) **35,198**, two more cold reads (the table's word and the direction's `fills`); `swap`
+(warm, after `quoteFillable`, the `fills` word already written in an earlier block) **57,371**.
 A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 
 ### Updater
@@ -391,14 +400,17 @@ A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 | Call | Gas in the call | Note |
 |---|---|---|
 | `update`, one pair | **13,709** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
-| `update`, wide `mid` | **18,778** | 2 `SSTORE`s |
-| `update`, 3-row size table | **19,009** | header `SSTORE`, the table's word rewritten unchanged, and its checks |
+| `update`, wide `mid` | **18,784** | 2 `SSTORE`s |
+| `update`, 3-row size table | **18,936** | header `SSTORE`, the table's word rewritten unchanged, and its checks |
+| `update`, a new pair's first, wide `mid` and 18-row table | **127,529** | every slot fresh, from cold: the most an update `quote-updater` sends costs (75,343 with a 1-row table) |
 | `updateMany`, four pairs | **30,701** | vs 4 × 13,709 = 54,836, plus 3 × 21,000 base saved |
 
 Each extra pair in a batch costs ~5.6k gas of execution (its `SSTORE`; auth is paid once) plus its
 calldata (two more words, ~1k gas), against ~34.7k plus calldata for its own transaction (21,000
 base + 13,709). A size table's word is a fresh slot (22,100) the first time an update writes it;
-`quote-updater` raises the update's gas limit by 25,000 per word. These figures are recorded, not guarded: CI regenerates the snapshot rather than
+`quote-updater` raises the update's gas limit by 25,000 per word, and a test of its own
+(`the_gas_limit_covers_a_fresh_pairs_update`) holds that limit above the fresh-pair figures
+plus 21,000 and the calldata. These figures are recorded, not guarded: CI regenerates the snapshot rather than
 failing on a change, so re-measure before quoting them.
 
 ### Updater transactions

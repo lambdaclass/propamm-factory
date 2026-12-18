@@ -537,12 +537,7 @@ impl Kinds {
                     min_mid: spec.band.min,
                     max_mid: spec.band.max,
                     max_source_divergence: None,
-                    min_size_charge: spec
-                        .size_table
-                        .as_ref()
-                        .map_or(ethrex_common::U256::zero(), |table| {
-                            table.first_charge(config.price_decimals())
-                        }),
+                    size_table: spec.size_table.clone(),
                 };
                 guarded(kind, "validating", || factory.validate(table, &shape))
                     .wrap_err_with(|| format!("{at} (halted): [pairs.pricing] `{kind}`"))?;

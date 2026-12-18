@@ -206,8 +206,10 @@ fn held_at(
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
         return Held::Missed;
     }
-    match crate::update::decode_quote(header, ext, table) {
-        Some((_, delta, mid)) if signed.contains(&(delta, mid)) => Held::Signed,
+    // A table other than the pair's is a shape it signs all the same, under its previous
+    // settings before a reload or another process's: the key's nonce says whose it is.
+    match crate::update::decode_quote(header, ext) {
+        Some(q) if q.table.as_ref() == table && signed.contains(&(q.delta, q.mid)) => Held::Signed,
         Some(_) => Held::Unsigned,
         None => Held::Unsignable,
     }
@@ -415,9 +417,11 @@ mod tests {
         );
     }
 
-    /// A pair with size charges signs every price with its table, so a stored quote is its
-    /// own only with that table, word for word: the price it signed without the table, or
-    /// with another, is a shape it never signs, which reads as a foreign write.
+    /// A pair with size charges signs every price with its table, so a stored quote is one
+    /// it signed only with that table. Without the table, or with another, it is still a
+    /// shape this updater signs (the pair's own before a reload changed its table, or the
+    /// same key in another process), so the key's nonce says whose it is; a table this
+    /// updater never publishes is another writer's.
     #[test]
     fn a_pair_with_size_charges_lands_only_its_own_table() {
         const BLOCK: u64 = 1_000;
@@ -432,10 +436,14 @@ mod tests {
             |q: crate::update::EncodedQuote| held_at(BLOCK, q.header, &q.ext, &signed, Some(&own));
 
         assert_eq!(held(stored(Some(&own))), Held::Signed);
-        assert_eq!(held(stored(None)), Held::Unsignable);
-        assert_eq!(held(stored(Some(&other))), Held::Unsignable);
+        assert_eq!(held(stored(None)), Held::Unsigned);
+        assert_eq!(held(stored(Some(&other))), Held::Unsigned);
         let moved = crate::update::encode_quote(BLOCK, delta, mid + 1, Some(&own)).unwrap();
         assert_eq!(held(moved), Held::Unsigned);
+        // The top row charging the whole fill: PropAMM refuses it, so no updater signed it.
+        let mut whole = stored(Some(&own));
+        whole.ext[0] ^= (U256::from(500u64) ^ U256::from(1_000_000u64)) << 40;
+        assert_eq!(held(whole), Held::Unsignable);
     }
 
     /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own
@@ -500,7 +508,7 @@ mod tests {
         rpc.set_nonce(1);
         assert_eq!(read().await, Landing::Landed);
         let unsignable = U256::from(3) << 200 ^ other.header;
-        assert_eq!(update::decode_quote(unsignable, &other.ext, None), None);
+        assert_eq!(update::decode_quote(unsignable, &other.ext), None);
         rpc.set_latest_quote(unsignable, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
         // The same for the one such shape PropAMM stores: the wide flag on a mid that fits

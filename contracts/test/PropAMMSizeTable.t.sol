@@ -21,8 +21,6 @@ contract PropAMMSizeTableTest is Quotes {
     /// `fills` follows the quotes, after every slot an upgraded instance already uses.
     uint256 constant QUOTES_SLOT = 5;
     uint256 constant FILLS_SLOT = 6;
-    /// A charge of 100%, in the table's millionths: the row's fills pay the whole fill.
-    uint256 constant CAP = 1_000_000;
 
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
@@ -173,10 +171,10 @@ contract PropAMMSizeTableTest is Quotes {
         _expectRefused(_tableWords(rows), abi.encodeWithSelector(InvalidSizeTable.selector, 6));
     }
 
-    /// The first row's charge on top of `delta` prices the smallest fill, so it must stay below
-    /// one, or `isActive` would answer for a pair every quote refuses. A later row may reach it:
-    /// that is a cap on the block's fills.
-    function test_update_refusesAFirstRowThatTakesTheWholeSpread() public {
+    /// Every row's charge on top of `delta` must stay below one: a fill inside a row that took
+    /// it all would pay nothing, and `isActive` would answer for a direction every trade refuses.
+    /// Charges never fall, so the last row is the one checked.
+    function test_update_refusesARowThatTakesTheWholeSpread() public {
         uint256[] memory rows = new uint256[](1);
         rows[0] = _row(0, 500);
         uint256 delta = SPREAD_SCALE - 500e12;
@@ -184,8 +182,22 @@ contract PropAMMSizeTableTest is Quotes {
         _send(wethUsdt, _tableHeader(delta - 1), _tableWords(rows));
 
         rows = _steps();
-        rows[2] = _row(0, CAP);
-        _send(wethUsdt, _tableHeader(DELTA), _tableWords(rows));
+        rows[2] = _row(0, 1_000_000);
+        _expectRefused(0, _tableWords(rows), abi.encodeWithSelector(SpreadTooWide.selector, SPREAD_SCALE));
+        rows[2] = _row(0, 999_500);
+        _expectRefused(DELTA, _tableWords(rows), abi.encodeWithSelector(SpreadTooWide.selector, DELTA + 999_500e12));
+        _send(wethUsdt, _tableHeader(DELTA - 1), _tableWords(rows));
+    }
+
+    /// The most rows a table can count, 255 over 43 words, is taken and priced from.
+    function test_update_takesTheLargestTable() public {
+        uint256[] memory rows = _random(7, 255);
+        uint256[] memory words = _tableWords(rows);
+        assertEq(words.length, 43);
+        _send(wethUsdt, _tableHeader(DELTA), words);
+        (, uint256[] memory stored) = amm.latestQuote(wethUsdt);
+        assertEq(stored, words);
+        assertGt(amm.quote(WETH, USDT, 30_000e18), 0);
     }
 
     /// The flag calls for the table's words, as many as its count says, and no more.
@@ -210,11 +222,11 @@ contract PropAMMSizeTableTest is Quotes {
     }
 
     /// `update` takes a table exactly when a check written apart from the contract's does: tables
-    /// of one to forty rows, half of them with one bit flipped, a word dropped or one added.
+    /// of one to 255 rows, half of them with one bit flipped, a word dropped or one added.
     function testFuzz_update_takesExactlyTheTablesThatAreWellFormed(uint256 seed, uint256 rowCount, uint256 fault)
         public
     {
-        uint256[] memory words = _tableWords(_random(seed, bound(rowCount, 1, 40), false));
+        uint256[] memory words = _tableWords(_random(seed, bound(rowCount, 1, 255)));
         fault = bound(fault, 0, 7);
         if (fault == 1) {
             words = _copy(words);
@@ -368,6 +380,22 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(second, _usdt(4_000, DELTA + 2e14));
     }
 
+    /// Each pair keeps its own count: a large fill on WETH/USDT moves nothing WETH/USDC is
+    /// priced at, though both fill from the same vault.
+    function test_eachPairCountsItsOwnFills() public {
+        _publish(DELTA, _steps());
+        // USDC sorts first, so this pair's mid prices a USDC in WETH.
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
+        _send(wethUsdc, header, ext);
+        uint256 usdcBefore = amm.quote(WETH, USDC, 8_000e18);
+        assertEq(usdcBefore, amm.quote(WETH, USDT, 8_000e18));
+
+        _swap(WETH, USDT, 8_000e18);
+        assertEq(amm.quote(WETH, USDC, 8_000e18), usdcBefore);
+        assertLt(amm.quote(WETH, USDT, 8_000e18), usdcBefore);
+        assertEq(amm.fills(wethUsdc, 1), 0);
+    }
+
     /// Where `fills` lives and what it holds: slot 6, one word per pair and direction, the block
     /// number above the vault's balance at the block's first fill above what the fills are worth.
     function test_storage_fillsSitAfterTheQuotes() public {
@@ -418,7 +446,8 @@ contract PropAMMSizeTableTest is Quotes {
     }
 
     /// A fill can be worth more at mid than the vault holds, when its charge takes most of it:
-    /// a count past the bits `fills` keeps it in is refused rather than wrapped.
+    /// a count past the bits `fills` keeps it in is refused rather than wrapped, by `quote` as
+    /// by `swap`, and `quoteFillable` offers no more than the count can still hold.
     function test_aBlocksFillsPastTheCountsBitsAreRefused() public {
         uint256[] memory rows = new uint256[](1);
         rows[0] = _row(0, 900_000);
@@ -426,11 +455,17 @@ contract PropAMMSizeTableTest is Quotes {
         MockToken(USDT).mint(vault, (1 << 104) - 1 - 64_000_000e6);
         // Worth twice the vault at mid, paying out a fifth of it.
         uint256 amountIn = Math.mulDiv(uint256(2) << 104, 1e36, MID * 1e6);
-        uint256 worth = Math.mulDiv(amountIn, MID * 1e6, 1e36);
-        assertGt(amm.quote(WETH, USDT, amountIn), 0);
+        uint256 counted = Math.mulDiv(amountIn, MID * 1e6, 1e36, Math.Rounding.Ceil);
+        vm.expectRevert(abi.encodeWithSelector(FilledOverflow.selector, counted));
+        amm.quote(WETH, USDT, amountIn);
         MockToken(WETH).mint(address(amm), amountIn);
-        vm.expectRevert(abi.encodeWithSelector(FilledOverflow.selector, worth));
+        vm.expectRevert(abi.encodeWithSelector(FilledOverflow.selector, counted));
         amm.swap(WETH, USDT, amountIn, 0, recipient, block.timestamp);
+
+        (uint256 fillable, uint256 out) = amm.quoteFillable(WETH, USDT, amountIn);
+        assertLe(Math.mulDiv(fillable, MID * 1e6, 1e36, Math.Rounding.Ceil), (1 << 104) - 1);
+        assertGt(fillable, amountIn / 3);
+        assertEq(_swap(WETH, USDT, fillable), out);
     }
 
     function test_quoteFillableStopsWhereTheVaultRunsOut() public {
@@ -443,42 +478,17 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(_swap(WETH, USDT, fillable), out);
     }
 
-    /// A row charging the whole fill caps what a block can take in one direction: `quoteFillable`
-    /// offers up to its start, and once the block's fills reach it nothing more fills until the
-    /// next block. `isActive` does not read the count, and stays true.
-    function test_aRowChargingEverythingCapsTheBlock() public {
-        uint256[] memory rows = _steps();
-        rows[2] = _row(0, CAP);
-        _publish(DELTA, rows);
-        (uint256 fillable, uint256 out) = amm.quoteFillable(WETH, USDT, 80_000e18);
-        // 30% of the vault: 19.2M USDT at mid, 12,000 WETH.
-        assertEq(fillable, 12_000e18);
-        assertEq(out, _swap(WETH, USDT, fillable));
-
-        vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, DELTA + SPREAD_SCALE));
-        amm.quote(WETH, USDT, 1e18);
-        (fillable, out) = amm.quoteFillable(WETH, USDT, 1e18);
-        assertEq(fillable, 0, "nothing more fills");
-        assertEq(out, 0);
-        assertTrue(amm.isActive(WETH, USDT));
-        // The other direction is counted apart.
-        assertGt(amm.quote(USDT, WETH, 1e6), 0);
-
-        _nextBlock();
-        _publish(DELTA, rows);
-        assertGt(amm.quote(WETH, USDT, 1e18), 0);
-    }
-
     function testFuzz_aSplitPaysWhatTheWholePays(uint256 seed, uint256 x, uint256 y, bool sell0) public {
-        _publish(DELTA, _random(seed, 1 + seed % 15, false));
+        _publish(DELTA, _random(seed, 1 + seed % 15));
         (address tokenIn, address tokenOut) = _tokens(sell0);
         x = _amount(sell0, x);
         y = _amount(sell0, y);
         uint256 whole = amm.quote(tokenIn, tokenOut, x + y);
         uint256 parts = _swap(tokenIn, tokenOut, x) + _swap(tokenIn, tokenOut, y);
-        // The charge is a fraction at 1e-18 rounded up once per swap, and each output rounds
-        // down: the two ways differ by a few units plus about 1e-18 of the fill.
-        assertApproxEqAbs(parts, whole, 3 + whole / 1e17);
+        assertLe(parts, whole);
+        // And loses no more than the rounding of the parts: a unit each, and the unit the
+        // second leg's count starts past the first's worth.
+        assertGe(parts + 3, whole);
     }
 
     /// What `PropAMMRouter` holds a venue to when it trims a leg: the floored pro-rata share
@@ -490,7 +500,7 @@ contract PropAMMSizeTableTest is Quotes {
         bool sell0,
         uint256 before
     ) public {
-        _publish(DELTA, _random(seed, 1 + seed % 15, false));
+        _publish(DELTA, _random(seed, 1 + seed % 15));
         (address tokenIn, address tokenOut) = _tokens(sell0);
         if (before % 2 == 1) _swap(tokenIn, tokenOut, _amount(sell0, before));
         fill = _amount(sell0, fill);
@@ -499,7 +509,6 @@ contract PropAMMSizeTableTest is Quotes {
         assertGe(amm.quote(tokenIn, tokenOut, leg), out * leg / fill);
     }
 
-    /// Tables here may end in a row that charges everything, which caps the block's fills.
     function testFuzz_quoteFillableNeverOverdraws(
         uint256 seed,
         uint256 want,
@@ -510,7 +519,7 @@ contract PropAMMSizeTableTest is Quotes {
         uint256 before
     ) public {
         delta = bound(delta, 0, 9e17);
-        _publish(delta, _random(seed, 1 + seed % 15, true));
+        _publish(delta, _random(seed, 1 + seed % 15));
         (address tokenIn, address tokenOut) = _tokens(sell0);
         if (before % 2 == 1) {
             (uint256 room,) = amm.quoteFillable(tokenIn, tokenOut, _amount(sell0, before));
@@ -527,16 +536,10 @@ contract PropAMMSizeTableTest is Quotes {
         assertLe(out, cap);
         if (fillable == 0) return;
         assertEq(amm.quote(tokenIn, tokenOut, fillable), out);
-        // Not overly cautious: a fill one part in a million larger would overdraw, or reach into a
-        // row that charges everything, where it pays out no more, up to rounding (or, wholly
-        // inside it, reverts).
+        // Not overly cautious: a fill one part in a million larger would overdraw.
         if (fillable < want) {
             uint256 more = fillable + fillable / 1e6 + (sell0 ? 1e12 : 1e4);
-            if (more <= want) {
-                try amm.quote(tokenIn, tokenOut, more) returns (uint256 moreOut) {
-                    assertTrue(moreOut > cap || moreOut <= out + 1 + out / 1e17, "a larger fill fits and pays more");
-                } catch {}
-            }
+            if (more <= want) assertGt(amm.quote(tokenIn, tokenOut, more), cap, "a larger fill fits");
         }
         // Every smaller leg gets at least its share, floored as the router floors it, and swaps.
         leg = bound(leg, 1, fillable);
@@ -547,15 +550,12 @@ contract PropAMMSizeTableTest is Quotes {
     }
 
     function testFuzz_outputRisesWithSize(uint256 seed, uint256 x, uint256 y, bool sell0) public {
-        _publish(DELTA, _random(seed, 1 + seed % 15, false));
+        _publish(DELTA, _random(seed, 1 + seed % 15));
         (address tokenIn, address tokenOut) = _tokens(sell0);
         x = _amount(sell0, x);
         y = _amount(sell0, y);
         if (x > y) (x, y) = (y, x);
-        // Up to rounding: the charge is rounded up at 1e-18 and the output down, so a fill a
-        // hair larger can come out one unit lower.
-        uint256 larger = amm.quote(tokenIn, tokenOut, y);
-        assertLe(amm.quote(tokenIn, tokenOut, x), larger + 1 + larger / 1e17);
+        assertLe(amm.quote(tokenIn, tokenOut, x), amm.quote(tokenIn, tokenOut, y));
     }
 
     //------------------------------
@@ -592,20 +592,18 @@ contract PropAMMSizeTableTest is Quotes {
         return Math.mulDiv(total, 1e12, to, Math.Rounding.Ceil);
     }
 
-    /// A valid table of `count` rows: each ending up to 8% of the vault past the last, charges
-    /// never falling. With `capped`, a table of two rows or more may end in one charging
-    /// everything.
-    function _random(uint256 seed, uint256 count, bool capped) internal pure returns (uint256[] memory r) {
+    /// A valid table of `count` rows: each ending up to 8% of the vault past the last (less for
+    /// long tables, which must fit 20 bits), charges never falling and never above 11%.
+    function _random(uint256 seed, uint256 count) internal pure returns (uint256[] memory r) {
         r = new uint256[](count);
         uint256 end;
+        uint256 step = count > 12 ? 1_000_000 / count : 80_000;
         uint256 charge = (seed >> 8) % 50;
         for (uint256 i = 0; i < count; i++) {
             seed = uint256(keccak256(abi.encode(seed)));
-            end += 1 + seed % 80_000;
+            end += 1 + seed % step;
             charge += (seed >> 32) % 400;
-            bool last = i + 1 == count;
-            if (last && capped && count > 1 && seed & (1 << 200) != 0) charge = CAP;
-            r[i] = _row(last ? 0 : end, charge);
+            r[i] = _row(i + 1 == count ? 0 : end, charge);
         }
     }
 
@@ -626,7 +624,7 @@ contract PropAMMSizeTableTest is Quotes {
             uint256 charge = r & ((1 << 20) - 1);
             if (charge < prevCharge) return false;
             if (i + 1 == n ? end != 0 : end <= prevEnd) return false;
-            if (i == 0 && delta + charge * 1e12 >= SPREAD_SCALE) return false;
+            if (delta + charge * 1e12 >= SPREAD_SCALE) return false;
             (prevEnd, prevCharge) = (end, charge);
         }
         for (uint256 k = 1; k < words.length; k++) {

@@ -18,7 +18,7 @@ use crate::{
     pricing::{BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, TickCtx},
     record,
     tasks::Tasks,
-    update::{Bound, ValueSource},
+    update::{Bound, UpdateParams, ValueSource},
     vault, venue, volatile,
 };
 
@@ -227,6 +227,19 @@ pub(crate) struct Live {
     pub(crate) observers: crate::observe::Observers,
 }
 
+impl Live {
+    /// What every update this pair sends to `target` is signed with: its lane and its size
+    /// table, which both send paths take from here.
+    pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
+        UpdateParams {
+            target,
+            lane: self.pair.lane,
+            chain_id,
+            size_table: self.values.size_table(),
+        }
+    }
+}
+
 /// What a pricer is told about the pair it prices, from the resolved pair.
 pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Address) -> PairShape {
     PairShape {
@@ -244,10 +257,7 @@ pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Add
             .feeds
             .as_ref()
             .and_then(|feeds| feeds.checks.max_divergence),
-        min_size_charge: resolved
-            .size_table
-            .as_ref()
-            .map_or(U256::zero(), |table| table.first_charge(price_decimals)),
+        size_table: resolved.size_table.clone(),
     }
 }
 
@@ -839,7 +849,7 @@ pub(crate) async fn collect_prices(
                     .feeds
                     .as_ref()
                     .and_then(|feeds| feeds.checks.max_divergence),
-                min_size_charge: U256::zero(),
+                size_table: spec.size_table.clone(),
             };
             let mut venues = Vec::new();
             // The diagnostics the pair's pricer declared in its build, for its quote guards
@@ -1449,8 +1459,16 @@ mod tests {
         let err = with.values.current_detailed(&with.pair.band).unwrap_err();
         assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
 
+        let params = with.update_params(Address::repeat_byte(9), 5);
+        assert_eq!(params.size_table.as_deref(), Some(&table));
+        assert_eq!(
+            (params.target, params.lane, params.chain_id),
+            (Address::repeat_byte(9), U256::from(7), 5)
+        );
+
         let without = build(None).await;
         assert_eq!(without.values.size_table(), None);
+        assert_eq!(without.update_params(Address::zero(), 1).size_table, None);
         without
             .values
             .current_detailed(&without.pair.band)
@@ -1589,7 +1607,7 @@ mod tests {
             min_mid: None,
             max_mid: None,
             max_source_divergence: None,
-            min_size_charge: U256::zero(),
+            size_table: None,
         };
         let sample = feed::PriceSample {
             mid: U256::from(4000u64) * U256::exp10(18),
@@ -1620,7 +1638,7 @@ mod tests {
             min_mid: Some(U256::from(995_000_000_000_000_000u64)),
             max_mid: Some(U256::from(1_005_000_000_000_000_000u64)),
             max_source_divergence: None,
-            min_size_charge: U256::zero(),
+            size_table: None,
         };
         let market = |mid: U256| feed::PriceSample {
             mid,
@@ -1683,7 +1701,7 @@ mod tests {
                 inverted: false,
                 price_decimals: 18,
                 target: Address::repeat_byte(3),
-                min_size_charge: U256::zero(),
+                size_table: None,
             }
         }
 
@@ -2271,6 +2289,45 @@ mod tests {
                 err.contains("inverted_only") && err.contains("inverted lanes only"),
                 "{err}"
             );
+            assert!(!preflight::prices_ok(&rows));
+        }
+
+        /// `--check` holds a pair's price to the spread its size charges leave, as the run's
+        /// backstop does: a 1 bp fixed spread under a top row charging 9999.99 bp leaves a
+        /// fill in that row nothing, so the row is refused rather than shown as publishable.
+        #[tokio::test]
+        async fn the_check_holds_a_price_to_the_spread_its_size_charges_leave() {
+            let toml = "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\n\
+                        [[pairs]]\n\
+                        tokens = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+                        \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+                        key_env = \"K\"\nsize_charges = \"10:0, rest:9999.99\"\n\
+                        pricing = { kind = \"fixed\", mid = \"1.0001\", delta = \"0.0001\", unguarded = true }\n";
+            let config = crate::config::parse_config(toml, 18).unwrap();
+            let metrics = metrics::Metrics::new().unwrap();
+            let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
+            let report = preflight::Report {
+                target: Address::zero(),
+                base_fee: None,
+                warnings: Vec::new(),
+                failures: Vec::new(),
+                rows: Vec::new(),
+            };
+            let rows = collect_prices(
+                &config,
+                &report,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &Kinds::shipped(),
+            )
+            .await;
+            let refused = rows[0]
+                .sample
+                .as_ref()
+                .expect_err("the run's backstop withdraws this price");
+            assert!(refused.contains("size_charges"), "{refused}");
             assert!(!preflight::prices_ok(&rows));
         }
 

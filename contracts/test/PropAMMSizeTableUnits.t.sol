@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.35;
+
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {InsufficientVaultBalance, PropAMM, SpreadTooWide} from "../src/PropAMM.sol";
+import {MockToken} from "./mocks/MockToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
+
+/// Size tables where rounding is not lost in the noise: two tokens with no decimals, so a unit
+/// of worth is a whole token, and vaults small enough that a row ends partway through one. Here
+/// the invariants hold exactly, with no allowance for rounding: a fill `quoteFillable` offers
+/// pays out no more than the vault can move, a split pays no more than the whole, a smaller fill
+/// gets at least its share, and a larger one no less.
+contract PropAMMSizeTableUnitsTest is Quotes {
+    address constant A = address(uint160(0xA0000)); // token0
+    address constant B = address(uint160(0xB0000));
+    uint256 constant ONE = 1e18;
+    uint256 constant FILL_MASK = (1 << 104) - 1;
+
+    address owner = makeAddr("owner");
+    address vault = makeAddr("vault");
+    address updater = makeAddr("updater");
+    address recipient = makeAddr("recipient");
+
+    PropAMM amm;
+    uint256 key;
+
+    function setUp() public {
+        _deployToken(A);
+        _deployToken(B);
+        PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](1);
+        pairs[0] = _pair(A, B, vault);
+        amm = PropAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
+                )
+            )
+        );
+        key = _keyOf(A, B);
+    }
+
+    /// A row ending at 10.9 units ends at 10 for pricing and sizing alike, so the fill offered
+    /// pays out no more than the allowance.
+    function test_quoteFillableStaysWithinTheAllowanceWhereARowEndsMidUnit() public {
+        _vault(109, 11);
+        _publish(0.995e18, 0, _rows2(100_000, 0, 900_000));
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 20);
+        assertLe(out, 11);
+        assertGt(fillable, 0);
+        assertEq(_swap(fillable), out);
+    }
+
+    /// Four fills worth 1.5 each against one worth 6: each counts for 2 units, so the split
+    /// starts each fill no earlier in the table than the whole does and pays no more.
+    function test_aSplitPaysNoMoreThanTheWholeAtUnitScale() public {
+        _vault(8, type(uint256).max);
+        _publish(1.5e18, 0, _rows2(500_000, 100_000, 900_000));
+        uint256 whole = amm.quote(A, B, 4);
+        uint256 parts;
+        for (uint256 i = 0; i < 4; i++) {
+            if (amm.quote(A, B, 1) != 0) parts += _swap(1);
+        }
+        assertLe(parts, whole);
+    }
+
+    /// Splitting a row in two at the same charge changes nothing a fill is priced at, so it must
+    /// change nothing `quoteFillable` offers either.
+    function test_aRedundantRowChangesNothingOffered() public {
+        _vault(10, 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 500_000);
+        _publish(ONE, 0, one);
+        (uint256 fillOne, uint256 outOne) = amm.quoteFillable(A, B, 10);
+
+        _publish(ONE, 0, _rows2(100_000, 500_000, 500_000));
+        (uint256 fillTwo, uint256 outTwo) = amm.quoteFillable(A, B, 10);
+        assertEq(fillTwo, fillOne);
+        assertEq(outTwo, outOne);
+        assertEq(outOne, 1);
+    }
+
+    /// What `quoteFillable` offers, `swap` takes: never a fill whose worth would carry the
+    /// block's count past the bits it is kept in.
+    function test_quoteFillableNeverOffersAFillTheCountCannotHold() public {
+        _vault(FILL_MASK, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 500_000);
+        _publish(ONE, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, FILL_MASK + 1);
+        assertLe(fillable, FILL_MASK);
+        assertEq(amm.quote(A, B, fillable), out);
+        assertEq(_swap(fillable), out);
+    }
+
+    /// No row may take the whole spread: a fill inside it would pay nothing, and `isActive`
+    /// would answer true for a direction every trade reverts on.
+    function test_update_refusesARowThatLeavesAFillNothing() public {
+        _vault(1000, type(uint256).max);
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(0, ONE, _rows2(300_000, 0, 1_000_000));
+        vm.prank(updater);
+        vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, ONE));
+        amm.update(key, header, _now(), ext, "");
+
+        (header, ext) = _quoteWithTable(0.5e18, ONE, _rows2(300_000, 0, 500_000));
+        vm.prank(updater);
+        vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, ONE));
+        amm.update(key, header, _now(), ext, "");
+
+        (header, ext) = _quoteWithTable(0.5e18 - 1, ONE, _rows2(300_000, 0, 500_000));
+        vm.prank(updater);
+        amm.update(key, header, _now(), ext, "");
+    }
+
+    /// A row ends at its share of the vault rounded down: 10% of 109 is 10 units, so a fill of
+    /// 11 pays the second row's 90% on its last unit, and 1.1 + 9 comes out at 10.
+    function test_aRowEndsAtItsShareRoundedDown() public {
+        _vault(109, type(uint256).max);
+        _publish(ONE, 0, _rows2(100_000, 0, 900_000));
+        assertEq(amm.quote(A, B, 10), 10);
+        assertEq(amm.quote(A, B, 11), 10);
+    }
+
+    /// A fill whose last counted unit is a row's last pays that row's charge on all of it, not
+    /// the next row's on its fraction and that row's on whole units: 13 A at 0.7 is worth 9.1
+    /// and counts for 10, all inside the first 50% of 20, and pays out 9.1 at 95%, 8. Worth
+    /// 10.5, counting for 11, its last unit is the next row's: 9.49999 back on the first 10.
+    function test_aFillEndingOnARowsEndPaysThatRow() public {
+        _vault(20, type(uint256).max);
+        _publish(0.7e18, 0, _rows2(500_000, 50_000, 999_999));
+        assertEq(amm.quote(A, B, 13), 8);
+        assertEq(amm.quote(A, B, 15), 9);
+    }
+
+    /// `quoteFillable` offers the largest fill that pays out no more than the vault can send,
+    /// floored as the payout is: worth 21 at 50% pays out 10.5, floored to 10; worth 22 pays 11.
+    function test_quoteFillableOffersTheLargestFillThatFits() public {
+        _vault(10, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 500_000);
+        _publish(ONE, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 30);
+        assertEq(fillable, 21);
+        assertEq(out, 10);
+        vm.expectRevert(abi.encodeWithSelector(InsufficientVaultBalance.selector, B, 11, 10));
+        amm.quote(A, B, 22);
+    }
+
+    /// What a row's last unit leaves of what the fill may pay out still buys units in the rows
+    /// after it, which pay out less each: one unit at 0% and nine at 90% pay out 1.9, floored
+    /// to the allowance of 1.
+    function test_quoteFillableWalksPastARowItFillsExactly() public {
+        _vault(10, 1);
+        _publish(ONE, 0, _rows2(100_000, 0, 900_000));
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 20);
+        assertEq(fillable, 10);
+        assertEq(out, 1);
+        assertEq(amm.quote(A, B, 11), 2);
+    }
+
+    function testFuzz_quoteFillableNeverOverdrawsASmallVault(
+        uint256 seed,
+        uint256 balance,
+        uint256 allowance,
+        uint256 mid,
+        uint256 delta,
+        uint256 want,
+        uint256 before
+    ) public {
+        balance = bound(balance, 1, 1e6);
+        allowance = bound(allowance, 1, balance + 10);
+        // A whole B per A half the time, where a unit of A is a unit of worth and the largest
+        // fill that fits is exact to the unit.
+        mid = mid % 2 == 0 ? (1 + mid % 3) * ONE : bound(mid, 0.1e18, 10e18);
+        _vault(balance, allowance);
+        delta = _publishRandom(seed, mid, delta);
+        if (_most(balance, mid) == 0) return;
+        if (before % 3 != 0) _fill(bound(before, 1, _most(balance, mid)));
+
+        want = bound(want, 1, 2 * _most(balance, mid));
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, want);
+        uint256 capacity = _allowance() < _balance() ? _allowance() : _balance();
+        assertLe(fillable, want);
+        assertLe(out, capacity);
+        if (fillable == 0) return;
+        assertEq(amm.quote(A, B, fillable), out);
+        if (mid % ONE == 0 && fillable < want) {
+            try amm.quote(A, B, fillable + 1) returns (uint256 more) {
+                assertGt(more, capacity, "one unit more fits");
+            } catch {}
+        }
+        if (out != 0) assertEq(_swap(fillable), out);
+    }
+
+    function testFuzz_aSplitNeverBeatsTheWhole(
+        uint256 seed,
+        uint256 balance,
+        uint256 mid,
+        uint256 delta,
+        uint256 x,
+        uint256 y,
+        uint256 z
+    ) public {
+        balance = bound(balance, 1, 1e6);
+        mid = bound(mid, 0.1e18, 10e18);
+        _vault(balance, type(uint256).max);
+        _publishRandom(seed, mid, delta);
+        uint256 most = _most(balance, mid);
+        if (most == 0) return;
+        x = bound(x, 1, most);
+        y = bound(y, 0, most - x);
+        z = bound(z, 0, most - x - y);
+        uint256 whole = amm.quote(A, B, x + y + z);
+        uint256 parts = _fill(x) + _fill(y) + _fill(z);
+        assertLe(parts, whole);
+    }
+
+    function testFuzz_aSmallerFillGetsAtLeastItsShareAndNoMore(
+        uint256 seed,
+        uint256 balance,
+        uint256 mid,
+        uint256 delta,
+        uint256 fill,
+        uint256 leg,
+        uint256 before
+    ) public {
+        balance = bound(balance, 1, 1e6);
+        mid = bound(mid, 0.1e18, 10e18);
+        _vault(balance, type(uint256).max);
+        _publishRandom(seed, mid, delta);
+        if (_most(balance, mid) == 0) return;
+        if (before % 2 == 1) _fill(bound(before, 1, _most(balance, mid)));
+        if (_most(_balance(), mid) == 0) return;
+        fill = bound(fill, 1, _most(_balance(), mid));
+        leg = bound(leg, 1, fill);
+        uint256 out = amm.quote(A, B, fill);
+        uint256 legOut = amm.quote(A, B, leg);
+        assertGe(legOut, out * leg / fill);
+        assertLe(legOut, out);
+    }
+
+    //------------------------------
+    // Helpers
+    //------------------------------
+
+    /// The most A worth no more than `balance` of B at mid, where any table pays out less than
+    /// the vault holds. Zero when a single unit is worth more.
+    function _most(uint256 balance, uint256 mid) internal pure returns (uint256) {
+        return balance * ONE / mid;
+    }
+
+    /// A random valid table at `mid`, every charge leaving `delta` below a whole unit.
+    function _publishRandom(uint256 seed, uint256 mid, uint256 delta) internal returns (uint256) {
+        delta = bound(delta, 0, 0.5e18);
+        uint256 count = 1 + seed % 8;
+        uint256[] memory rows = new uint256[](count);
+        uint256 end;
+        uint256 charge = (seed >> 8) % 1000;
+        uint256 ceiling = (ONE - delta) / 1e12 - 1;
+        for (uint256 i = 0; i < count; i++) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            end += 1 + seed % 130_000;
+            charge += (seed >> 32) % 200_000;
+            if (charge > ceiling) charge = ceiling;
+            rows[i] = _row(i + 1 == count ? 0 : end, charge);
+        }
+        _publish(mid, delta, rows);
+        return delta;
+    }
+
+    function _rows2(uint256 end, uint256 first, uint256 rest) internal pure returns (uint256[] memory r) {
+        r = new uint256[](2);
+        r[0] = _row(end, first);
+        r[1] = _row(0, rest);
+    }
+
+    function _publish(uint256 mid, uint256 delta, uint256[] memory rows) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(delta, mid, rows);
+        vm.prank(updater);
+        amm.update(key, header, _now(), ext, "");
+    }
+
+    function _vault(uint256 balance, uint256 allowance) internal {
+        MockToken(B).mint(vault, balance);
+        vm.prank(vault);
+        MockToken(B).approve(address(amm), allowance);
+    }
+
+    /// Swaps `amountIn` of A when it pays anything the vault lets the instance move, as a taker
+    /// would; nothing otherwise.
+    function _fill(uint256 amountIn) internal returns (uint256) {
+        if (amountIn == 0) return 0;
+        uint256 out = amm.quote(A, B, amountIn);
+        if (out == 0 || out > _allowance()) return 0;
+        return _swap(amountIn);
+    }
+
+    function _balance() internal view returns (uint256) {
+        return MockToken(B).balanceOf(vault);
+    }
+
+    function _allowance() internal view returns (uint256) {
+        return MockToken(B).allowance(vault, address(amm));
+    }
+
+    function _swap(uint256 amountIn) internal returns (uint256) {
+        MockToken(A).mint(address(amm), amountIn);
+        return amm.swap(A, B, amountIn, 0, recipient, block.timestamp);
+    }
+
+    function _now() internal view returns (uint64) {
+        return uint64(vm.getBlockTimestamp());
+    }
+
+    function _deployToken(address where) internal {
+        vm.etch(where, address(new MockToken()).code);
+        MockToken(where).setDecimals(0);
+    }
+}

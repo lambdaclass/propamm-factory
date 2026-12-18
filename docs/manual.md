@@ -395,19 +395,25 @@ size_charges = "10:0, 30:2, rest:5"
 ```
 
 Each row is `percent:bps`: where the row ends, as a percentage of the vault, and what the part
-of a fill inside it pays, in basis points. A fill pays the average of the rows it spans, so one
+of a fill inside it pays, in basis points. Each part of a fill pays the row it falls in, so one
 taking 20% of the vault above pays 0 bp on its first half and 2 bp on its second, 1 bp in all.
 Rows must end further into the vault each time and never charge less than the one before: a
 larger fill never gets a better price than a smaller one. `rest` is everything past the last
 row; without it the last row's charge carries on past its end. Percentages take up to four
-decimals, to 104.8575%, and charges up to two, to 10000 bp, the whole fill. A pair states at
-most 18 rows.
+decimals, to 104.8575%, and charges up to two, below 10000 bp, the whole fill. A pair states
+at most 18 rows.
 
-A row whose charge, with `delta`, comes to the whole fill is a cap: what the block fills in that
-direction stops where it starts, and `quoteFillable` answers with what fits before it. The first row cannot be one,
-and `delta` plus the first row's charge has to stay below a whole unit, or the contract refuses
-the update; the updater withdraws the quote first, under `delta_overflow`, as it does for a
-`delta` alone.
+`delta` plus the last row's charge, the most any part of a fill pays, has to stay below a whole
+unit, or the contract refuses the update: a fill in that row would get nothing. The updater
+withdraws the quote first, under `delta_overflow`, as it does for a `delta` alone, and
+`--check` shows the pair's price refused.
+
+The contract counts in whole units of the token a fill pays out. A fill counts for its worth at
+the mid rounded up, a row ends at its share of the vault rounded down, and the part of a fill
+in each row pays that row's charge exactly, with the output rounded down once. So a split order
+pays no less than the whole would: each leg rounds against the taker on its own, and the legs
+come out at most a few units short of the whole. `quoteFillable` answers the largest fill that
+pays out no more than the vault can send, on the same units.
 
 The percentage is of what the fill is worth at the mid, over the vault's balance of the token
 it pays out. That makes one table mean the same on every pair, and it makes the charge follow
@@ -417,7 +423,8 @@ share.
 A block's fills are counted together. The contract keeps, for each direction of the pair, what
 the block has filled so far and the balance the vault had when the first of those fills
 arrived, and each fill continues the table from where the last one stopped. Two fills of 10% in
-one block pay what one fill of 20% pays, so splitting an order gains nothing. The count starts
+one block pay what one fill of 20% pays, up to rounding against the taker, so splitting an
+order gains nothing. The count starts
 over with each block, against what the vault holds at its first fill; a second update in the
 same block keeps it. The two directions are counted apart, and the one table prices both.
 
@@ -426,9 +433,14 @@ each word a storage slot the update writes. The update's gas limit grows by 25,0
 An update without a table is what it always was, and the contract prices it with its fixed
 impact of 1 bp for a fill of the whole vault. A table replaces that impact.
 
+The count takes 104 bits, so a vault holding more than `2^104 - 1` units of the token a fill
+pays out cannot price a table: every such swap reverts `FilledOverflow`, and `--check` fails
+the pair.
+
 The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
 every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
-when it does not answer. A table is a setting like any other: changing it rebuilds the lane on
+when it does not answer one word. That tells the older PropAMM apart, not every contract that
+could answer. A table is a setting like any other: changing it rebuilds the lane on
 reload, and the backoffice's pair form has a field for it.
 
 ### Volatile pairs: a computed spread

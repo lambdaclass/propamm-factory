@@ -47,7 +47,7 @@ id) and is not stored. A quote lands only from an updater, only in the block its
 header names, and only while `block.timestamp <= maxTs`: the block number keeps it from pricing in
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
-unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table whose first row
+unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table whose last row
 leaves `delta` plus its charge below one, exactly the `ext` its flags call for), so a
 stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
 vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
@@ -105,10 +105,9 @@ router's venue list first.
 A fill pays the spread the update publishes plus a charge for its size. By default that is a
 fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. An update can
 carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
-this much more", of which a fill pays the average over the rows it spans. A block's fills in
-one direction are counted together, in `fills`, so each continues the table from where the
-last one stopped and a split order pays what the whole would. A row may charge the whole fill,
-which caps what the block fills in that direction. See "Size charges" in
+this much more", the part of a fill inside each row paying that row's charge. A block's fills
+in one direction are counted together, in `fills`, so each continues the table from where the
+last one stopped and a split order pays no less than the whole would. See "Size charges" in
 [the manual](manual.md).
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.

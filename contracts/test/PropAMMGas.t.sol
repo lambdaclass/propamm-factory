@@ -2,6 +2,7 @@
 pragma solidity ^0.8.35;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
@@ -224,6 +225,34 @@ contract PropAMMGasTest is Quotes {
         vm.prank(updater);
         propAmm.update(keys[3], header, uint64(vm.getBlockTimestamp()), ext, "");
         vm.snapshotGasLastCall("update_sizeTable");
+    }
+
+    /// The most an update `quote-updater` sends can cost: a newly listed pair's first, with a wide
+    /// `mid` and the largest table it publishes (18 rows, three words), every slot it writes
+    /// fresh; and the same with the smallest table, one word. `quote-updater` checks its gas
+    /// limit for each against these figures (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`).
+    function test_gas_updateAFreshPairWithASizeTable() public {
+        _freshUpdate(WBTC, WETH, 18, "update_sizeTable18_fresh");
+        _freshUpdate(WBTC, USDT, 1, "update_sizeTable1_fresh");
+    }
+
+    function _freshUpdate(address tokenX, address tokenY, uint256 n, string memory name) internal {
+        uint256 before = vm.snapshotState();
+        vm.prank(owner);
+        propAmm.addPair(tokenX, tokenY, vault);
+        uint256[] memory rows = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, i * 100);
+        }
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(6e14, 1e40, rows);
+        assertEq(ext.length, 1 + (n + 5) / 6);
+        // `addPair` warmed what the update reads; a transaction of its own starts cold.
+        vm.cool(address(propAmm));
+        vm.cool(address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT)))));
+        vm.prank(updater);
+        propAmm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall(name);
+        vm.revertToState(before);
     }
 
     /// A cold quote under a size table: the table's word and the direction's count are two more

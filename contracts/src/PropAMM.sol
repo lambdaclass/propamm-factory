@@ -412,19 +412,14 @@ contract PropAMM is
         Pricing memory p = _pricing(tokenIn, tokenOut);
         uint256 capacity = Math.min(p.vaultBalance, IERC20(tokenOut).allowance(p.vault, address(this)));
         uint256 midCap = p.table.length != 0
-            ? SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity)
+            ? Math.min(SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity), FILL_MASK - p.filled)
             : _midCap(p, capacity);
 
         // Compared at mid before converting the cap back to tokenIn. The conversion overflows for
         // a vault worth more than 2^256 wei of tokenIn, which any order fits inside; past this
         // comparison the cap is below `amountIn`, so it fits a word. Rounded up, so an order
         // taken whole is worth at most `midCap` exactly, not just after flooring.
-        fillableAmountIn = Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil) <= midCap
-            ? amountIn
-            : Math.mulDiv(midCap, p.midDen, p.midNum);
-        // Priced, even a fill of nothing pays the charge of the row the block's fills reached,
-        // which can be the whole spread.
-        if (fillableAmountIn == 0) return (0, 0);
+        fillableAmountIn = _counted(p, amountIn) <= midCap ? amountIn : Math.mulDiv(midCap, p.midDen, p.midNum);
         amountOut = _amountOut(p, tokenOut, fillableAmountIn);
         if (amountOut == 0) fillableAmountIn = 0;
     }
@@ -535,8 +530,8 @@ contract PropAMM is
             require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
             (uint256 n, uint256 words) = SizeTable.size(ext[cursor]);
             require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));
-            uint256 firstCharge = SizeTable.check(ext[cursor:cursor + words], n);
-            require(delta + firstCharge < SPREAD_SCALE, SpreadTooWide(delta + firstCharge));
+            uint256 topCharge = SizeTable.check(ext[cursor:cursor + words], n);
+            require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));
             uint256 from = flags & FLAG_WIDE_MID;
             for (uint256 k = 0; k < words; k++) {
                 _setExt(q, from + k, ext[cursor + k]);
@@ -707,8 +702,19 @@ contract PropAMM is
 
         // The taker pays the spread either way, as a fraction taken off the mid fill, so both
         // directions are discounted identically and a round trip costs exactly (1 - spread)^2.
-        uint256 spread =
-            p.delta + (p.table.length != 0 ? _sizeCharge(p, midAmountOut) : _priceImpact(midAmountOut, p.vaultBalance));
+        // Under a size table the spread is the charge of the row the fill ends in, and `refund`
+        // gives back what the rows before it charge less, on their whole units.
+        uint256 spread = p.delta;
+        uint256 refund;
+        if (p.table.length != 0) {
+            uint256 counted = _counted(p, amountIn);
+            require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));
+            uint256 marginal;
+            (marginal, refund) = SizeTable.charge(p.table, p.ref, p.filled, counted);
+            spread += marginal;
+        } else {
+            spread += _priceImpact(midAmountOut, p.vaultBalance);
+        }
         require(spread < SPREAD_SCALE, SpreadTooWide(spread));
 
         // Rounded once: amountIn * midNum * (S - spread) / (midDen * S), floored, rather than
@@ -723,30 +729,25 @@ contract PropAMM is
         // for prices 1e18 times smaller than `_pricing` accepts. With amountIn * midNum =
         // midAmountOut * midDen + rem, the exact value is midAmountOut * c / S plus
         // rem * c / (midDen * S), and the second term, under c / S <= 1, adds one unit at most.
+        // A size table's `refund / S` is exact too, so the sum is floored once.
         uint256 c = SPREAD_SCALE - spread;
-        amountOut = Math.mulDiv(midAmountOut, c, SPREAD_SCALE);
         uint256 rem = mulmod(amountIn, p.midNum, p.midDen);
-        if (mulmod(midAmountOut, c, SPREAD_SCALE) + Math.mulDiv(rem, c, p.midDen) >= SPREAD_SCALE) amountOut += 1;
+        amountOut = Math.mulDiv(midAmountOut, c, SPREAD_SCALE)
+            + (mulmod(midAmountOut, c, SPREAD_SCALE) + refund + Math.mulDiv(rem, c, p.midDen)) / SPREAD_SCALE;
 
         require(amountOut <= p.vaultBalance, InsufficientVaultBalance(tokenOut, amountOut, p.vaultBalance));
     }
 
-    /// @notice The average charge a size table puts on a fill worth `midAmountOut`, continuing
-    /// from the block's earlier fills in its direction. Shares are rounded up, so a fill never
-    /// starts or ends in a cheaper row than its exact share would put it in.
-    function _sizeCharge(Pricing memory p, uint256 midAmountOut) internal pure returns (uint256) {
-        return SizeTable.average(
-            p.table,
-            Math.mulDiv(p.filled, SPREAD_SCALE, p.ref, Math.Rounding.Ceil),
-            Math.mulDiv(p.filled + midAmountOut, SPREAD_SCALE, p.ref, Math.Rounding.Ceil)
-        );
+    /// @notice What a fill of `amountIn` counts for in its direction's fills: its worth at mid in
+    /// tokenOut, rounded up to a whole unit, so fills split finer never count for less.
+    function _counted(Pricing memory p, uint256 amountIn) internal pure returns (uint256) {
+        return Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil);
     }
 
-    /// @notice Adds a fill to its direction's count for this block.
+    /// @notice Adds a fill to its direction's count for this block. `_amountOut` refused a count
+    /// past `FILL_MASK`.
     function _recordFill(Pricing memory p, uint256 amountIn) internal {
-        uint256 filled = p.filled + Math.mulDiv(amountIn, p.midNum, p.midDen);
-        require(filled <= FILL_MASK, FilledOverflow(filled));
-        fills[p.pairKey][p.side] = (block.number << 208) | (p.ref << 104) | filled;
+        fills[p.pairKey][p.side] = (block.number << 208) | (p.ref << 104) | (p.filled + _counted(p, amountIn));
     }
 
     /// @notice Prices the impact a fill has, on top of the oracle's spread, when the quote carries

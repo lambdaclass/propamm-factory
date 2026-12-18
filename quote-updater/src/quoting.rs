@@ -968,12 +968,7 @@ pub async fn run(
     let identity = QuoteIdentity::new(live.pair.tokens, opts.target);
     // The four fields the signing path (update_calldata, sign_update_tx) needs, narrowed
     // so it does not have to be threaded the whole SendOpts.
-    let params = UpdateParams {
-        target: opts.target,
-        lane: live.pair.lane,
-        chain_id: opts.chain_id,
-        size_table: live.values.size_table(),
-    };
+    let params = live.update_params(opts.target, opts.chain_id);
     let requote = Duration::from_millis(opts.requote_ms.max(1));
     let names: Vec<String> = config.builders.iter().map(|b| b.name.clone()).collect();
 
@@ -2509,7 +2504,7 @@ mod tests {
             (update.delta, update.mid),
             (U256::from(5u64), U256::exp10(18))
         );
-        assert_eq!(update.table, table.words());
+        assert_eq!(update.table, Some(table.clone()));
         assert_eq!(
             update.gas_limit,
             crate::update::update_gas_limit(Some(&table))
@@ -2521,7 +2516,7 @@ mod tests {
         let pair = spawn_pair(&rpc, &[&plain], fixed_values());
         assert!(plain.wait_for(1, Duration::from_secs(5)).await, "no quote");
         let update = crate::update::stamped(&plain.received()[0].tx);
-        assert_eq!(update.table, Vec::<U256>::new());
+        assert_eq!(update.table, None);
         assert_eq!(update.gas_limit, crate::update::UPDATE_GAS_LIMIT);
         pair.shutdown().await;
     }

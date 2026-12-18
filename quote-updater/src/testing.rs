@@ -70,7 +70,7 @@ pub fn pair_for(
         min_mid: None,
         max_mid: None,
         max_source_divergence: None,
-        min_size_charge: ethrex_common::U256::zero(),
+        size_table: None,
     }
 }
 
@@ -92,7 +92,7 @@ pub fn pair_with(inverted: bool, price_decimals: u32) -> PairShape {
         min_mid: None,
         max_mid: None,
         max_source_divergence: None,
-        min_size_charge: ethrex_common::U256::zero(),
+        size_table: None,
     }
 }
 
