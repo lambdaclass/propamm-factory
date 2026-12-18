@@ -582,7 +582,7 @@ contract PropAMMRetailTest is Test {
         fac.swap(address(amm), WETH, USDT, 4e18, 0, recipient, block.timestamp, a, signature);
     }
 
-    /// `swap` called by anyone else is priced as it always was, and nobody is asked anything.
+    /// `swap` called by anyone else fills at delta: the Facilitator has no attestation up.
     function test_aSwapFromAnyoneElseFillsAtDelta() public {
         MockToken(WETH).mint(address(amm), 4e18);
         vm.prank(user);

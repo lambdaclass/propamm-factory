@@ -7,8 +7,8 @@ pragma solidity ^0.8.35;
 /// @dev A venue that has confirmed a swap is retail signs an attestation for it. The user sends
 /// the swap here with the attestation. The Facilitator checks that the attestation is for this
 /// user and this order, keeps what it found for the length of the call, and calls the propAMM's
-/// ordinary `IPropAMM.swap`. A propAMM that prices retail flow asks its caller `attestation()`
-/// from inside `swap`, and gives the retail price when the signer is one it trusts.
+/// ordinary `IPropAMM.swap`. A propAMM that prices retail flow asks the Facilitator it has set
+/// `attestation()` from inside `swap`, and gives the retail price when the signer is one it trusts.
 ///
 /// So the two checks are made where each can be made first-hand. The Facilitator is the
 /// contract the user calls, and sees who that is. The propAMM knows which signers it trusts,
