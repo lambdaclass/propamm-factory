@@ -542,16 +542,25 @@ MUTANTS = [
     (
         "size table: quoteFillable sized by the closed form",
         PROPAMM,
-        ("uint256 midCap = p.table.length != 0", "uint256 midCap = false"),
+        ("if (p.table.length == 0) {\n            cap = _midCap(p, capacity);", "if (true) {\n            cap = _midCap(p, capacity);"),
     ),
     (
         "size table: quoteFillable offers a fill the count cannot hold",
         PROPAMM,
+        drop(f"{I12}if (cap / per >= FILL_MASK - p.filled) (cap, per) = (FILL_MASK - p.filled, 1);\n"),
+    ),
+    (
+        "size table: quoteFillable forgets the block's earlier fills in the count",
+        PROPAMM,
         (
-            "Math.min(SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity), FILL_MASK - p.filled)",
-            "SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity)",
+            "if (cap / per >= FILL_MASK - p.filled) (cap, per) = (FILL_MASK - p.filled, 1);",
+            "if (cap / per >= FILL_MASK) (cap, per) = (FILL_MASK, 1);",
         ),
     ),
+    ("quoteFillable: an order's fraction of a unit is not compared", PROPAMM, ("return whole * per + Math.mulDiv(", "return whole * per + 0 * Math.mulDiv(")),
+    ("quoteFillable: an order worth more than a word passes", PROPAMM, ("if (high >= p.midDen) return false;", "if (high >= p.midDen) return true;")),
+    ("quoteFillable: a cap past a word converts without its rate", PROPAMM, ("return Math.mulDiv(cap, p.midDen, p.midNum) / per;", "return Math.mulDiv(cap, p.midDen, p.midNum);")),
+    ("size table: quoteFillable drops the fraction of a unit the budget leaves", SIZE_TABLE, ("return (worth * rate + budget, rate);", "return (worth + budget / rate, 1);")),
     ("size table: the earlier rows' lower charges are not given back", PROPAMM, ("c, SPREAD_SCALE) + refund +", "c, SPREAD_SCALE) +")),
     (
         "size table: a fill counts for its worth floored",
@@ -583,7 +592,19 @@ MUTANTS = [
         PROPAMM,
         drop(f"{I12}require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));\n"),
     ),
-    ("size table: one pair's fills count for another's", PROPAMM, ("fills[p.pairKey][p.side] = (block.number", "fills[0][p.side] = (block.number")),
+    (
+        "size table: one pair's fills count for another's",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.pairKey][p.side];", "uint256 f = fills[0][p.side];"),
+            ("fills[p.pairKey][p.side] = (block.number", "fills[0][p.side] = (block.number"),
+        ],
+    ),
+    (
+        "size table: a fill is recorded at its worth floored",
+        PROPAMM,
+        ("(p.filled + _counted(p, amountIn));", "(p.filled + Math.mulDiv(amountIn, p.midNum, p.midDen));"),
+    ),
     (
         "size table: a count of no rows is taken",
         SIZE_TABLE,
@@ -609,8 +630,8 @@ MUTANTS = [
     ("size table: a row ends at its share rounded up", SIZE_TABLE, ("return end * ref / MILLION;", "return (end * ref + MILLION - 1) / MILLION;")),
     ("size table: quoteFillable spends nothing on a row", SIZE_TABLE, drop(f"{I16}budget -= (endAt - pos) * rate;\n")),
     ("size table: quoteFillable starts from no fills", SIZE_TABLE, ("uint256 pos = filled;", "uint256 pos = 0;")),
-    ("size table: quoteFillable stops at a row it fills exactly", SIZE_TABLE, ("if (reach < endAt - pos) return", "if (reach <= endAt - pos) return")),
-    ("size table: quoteFillable rounds the budget per row", SIZE_TABLE, ("uint256 reach = budget / rate;", "uint256 reach = budget / rate + 1;")),
+    ("size table: quoteFillable stops at a row it fills exactly", SIZE_TABLE, ("if (budget / rate < endAt - pos) return", "if (budget / rate <= endAt - pos) return")),
+    ("size table: quoteFillable offers a unit past the budget", SIZE_TABLE, ("if (budget / rate < endAt - pos) return (worth * rate + budget, rate);", "if (budget / rate < endAt - pos) return (worth * rate + budget + rate, rate);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (

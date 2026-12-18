@@ -380,20 +380,24 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(second, _usdt(4_000, DELTA + 2e14));
     }
 
-    /// Each pair keeps its own count: a large fill on WETH/USDT moves nothing WETH/USDC is
-    /// priced at, though both fill from the same vault.
+    /// Each pair keeps its own count, in the same direction slot too: selling WETH for USDT and
+    /// selling USDC for WETH are both side 0 (the taker sells the lower address), and a large
+    /// fill on one moves nothing the other is priced at, though both fill from the same vault.
     function test_eachPairCountsItsOwnFills() public {
         _publish(DELTA, _steps());
         // USDC sorts first, so this pair's mid prices a USDC in WETH.
         (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
         _send(wethUsdc, header, ext);
-        uint256 usdcBefore = amm.quote(WETH, USDC, 8_000e18);
-        assertEq(usdcBefore, amm.quote(WETH, USDT, 8_000e18));
+        // Checked on the direction paying out USDT, a balance the USDC/WETH fill leaves alone.
+        uint256 before = amm.quote(WETH, USDT, 8_000e18);
+
+        _swap(USDC, WETH, 12_800_000e6);
+        assertGt(amm.fills(wethUsdc, 0) & ((1 << 104) - 1), 0);
+        assertEq(amm.fills(wethUsdt, 0), 0);
+        assertEq(amm.quote(WETH, USDT, 8_000e18), before);
 
         _swap(WETH, USDT, 8_000e18);
-        assertEq(amm.quote(WETH, USDC, 8_000e18), usdcBefore);
-        assertLt(amm.quote(WETH, USDT, 8_000e18), usdcBefore);
-        assertEq(amm.fills(wethUsdc, 1), 0);
+        assertLt(amm.quote(WETH, USDT, 8_000e18), before, "its own fills do move it");
     }
 
     /// Where `fills` lives and what it holds: slot 6, one word per pair and direction, the block

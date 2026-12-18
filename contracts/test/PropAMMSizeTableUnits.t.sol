@@ -51,17 +51,19 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         assertEq(_swap(fillable), out);
     }
 
-    /// Four fills worth 1.5 each against one worth 6: each counts for 2 units, so the split
-    /// starts each fill no earlier in the table than the whole does and pays no more.
+    /// Four fills worth 2.5 each against one worth 10: each counts for 3 units, so the split
+    /// starts each fill no earlier in the table than the whole does and pays no more: 2 + 2 + 2
+    /// in the first 25% of 40, then 1.5 at 60% plus 0.4 back on the one unit left there, 1.
     function test_aSplitPaysNoMoreThanTheWholeAtUnitScale() public {
-        _vault(8, type(uint256).max);
-        _publish(1.5e18, 0, _rows2(500_000, 100_000, 900_000));
-        uint256 whole = amm.quote(A, B, 4);
+        _vault(40, type(uint256).max);
+        _publish(2.5e18, 0, _rows2(250_000, 0, 400_000));
+        assertEq(amm.quote(A, B, 4), 10);
         uint256 parts;
         for (uint256 i = 0; i < 4; i++) {
-            if (amm.quote(A, B, 1) != 0) parts += _swap(1);
+            parts += _swap(1);
         }
-        assertLe(parts, whole);
+        assertEq(parts, 7);
+        assertEq(amm.fills(key, 0) & FILL_MASK, 12, "each fill counts for its worth rounded up");
     }
 
     /// Splitting a row in two at the same charge changes nothing a fill is priced at, so it must
@@ -110,6 +112,93 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         (header, ext) = _quoteWithTable(0.5e18 - 1, ONE, _rows2(300_000, 0, 500_000));
         vm.prank(updater);
         amm.update(key, header, _now(), ext, "");
+    }
+
+    /// A fill worth a fraction of a unit past the most whole units that fit still fits: 1 A at
+    /// 1.5 pays out 1.5, floored to the allowance of 1.
+    function test_quoteFillableOffersAFillWorthAFractionOfAUnitMore() public {
+        _vault(2, 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(1.5e18, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 1);
+        assertEq(fillable, 1);
+        assertEq(out, 1);
+        assertEq(_swap(1), 1);
+    }
+
+    /// An order is compared to the cap on its exact worth, fraction included: 3 A at 1.3 is
+    /// worth 3.9, past the 3.33 that 60% of it may be, and would pay out 2 against an
+    /// allowance of 1; 2 A, worth 2.6, pays out 1.
+    function test_quoteFillableComparesAnOrdersFractionOfAUnit() public {
+        _vault(10, 1);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 400_000);
+        _publish(1.3e18, 0, one);
+        assertEq(amm.quote(A, B, 3), 2);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 3);
+        assertEq(fillable, 2);
+        assertEq(out, 1);
+    }
+
+    /// A request worth more at mid than a word holds is clipped to what fits, not refused.
+    function test_quoteFillableClipsARequestTooLargeToPrice() public {
+        _vault(100, 100);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(2e18, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, type(uint256).max);
+        assertEq(fillable, 50);
+        assertEq(out, 100);
+    }
+
+    /// At 36 decimals and a mid of 1e30 a unit of A is worth 1e12 of B, and `midNum` times a
+    /// row's rate passes a word: the cap converts back to A all the same.
+    function test_quoteFillableConvertsTheCapBackPastAWord() public {
+        MockToken(A).setDecimals(36);
+        MockToken(B).setDecimals(36);
+        _vault(1e24, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 0);
+        _publish(1e30, 0, one);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, 1e30);
+        assertEq(fillable, 1e12);
+        assertEq(out, 1e24);
+    }
+
+    /// What the block has filled in a direction leaves that much less room in its count:
+    /// `quoteFillable` offers no more than the rest of it.
+    function test_quoteFillableLeavesRoomForTheBlocksEarlierFills() public {
+        _vault(FILL_MASK, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 500_000);
+        _publish(ONE, 0, one);
+        _swap(1000);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, FILL_MASK);
+        assertEq(fillable, FILL_MASK - 1000);
+        assertEq(_swap(fillable), out);
+        assertEq(amm.fills(key, 0) & FILL_MASK, FILL_MASK);
+    }
+
+    /// The largest table prices exactly, row by row: a fill reaching into the 255th row pays
+    /// each row's charge on its part, against a sum taken here row by row.
+    function test_theLargestTablePricesEveryRow() public {
+        uint256 balance = 10_000_000;
+        _vault(balance, type(uint256).max);
+        uint256[] memory rows = new uint256[](255);
+        for (uint256 i = 0; i < 255; i++) {
+            rows[i] = _row(i + 1 == 255 ? 0 : (i + 1) * 4000, i * 3000);
+        }
+        _publish(ONE, 0, rows);
+        uint256 fill = balance * 1025 / 1000;
+        uint256 sum;
+        uint256 start;
+        for (uint256 i = 0; i < 255; i++) {
+            uint256 end = i + 1 == 255 ? fill : (i + 1) * 4000 * balance / 1e6;
+            sum += (end - start) * (ONE - i * 3000 * 1e12);
+            start = end;
+        }
+        assertEq(amm.quote(A, B, fill), sum / ONE);
     }
 
     /// A row ends at its share of the vault rounded down: 10% of 109 is 10 units, so a fill of
@@ -169,8 +258,7 @@ contract PropAMMSizeTableUnitsTest is Quotes {
     ) public {
         balance = bound(balance, 1, 1e6);
         allowance = bound(allowance, 1, balance + 10);
-        // A whole B per A half the time, where a unit of A is a unit of worth and the largest
-        // fill that fits is exact to the unit.
+        // Whole B per A half the time, where a unit of A is whole units of worth.
         mid = mid % 2 == 0 ? (1 + mid % 3) * ONE : bound(mid, 0.1e18, 10e18);
         _vault(balance, allowance);
         delta = _publishRandom(seed, mid, delta);
@@ -182,13 +270,15 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         uint256 capacity = _allowance() < _balance() ? _allowance() : _balance();
         assertLe(fillable, want);
         assertLe(out, capacity);
-        if (fillable == 0) return;
-        assertEq(amm.quote(A, B, fillable), out);
-        if (mid % ONE == 0 && fillable < want) {
+        // Exact: one unit of A more overdraws, or (the most that fits paying nothing) pays
+        // nothing either.
+        if (fillable < want) {
             try amm.quote(A, B, fillable + 1) returns (uint256 more) {
-                assertGt(more, capacity, "one unit more fits");
+                assertTrue(more > capacity || (out == 0 && more == 0), "one unit more fits");
             } catch {}
         }
+        if (fillable == 0) return;
+        assertEq(amm.quote(A, B, fillable), out);
         if (out != 0) assertEq(_swap(fillable), out);
     }
 

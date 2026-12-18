@@ -343,21 +343,29 @@ pub fn size_table_failure(target: Address, lane: U256, answered: bool) -> Option
 
 /// The failure to record for a pair with `size_charges` whose vault holds more of `token`
 /// than `PropAMM` counts a block's fills in (`size_table::FILL_BITS`): it refuses to price a
-/// size table against such a balance, so every swap paying out `token` reverts.
+/// size table against such a balance, so every swap paying out `token` reverts. As with
+/// `fills`, a balance that could not be read (`None`) fails the pair too.
 pub fn size_table_vault_failure(
     vault: Address,
     token: Address,
-    balance: U256,
+    balance: Option<U256>,
     sized: bool,
 ) -> Option<String> {
     let most = (U256::one() << crate::size_table::FILL_BITS) - 1;
-    (sized && balance > most).then(|| {
-        format!(
+    match balance {
+        _ if !sized => None,
+        None => Some(format!(
+            "this pair sets size_charges, and balanceOf({vault:#x}) on {token:#x} could not be \
+             read, so whether the vault holds more than the {most} PropAMM counts fills in is \
+             unknown; run the check again"
+        )),
+        Some(balance) if balance > most => Some(format!(
             "vault {vault:#x} holds {balance} of {token:#x}, more than the {most} PropAMM \
              counts a block's fills in under size_charges, so every swap paying out that token \
              reverts; hold less of it in the vault, or remove size_charges"
-        )
-    })
+        )),
+        Some(_) => None,
+    }
 }
 
 /// What a pair's row should say about funding, from a balance and a base fee that may each
@@ -1048,26 +1056,27 @@ pub async fn build_report(
                         (spec.tokens.0, token0_balance),
                         (spec.tokens.1, token1_balance),
                     ] {
-                        match decode_one("r(uint256)", answer.ok().as_deref()) {
-                            Some(Value::Uint(balance)) if balance.is_zero() => {
-                                row.warnings.push(format!(
-                                    "vault {vault:#x} holds none of {token:#x}; swaps on this \
-                                     pair revert with EmptyVault"
-                                ))
-                            }
-                            Some(Value::Uint(balance)) => {
-                                row.failures.extend(size_table_vault_failure(
-                                    vault,
-                                    token,
-                                    balance,
-                                    spec.size_table.is_some(),
-                                ))
-                            }
-                            _ => row.warnings.push(format!(
+                        let balance = match decode_one("r(uint256)", answer.ok().as_deref()) {
+                            Some(Value::Uint(balance)) => Some(balance),
+                            _ => None,
+                        };
+                        match balance {
+                            Some(balance) if balance.is_zero() => row.warnings.push(format!(
+                                "vault {vault:#x} holds none of {token:#x}; swaps on this \
+                                 pair revert with EmptyVault"
+                            )),
+                            Some(_) => {}
+                            None => row.warnings.push(format!(
                                 "could not read balanceOf({vault:#x}) on {token:#x}, so the \
                                  vault-balance check did not run for that token"
                             )),
                         }
+                        row.failures.extend(size_table_vault_failure(
+                            vault,
+                            token,
+                            balance,
+                            spec.size_table.is_some(),
+                        ));
                     }
                 }
                 RegisteredPair::NotRegistered => row.failures.push(format!(
@@ -1075,11 +1084,21 @@ pub async fn build_report(
                      read it",
                     spec.lane, config.target
                 )),
-                RegisteredPair::Unreadable => row.warnings.push(format!(
-                    "could not read pairVaults({:#x}) on {:#x}, so the registered-pair and \
-                     vault-balance checks did not run for this pair",
-                    spec.lane, config.target
-                )),
+                RegisteredPair::Unreadable => {
+                    row.warnings.push(format!(
+                        "could not read pairVaults({:#x}) on {:#x}, so the registered-pair and \
+                         vault-balance checks did not run for this pair",
+                        spec.lane, config.target
+                    ));
+                    if spec.size_table.is_some() {
+                        row.failures.push(format!(
+                            "this pair sets size_charges, and pairVaults({:#x}) could not be \
+                             read, so whether its vault holds more than PropAMM counts fills \
+                             in is unknown; run the check again",
+                            spec.lane
+                        ));
+                    }
+                }
             }
         }
 
@@ -1883,6 +1902,65 @@ mod tests {
         assert_eq!(table_failures(&report), Vec::<String>::new());
     }
 
+    /// A vault balance that could not be read fails a pair with `size_charges`, whose bound
+    /// it leaves unknown, and only warns for one without.
+    #[tokio::test]
+    async fn an_unread_vault_balance_fails_only_a_pair_with_size_charges() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let config_with = |charges: &str| {
+            crate::config::parse_config(
+                &format!(
+                    "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+                     [[pairs]]\n\
+                     tokens  = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+                     \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+                     key_env = \"UPDATER_KEY_USDC_USDT\"\n\
+                     {charges}\
+                     pricing = {{ kind = \"fixed\", mid = \"1.0001\", delta = \"0.0002\" }}\n\
+                     [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n"
+                ),
+                18,
+            )
+            .unwrap()
+        };
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        let kinds = crate::kinds::Kinds::shipped();
+        rpc.set_vault(Address::from_low_u64_be(0x99));
+        rpc.set_revert("balanceOf(address)", Vec::new());
+        let unread = |report: &Report| -> Vec<String> {
+            report.rows[0]
+                .failures
+                .iter()
+                .filter(|f| f.contains("could not be read"))
+                .cloned()
+                .collect()
+        };
+
+        let with = config_with("size_charges = \"10:0, rest:5\"\n");
+        let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(unread(&report).len(), 2, "{:?}", report.rows[0].failures);
+        assert!(!report.ok());
+
+        let without = config_with("");
+        let report = build_report(&client, &without, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert_eq!(unread(&report), Vec::<String>::new());
+        assert!(
+            report.rows[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("vault-balance check did not run")),
+            "{:?}",
+            report.rows[0].warnings
+        );
+    }
+
     /// Only one word answers `fills`: nothing, an empty answer, or more than a word is what a
     /// target without the getter, or something else, returns.
     #[test]
@@ -1894,18 +1972,40 @@ mod tests {
         assert!(!fills_answered(Some(&[0u8; 64])));
     }
 
-    /// A pair with a table fails on a vault holding more than `FILL_MASK` of a token; one
-    /// without does not, and neither does a vault at the mask.
+    /// A pair with a table fails on a vault holding more than `FILL_MASK` of a token, or one
+    /// whose balance could not be read; one without a table does not, and neither does a
+    /// vault at the mask.
     #[test]
     fn a_size_table_vault_past_the_fill_bits_fails() {
         let (vault, token) = (Address::from_low_u64_be(1), Address::from_low_u64_be(2));
         let most = (U256::one() << 104) - 1;
-        assert_eq!(size_table_vault_failure(vault, token, most, true), None);
-        let failure = size_table_vault_failure(vault, token, most + 1, true).unwrap();
-        assert!(failure.contains("size_charges"), "{failure}");
         assert_eq!(
-            size_table_vault_failure(vault, token, most + 1, false),
+            size_table_vault_failure(vault, token, Some(most), true),
             None
+        );
+        let failure = size_table_vault_failure(vault, token, Some(most + 1), true).unwrap();
+        assert!(failure.contains("size_charges"), "{failure}");
+        let unread = size_table_vault_failure(vault, token, None, true).unwrap();
+        assert!(unread.contains("could not be read"), "{unread}");
+        assert_eq!(
+            size_table_vault_failure(vault, token, Some(most + 1), false),
+            None
+        );
+        assert_eq!(size_table_vault_failure(vault, token, None, false), None);
+    }
+
+    /// `FILL_BITS` is the contract's: `PropAMM.FILL_MASK` is `2^FILL_BITS - 1`.
+    #[test]
+    fn the_fill_bits_are_the_contracts() {
+        let source = include_str!("../../contracts/src/PropAMM.sol");
+        let mask = format!(
+            "uint256 constant FILL_MASK = (1 << {}) - 1;",
+            crate::size_table::FILL_BITS
+        );
+        assert_eq!(
+            source.matches(&mask).count(),
+            1,
+            "{mask} not in PropAMM.sol"
         );
     }
 

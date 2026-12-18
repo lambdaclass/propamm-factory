@@ -443,14 +443,26 @@ mod tests {
             );
             assert_eq!(SizeTable::from_words(&words[..words.len() - 1]), None);
         }
-        let eighteen: Vec<String> = (1..=18).map(|i| format!("{i}:{i}")).collect();
-        let words = table(&eighteen.join(", ")).words();
-        assert!(SizeTable::from_words(&words).is_some());
-        // Nineteen rows: the contract takes them, this updater never publishes them.
-        let mut nineteen = words.clone();
-        nineteen[0] = (nineteen[0] & !(U256::from(0xffu8) << 240)) | (U256::from(19u8) << 240);
-        nineteen.push(row(0, 1900));
-        assert_eq!(SizeTable::from_words(&nineteen), None);
+        // Eighteen rows in order, read back; nineteen in order, which the contract takes and
+        // this updater never publishes, refused for their count alone.
+        let ordered = |n: u64| {
+            SizeTable {
+                rows: (0..n)
+                    .map(|i| Row {
+                        end: if i + 1 == n {
+                            0
+                        } else {
+                            (i as u32 + 1) * 10_000
+                        },
+                        charge: i as u32,
+                    })
+                    .collect(),
+            }
+            .words()
+        };
+        assert!(SizeTable::from_words(&ordered(18)).is_some());
+        assert_eq!(ordered(19).len(), 4);
+        assert_eq!(SizeTable::from_words(&ordered(19)), None);
 
         let three = table("10:0, 30:2, rest:5").words()[0];
         for bad in [

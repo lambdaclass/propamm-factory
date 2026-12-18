@@ -65,6 +65,25 @@ pub fn update_gas_limit(table: Option<&SizeTable>) -> u64 {
     UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS * table.map_or(0, |table| table.words().len() as u64)
 }
 
+/// What every update transaction is built with, on both send paths: its gas limit for the
+/// pair's table, its nonce and fees, and the chain. Nothing is left for the SDK to fill in, so
+/// building one makes no RPC call.
+pub(crate) fn update_overrides(
+    params: &UpdateParams,
+    nonce: u64,
+    max_fee_per_gas: u64,
+    priority_fee: u64,
+) -> Overrides {
+    Overrides {
+        gas_limit: Some(update_gas_limit(params.size_table.as_deref())),
+        nonce: Some(nonce),
+        max_fee_per_gas: Some(max_fee_per_gas),
+        max_priority_fee_per_gas: Some(priority_fee),
+        chain_id: Some(params.chain_id),
+        ..Default::default()
+    }
+}
+
 /// How long past an update's timestamp its slot may stay empty before it is given up on.
 ///
 /// The block for a slot is proposed at the slot's own timestamp and reaches an RPC
@@ -989,14 +1008,12 @@ pub async fn sign_update_tx(
         params.target,
         signer.address(),
         update_calldata(params, &stamp, delta, mid, quote_id)?.into(),
-        Overrides {
-            gas_limit: Some(update_gas_limit(params.size_table.as_deref())),
-            max_fee_per_gas: Some(next_block_max_fee(stamp.parent_base_fee, 0)),
-            max_priority_fee_per_gas: Some(0),
-            nonce: Some(nonce),
-            chain_id: Some(params.chain_id),
-            ..Default::default()
-        },
+        update_overrides(
+            params,
+            nonce,
+            next_block_max_fee(stamp.parent_base_fee, 0),
+            0,
+        ),
     )
     .await?;
     let mut raw: Vec<u8> = vec![TxType::EIP1559.into()];
@@ -1479,7 +1496,7 @@ mod tests {
             None
         );
         assert_eq!(
-            decode_quote(base.header | (U256::from(2u8) << 192), &[]),
+            decode_quote(base.header | (U256::from(4u8) << 192), &[]),
             None
         );
         assert_eq!(decode_quote(base.header, &[U256::one()]), None);
@@ -1542,6 +1559,33 @@ mod tests {
             hex("0x0000016e360001030001c6bf5263400000000000000000000000000000000000")
         );
         assert_eq!(wide.ext, [vec![U256::exp10(40)], table.words()].concat());
+    }
+
+    /// Both send paths build their transaction from `update_overrides`, which takes the gas
+    /// limit from the pair's table and leaves nothing for the SDK to fill in.
+    #[test]
+    fn update_overrides_carry_the_pairs_gas_limit_and_leave_nothing_to_fill() {
+        let table = Arc::new(steps("10:0, 30:2, rest:5"));
+        let with = UpdateParams {
+            size_table: Some(table.clone()),
+            ..params()
+        };
+        let o = update_overrides(&with, 3, 40, 2);
+        assert_eq!(o.gas_limit, Some(update_gas_limit(Some(&table))));
+        assert!(o.gas_limit > Some(UPDATE_GAS_LIMIT));
+        assert_eq!(
+            (
+                o.nonce,
+                o.max_fee_per_gas,
+                o.max_priority_fee_per_gas,
+                o.chain_id
+            ),
+            (Some(3), Some(40), Some(2), Some(with.chain_id))
+        );
+        assert_eq!(
+            update_overrides(&params(), 3, 40, 2).gas_limit,
+            Some(UPDATE_GAS_LIMIT)
+        );
     }
 
     /// PropAMM refuses a table whose top row, with `delta`, brings the spread to a whole
@@ -1608,17 +1652,20 @@ mod tests {
     }
 
     /// The gas limit covers a newly listed pair's first update, every slot it writes fresh,
-    /// as `contracts/test/PropAMMGas.t.sol` measures it with the smallest and the largest
-    /// table this updater publishes; plus the transaction's intrinsic gas and its calldata,
-    /// at the standard price or the EIP-7623 floor, whichever is higher.
+    /// as `contracts/test/PropAMMGas.t.sol` measures it with the most rows each limit is set
+    /// for; plus the transaction's intrinsic gas and its calldata, at the standard price or
+    /// the EIP-7623 floor, whichever is higher. CI holds the committed figures to the measured
+    /// ones (`.github/workflows/ci.yml`, the contracts job).
     #[test]
     fn the_gas_limit_covers_a_fresh_pairs_update() {
         let snapshot: serde_json::Value = serde_json::from_str(include_str!(
             "../../contracts/snapshots/PropAMMGasTest.json"
         ))
         .unwrap();
+        // The most rows each limit is set for: one, two and three words.
         for (rows, name) in [
-            (1, "update_sizeTable1_fresh"),
+            (6, "update_sizeTable6_fresh"),
+            (12, "update_sizeTable12_fresh"),
             (crate::size_table::MAX_ROWS, "update_sizeTable18_fresh"),
         ] {
             let measured: u64 = snapshot[name]
@@ -1646,8 +1693,9 @@ mod tests {
                 Some(u64::MAX),
             )
             .unwrap();
-            let zeros = calldata.iter().filter(|&&b| b == 0).count() as u64;
-            let tokens = zeros + 4 * (calldata.len() as u64 - zeros);
+            // Priced as if no byte were zero: a pair's lane is a hash, and its prices and table
+            // can fill their words.
+            let tokens = 4 * calldata.len() as u64;
             let needed = 21_000 + (4 * tokens + measured).max(10 * tokens);
             let limit = update_gas_limit(Some(&table));
             assert!(

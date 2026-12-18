@@ -227,30 +227,35 @@ contract PropAMMGasTest is Quotes {
         vm.snapshotGasLastCall("update_sizeTable");
     }
 
-    /// The most an update `quote-updater` sends can cost: a newly listed pair's first, with a wide
-    /// `mid` and the largest table it publishes (18 rows, three words), every slot it writes
-    /// fresh; and the same with the smallest table, one word. `quote-updater` checks its gas
-    /// limit for each against these figures (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`).
+    /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
+    /// listed pair's first, with a wide `mid` and the most rows a table of one, two or three
+    /// words holds, every slot it writes fresh, from cold. `quote-updater` checks each limit
+    /// against these figures (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and
+    /// CI that the committed figures are the ones this test measures.
     function test_gas_updateAFreshPairWithASizeTable() public {
-        _freshUpdate(WBTC, WETH, 18, "update_sizeTable18_fresh");
-        _freshUpdate(WBTC, USDT, 1, "update_sizeTable1_fresh");
+        _freshUpdate(6, "update_sizeTable6_fresh");
+        _freshUpdate(12, "update_sizeTable12_fresh");
+        _freshUpdate(18, "update_sizeTable18_fresh");
     }
 
-    function _freshUpdate(address tokenX, address tokenY, uint256 n, string memory name) internal {
+    /// WBTC/WETH, listed here and not in `setUp`, its update measured and then undone.
+    function _freshUpdate(uint256 n, string memory name) internal {
         uint256 before = vm.snapshotState();
         vm.prank(owner);
-        propAmm.addPair(tokenX, tokenY, vault);
+        propAmm.addPair(WBTC, WETH, vault);
         uint256[] memory rows = new uint256[](n);
         for (uint256 i = 0; i < n; i++) {
             rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, i * 100);
         }
         (uint256 header, uint256[] memory ext) = _quoteWithTable(6e14, 1e40, rows);
         assertEq(ext.length, 1 + (n + 5) / 6);
-        // `addPair` warmed what the update reads; a transaction of its own starts cold.
+        // `addPair` warmed what the update reads; a transaction of its own starts cold. Read
+        // before cooling: `vm.load` warms the slot it reads.
+        address implementation = address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT))));
         vm.cool(address(propAmm));
-        vm.cool(address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT)))));
+        vm.cool(implementation);
         vm.prank(updater);
-        propAmm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
+        propAmm.update(_keyOf(WBTC, WETH), header, uint64(vm.getBlockTimestamp()), ext, "");
         vm.snapshotGasLastCall(name);
         vm.revertToState(before);
     }

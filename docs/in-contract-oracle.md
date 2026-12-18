@@ -163,7 +163,8 @@ of word `i / 6`, as `end (20) | charge (20)`:
 - `end`: millionths of the vault where the row ends. Ends rise strictly; the last row's end is
   `0`, and it runs on without end.
 - Every bit no row uses is `0`, and `delta + charge_last · 1e12 < 1e18` (else `SpreadTooWide`),
-  so a fill in any row gets something.
+  so every row pays a fill at a positive rate (its output still rounds down, to nothing for the
+  smallest fills).
 
 `update` checks all of that before storing (`SizeTable.check`), so pricing never meets a
 malformed table. Pricing works in whole units of `tokenOut` worth at the mid, with `ref` the
@@ -178,7 +179,10 @@ vault's `tokenOut` balance at the block's first fill in that direction:
 
 A fill split in two counts for at least the whole's units and pays out at most what the whole
 does. `quoteFillable` walks the rows from `filled` with the payout it may still make, at `1e18`
-so no row rounds it, and answers the largest `W` that stays within it.
+so no row rounds it: the most a fill may be worth is the whole units that budget covers plus
+the fraction of the next one it leaves (`cap / per` units, below `2^104 - filled` whole). It
+answers the largest `amountIn` worth no more, compared exactly however large the order: one unit
+of `tokenIn` more would pay out past what the vault can send.
 
 `fills[pairKey][side]` (`side` 0 when `tokenIn < tokenOut`) packs
 `block (48) | ref (104) | filled (104)`: the block, the vault's `tokenOut` balance at its first
@@ -385,14 +389,14 @@ without a table ~450 gas and a `swap` ~480.
 |---|---|---|---|
 | `isActive` (cold) | 29,383 | **18,370** | 11,013 |
 | `quote` (cold) | 39,174 | **28,615** | 10,559 |
-| `quoteFillable` (cold) | 44,435 | **33,930** | 10,505 |
+| `quoteFillable` (cold) | 44,435 | **34,536** | 9,899 |
 | `quote` after `isActive` | 15,674 | **13,615** | 2,059 |
 | `quote` (warm) | 9,174 | **7,115** | 2,059 |
 | `swap` (warm, after `quoteFillable`) | 68,599 | **66,575** | 2,024 |
 
 Under a size table (USDC/USDT, a 3-row table, so not the same pair as the rows above): `quote`
-(cold) **35,198**, two more cold reads (the table's word and the direction's `fills`); `swap`
-(warm, after `quoteFillable`, the `fills` word already written in an earlier block) **57,371**.
+(cold) **35,253**, two more cold reads (the table's word and the direction's `fills`); `swap`
+(warm, after `quoteFillable`, the `fills` word already written in an earlier block) **57,493**.
 A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 
 ### Updater
@@ -402,15 +406,16 @@ A pair's first fill under a table writes a fresh `fills` slot, ~17k more.
 | `update`, one pair | **13,709** | 1 `SSTORE` (nonzero → nonzero) + 1 auth `SLOAD` + proxy |
 | `update`, wide `mid` | **18,784** | 2 `SSTORE`s |
 | `update`, 3-row size table | **18,936** | header `SSTORE`, the table's word rewritten unchanged, and its checks |
-| `update`, a new pair's first, wide `mid` and 18-row table | **127,529** | every slot fresh, from cold: the most an update `quote-updater` sends costs (75,343 with a 1-row table) |
+| `update`, a new pair's first, wide `mid` and 18-row table | **129,529** | every slot fresh, from cold: the most an update `quote-updater` sends costs (79,263 with 6 rows, 104,396 with 12) |
 | `updateMany`, four pairs | **30,701** | vs 4 × 13,709 = 54,836, plus 3 × 21,000 base saved |
 
 Each extra pair in a batch costs ~5.6k gas of execution (its `SSTORE`; auth is paid once) plus its
 calldata (two more words, ~1k gas), against ~34.7k plus calldata for its own transaction (21,000
 base + 13,709). A size table's word is a fresh slot (22,100) the first time an update writes it;
 `quote-updater` raises the update's gas limit by 25,000 per word, and a test of its own
-(`the_gas_limit_covers_a_fresh_pairs_update`) holds that limit above the fresh-pair figures
-plus 21,000 and the calldata. These figures are recorded, not guarded: CI regenerates the snapshot rather than
+(`the_gas_limit_covers_a_fresh_pairs_update`) holds each limit above the fresh-pair figure for
+the most rows it covers plus 21,000 and the calldata; CI fails when `forge test` measures one
+above the committed snapshot. The other figures are recorded, not guarded: CI regenerates the snapshot rather than
 failing on a change, so re-measure before quoting them.
 
 ### Updater transactions

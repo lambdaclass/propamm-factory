@@ -98,28 +98,32 @@ library SizeTable {
         }
     }
 
-    /// @notice The most a fill may be worth at mid, in whole units, after `filled` of the block's
-    /// fills, for it and every smaller fill to pay out no more than `capacity`. `ref` is the
-    /// balance the shares are of. Exact for a whole worth: one unit more pays out more.
+    /// @notice The most a fill may be worth at mid after `filled` of the block's fills, for it
+    /// and every smaller fill to pay out no more than `capacity`: `cap / per` units of tokenOut,
+    /// exactly. `ref` is the balance the shares are of.
+    /// @dev Past its whole units a fill's worth pays the next unit's row on its fraction, so the
+    /// most it may be worth is the whole units the budget covers plus what is left of the budget
+    /// over that row's rate: with `worth` the units before the row, `cap = worth * rate + budget`
+    /// and `per = rate`.
     function fillable(uint256[] memory w, uint256 delta, uint256 filled, uint256 ref, uint256 capacity)
         internal
         pure
-        returns (uint256 worth)
+        returns (uint256 cap, uint256 per)
     {
         uint256 n = w[0] >> COUNT_SHIFT;
         // What the fill may pay out, at SCALE, so no row rounds what it spends: anything short
         // of `capacity + 1`, which the payout's rounding down takes to `capacity`.
         uint256 budget = (capacity + 1) * SCALE - 1;
         uint256 pos = filled;
-        for (uint256 i = 0; i < n; i++) {
+        uint256 worth;
+        for (uint256 i = 0;; i++) {
             (uint256 end, uint256 c) = _row(w, i);
             uint256 endAt = i + 1 == n ? type(uint256).max : _boundary(end, ref);
             if (endAt > pos) {
                 uint256 rate = SCALE - delta - c * UNIT;
-                uint256 reach = budget / rate;
                 // Not `<=`: what a row's last unit leaves may still buy units in the rows after
                 // it, which charge more and so spend less of the budget each.
-                if (reach < endAt - pos) return worth + reach;
+                if (budget / rate < endAt - pos) return (worth * rate + budget, rate);
                 worth += endAt - pos;
                 budget -= (endAt - pos) * rate;
                 pos = endAt;

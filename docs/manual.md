@@ -404,16 +404,17 @@ decimals, to 104.8575%, and charges up to two, below 10000 bp, the whole fill. A
 at most 18 rows.
 
 `delta` plus the last row's charge, the most any part of a fill pays, has to stay below a whole
-unit, or the contract refuses the update: a fill in that row would get nothing. The updater
+unit, or the contract refuses the update: a fill in that row would be paid at no rate at all. The updater
 withdraws the quote first, under `delta_overflow`, as it does for a `delta` alone, and
 `--check` shows the pair's price refused.
 
 The contract counts in whole units of the token a fill pays out. A fill counts for its worth at
 the mid rounded up, a row ends at its share of the vault rounded down, and the part of a fill
 in each row pays that row's charge exactly, with the output rounded down once. So a split order
-pays no less than the whole would: each leg rounds against the taker on its own, and the legs
-come out at most a few units short of the whole. `quoteFillable` answers the largest fill that
-pays out no more than the vault can send, on the same units.
+is paid no more than the whole would be: each leg's count rounds up and its output down, both
+against the taker, so n legs can come out up to about n units short of the whole, and a fill
+worth less than a unit can come out at nothing. `quoteFillable` answers the largest fill, to a
+unit of the token paid in, that pays out no more than the vault can send.
 
 The percentage is of what the fill is worth at the mid, over the vault's balance of the token
 it pays out. That makes one table mean the same on every pair, and it makes the charge follow

@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use ethrex_common::{H256, U256, types::TxType};
 use ethrex_l2_sdk::{build_generic_tx, send_generic_transaction, wait_for_transaction_receipt};
 use ethrex_rpc::{
-    clients::eth::{EthClient, Overrides},
+    clients::eth::EthClient,
     types::block_identifier::{BlockIdentifier, BlockTag},
 };
 use eyre::{Result, WrapErr, ensure, eyre};
@@ -157,14 +157,12 @@ pub(crate) async fn push_update(
         params.target,
         signer.address(),
         calldata.into(),
-        Overrides {
-            gas_limit: Some(update::update_gas_limit(params.size_table.as_deref())),
-            nonce: Some(nonce),
-            max_fee_per_gas: Some(next_block_max_fee(parent_base_fee, priority_fee)),
-            max_priority_fee_per_gas: Some(priority_fee),
-            chain_id: Some(params.chain_id),
-            ..Default::default()
-        },
+        update::update_overrides(
+            &params,
+            nonce,
+            next_block_max_fee(parent_base_fee, priority_fee),
+            priority_fee,
+        ),
     )
     .await?;
     // Named rather than left to the pair label: this is the wrap that carries "insufficient
