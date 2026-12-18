@@ -22,6 +22,7 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
         ),
         subscribe: Vec::new(),
         keepalive: Keepalive::Ping,
+        snapshot: None,
     }
 }
 
@@ -75,6 +76,7 @@ mod tests {
             url,
             subscribe,
             keepalive,
+            ..
         } = connection("wss://stream.binance.com:9443/ws/", "ETHUSDC")
         else {
             panic!("streams")

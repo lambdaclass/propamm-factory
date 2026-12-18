@@ -157,6 +157,18 @@ impl VenueId {
         }
     }
 
+    /// Reads the body of a [`Connection::Stream`]'s `snapshot`: the book as it stands,
+    /// which the stream itself says only once the book next changes. Carries no time: the
+    /// book it describes may have stood for minutes, so the price is aged by when it was
+    /// fetched, as a polled one is. Only for the venues whose connection names a snapshot.
+    pub fn parse_snapshot(self, text: &str) -> Result<Quote> {
+        match self {
+            VenueId::Kucoin => kucoin::parse_snapshot(text),
+            VenueId::Gate => gate::parse_snapshot(text),
+            _ => Err(eyre!("{self} has no snapshot to read")),
+        }
+    }
+
     /// The market this venue would list for a pair whose tokens read `base`/`quote` on
     /// chain, for the startup cross-check against what the config declares.
     pub fn expected_symbol(self, base: &str, quote: &str) -> String {
@@ -276,11 +288,16 @@ pub enum Connection {
     /// after connecting, in order: none for a venue that names the market in the URL, more
     /// than one for a venue that takes one channel per subscription. `keepalive` is the ping
     /// sent on a fixed cadence for as long as the socket is open, whether or not frames are
-    /// arriving (see `feed::PING_INTERVAL`).
+    /// arriving (see `feed::PING_INTERVAL`). `snapshot` is an HTTP resource answering the
+    /// market's best bid and ask as they stand, fetched once per connection, for a venue
+    /// whose stream sends a frame when the book changes and nothing on subscribe: without
+    /// it a book that is sitting still has no first price until it moves (see
+    /// [`VenueId::parse_snapshot`]).
     Stream {
         url: String,
         subscribe: Vec<String>,
         keepalive: Keepalive,
+        snapshot: Option<String>,
     },
     /// An HTTP resource fetched every `every`, for venues that have no stream. Each fetch
     /// that parses is a sample stamped at the fetch, or at the body's own time when it
