@@ -314,7 +314,7 @@ tests:
               result: foreign
             exp_annotations:
               summary: "WBTC/USDC: another key wrote this lane"
-              description: "The updater read this lane back after a block and found a price stamped for that block that it did not sign, in a block where this pair's own key landed nothing. Another updater key of the same PropAMM wrote the lane: the registry authorizes a key for every lane of its target, not for one pair. A fill at that price came out of this pair's vault. The updater's log names the block. Read the lane there, find the key in the registry's UpdaterAdded log for the target, revoke it with removeUpdater, and check the vault's balances."
+              description: "The updater read this lane back after a block and found a quote for that block that it did not sign, in a block where this pair's own key landed nothing or in a shape it never signs. Another updater key of the same PropAMM wrote the lane: the PropAMM authorizes a key for every one of its pairs, not for one. A fill at that price came out of this pair's vault. The updater's log names the block. Read the pair's latestQuote there, find the key among the PropAMM's UpdaterAuthorized logs, revoke it with removeUpdater, and check the vault's balances."
       # Thirty minutes on, the one occurrence has left the window.
       - eval_time: 40m
         alertname: PusherForeignLaneWrite

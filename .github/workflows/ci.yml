@@ -48,6 +48,7 @@ jobs:
         with:
           submodules: recursive
       - uses: foundry-rs/foundry-toolchain@v1
+      - run: python3 contracts/test/mutation/test_run_mutants.py
       - run: python3 contracts/test/mutation/run_mutants.py
 
   quote-updater:

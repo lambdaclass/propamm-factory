@@ -883,6 +883,9 @@ async fn install(
             .map_err(|_| eyre!("secret {name} does not decrypt to text"))?;
         secrets.insert(name.clone(), text.trim_end_matches(['\n', '\r']).to_owned());
     }
+    // The secrets stand in for the environment here, so a variable an earlier release read
+    // is refused among them as it is there (see `pusher::run_inner`).
+    crate::cli::refuse_removed_vars(|name| secrets.get(name).map(std::ffi::OsString::from))?;
     let seal_key = seal::parse_key(secrets.get(SEAL_KEY_SECRET).ok_or_else(|| {
         eyre!("no {SEAL_KEY_SECRET} among the secrets; the config cannot be opened")
     })?)
@@ -1437,9 +1440,9 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
 
     /// A boot the run cannot take is answered `failed`, saying why, and writes nothing: no
     /// sealing key among the secrets; a config that does not open under the key it was
-    /// handed (changed, or never sealed); and a boot message this build cannot parse (a
-    /// field it does not know, from a newer helper), which would otherwise end the run with
-    /// nothing but a closed link for the host to go on.
+    /// handed (changed, or never sealed); a boot message this build cannot parse (a field it
+    /// does not know, from a newer helper), which would otherwise end the run with nothing
+    /// but a closed link for the host to go on; and a secret this release no longer reads.
     #[tokio::test]
     async fn a_boot_the_run_cannot_take_fails_says_why_and_writes_nothing() {
         let seal_key_hex = "0404040404040404040404040404040404040404040404040404040404040404";
@@ -1448,6 +1451,7 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
             b"[settings]\nrequote_ms = 40\n",
         )
         .unwrap();
+        let sealed = tampered.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         let boot = |secrets: &[(&str, &[u8])], config: &[u8]| {
@@ -1479,6 +1483,28 @@ google = { client_id = "id.apps.googleusercontent.com", allowed_domains = ["exam
             (
                 serde_json::to_vec(&unknown_field).unwrap(),
                 "unknown field `nonce`",
+            ),
+            // A variable an earlier release read, handed over as a secret: refused as it is
+            // when left in the environment.
+            (
+                boot(
+                    &[
+                        (SEAL_KEY_SECRET, seal_key_hex.as_bytes()),
+                        ("REGISTRY", b"0xda7a"),
+                    ],
+                    &sealed,
+                ),
+                "REGISTRY is still set",
+            ),
+            (
+                boot(
+                    &[
+                        (SEAL_KEY_SECRET, seal_key_hex.as_bytes()),
+                        ("TITAN_API_KEY", b"key"),
+                    ],
+                    &sealed,
+                ),
+                "TITAN_API_KEY",
             ),
         ];
         for (body, why) in cases {

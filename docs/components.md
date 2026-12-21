@@ -5,23 +5,21 @@
 `PropAMMFactory` creates PropAMM instances. One call does it:
 
 ```solidity
-createPropAMM(owner, oracle, updaters, pairs)
+createPropAMM(owner, updaters, pairs)
 ```
 
-`owner` manages the instance afterwards, `oracle` is the priority update registry it reads
-prices from, `updaters` are the addresses allowed to publish prices, and `pairs` is a list of
-`(token0, token1, vault)`: the two tokens and the wallet that holds the inventory for that
-pair. Each pair can have its own vault.
+`owner` manages the instance afterwards, `updaters` are the addresses allowed to publish quotes,
+for every pair, and `pairs` is a list of `(token0, token1, vault)`: the two tokens and the wallet
+that holds the inventory for that pair. Each pair can have its own vault. `computeAddress(creator, owner, updaters, pairs)` predicts the instance's address; the CREATE2 salt commits to the creator, the updaters and every pair's vault, so two creations that differ only in a vault land at different addresses.
 
 The factory has an owner of its own, set when it is deployed, whose one power is
 `disableCreation`: it stops `createPropAMM` for good and emits `CreationDisabled`. Nothing turns
 creation back on. Instances already created keep working, and the factory's owner has no say
 over them.
 
-`PropAMM` is the instance. The owner can add and remove pairs (`addPair`, `setPairVault`),
-add and remove updaters (`addUpdater`, `removeUpdater`, and `removeUpdaterFrom` for a registry
-the instance has moved away from), point it at another registry (`setOracle`) and pause it. Traders call `swap`;
-anyone can call `quote` and `isActive` to see what a trade would get.
+`PropAMM` is the instance. The owner can add and remove pairs (`addPair`, `setPairVault`,
+`removePair`), add and remove updaters (`addUpdater`, `removeUpdater`) and pause it. Traders call `swap`; anyone can call `quote` and `isActive` to see what a trade
+would get.
 
 The owner can also add pausers (`addPauser`, `removePauser`): accounts that can `pause`, and
 do nothing else. They are meant for an owner that is slow to act, such as a multisig, so any one
@@ -29,14 +27,74 @@ of several keys can stop quotes and swaps at once. Only the owner can `unpause`.
 answers for one account; there is no on-chain list, so the instance's `PauserAdded` and
 `PauserRemoved` logs are the record of who holds the role.
 
-A price is good for one block. The instance asks the registry for the update stamped with the
-current block's timestamp and checks the stamp on the answer, so a registry that keeps no such
-window and hands back an older update is refused rather than priced from. The check is only as
-good as the stamp: a registry that misreports its timestamps is believed, as the registry is for
-the price itself. One block means one timestamp: on a chain whose blocks can share a timestamp
-an update is good for all of them, and before deploying on one the updater should publish the
-block number in an extra slot for the instance to require. The registry keeps timestamps in 32
-bits, which run out on 7 February 2106; this implementation is not meant to quote past that date.
+### Quotes
+
+Every instance stores its own quotes (`IPropAMMOracle`). This is how a PropAMM takes prices, not
+an optional extension, so nothing advertises or detects it. An updater sends
+`update(pairKey, header, maxTs, ext, meta)`, or `updateMany(pairKeys, headers, maxTs, ext, meta)`
+for several pairs in one transaction; any updater may quote any pair. The header
+packs the whole quote into one word:
+
+```
+bit 255        208 207   200 199   192 191     128 127          0
+    | blockNumber | version | flags |   delta   |      mid      |
+```
+
+`delta` and `mid` are at 1e18, so an inline `mid` covers prices up to ~3.4e20 whole `token1` per
+`token0`. `version` is 1. The only flag is `0x01`, a `mid` too wide for 128
+bits, which then travels as the quote's one `ext` word; a later feature takes the next flag bit
+and appends its words to `ext` in bit order, and an implementation rejects any bit it does not
+know. `meta` is the updater's own data (a quote id) and is not stored. A quote lands only from an updater, only in the block its
+header names, and only while `block.timestamp <= maxTs`: the block number keeps it from pricing in
+a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
+missed slot. Everything a quote is priced on is checked before it is stored (the version, no
+unknown flag, a `delta` below one, a nonzero `mid`, exactly the `ext` its flags call for), so a
+stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
+vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
+Two things are not caught on write and revert every trade while `isActive` answers true: a wide
+`mid` so large that scaling it by `token1`'s decimals overflows (`update` makes no external call,
+so it cannot read them), and a token whose `decimals()` stopped answering after it was listed.
+`updateMany` checks every quote the same way, and the caller once; one bad quote reverts the whole
+batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
+`latestQuote` still returns it until `addPair` lists the pair, which clears it.
+
+A quote is good for the block it names. Each update carries a pair's full state for that block,
+never a change from the last one: in builder mode an update lands only if someone trades in its
+block, so the one before may never have landed. `latestQuote(pairKey)` answers the last quote
+stored, fresh or not, for the updater to check what landed.
+
+Rotating an updater's key needs no gap: `addUpdater` the new key, switch the updater to it,
+`removeUpdater` the old one. Revoking a key stops its next update, not the quotes it already landed in the block; `pause` stops those from pricing within the block. `isUpdater` answers for one address; the `UpdaterAuthorized` and
+`UpdaterRevoked` events are the full list. Listing a pair clears any quote stored for it, so a
+pair listed in a block, for the first time or again, prices only from a quote that lands after.
+
+An instance created by an earlier implementation, which read prices from an external registry,
+stops reading it once upgraded to this one: its pairs quote only once their own quotes land. Revoke
+its keys on the registry (`removeUpdater`, on the earlier implementation) in the same owner batch as
+the upgrade, then `addUpdater` on the new one: the two functions keep their names and selectors
+across the upgrade, so which one a call reaches depends on its place in the batch. The steps are
+in [production.md](production.md#migrating-a-propamm-off-the-registry).
+
+The storage layout, with the quote state appended after the slots earlier proxies already use:
+
+```solidity
+TokenPair[] public tokenPairs;                              // slot 0
+mapping(uint256 pairKey => address) public pairVaults;      // slot 1
+address private __DEPRECATED_oracle;                        // slot 2, never read
+mapping(address account => bool) public isPauser;           // slot 3
+mapping(address account => bool) public isUpdater;          // slot 4
+mapping(uint256 pairKey => PairQuote) internal pairQuotes;  // slot 5
+
+struct PairQuote {
+    uint256 header;                          // base + 0
+    uint256[4] inlineExt;                    // base + 1..4, the first four ext words
+    mapping(uint256 => uint256) overflowExt; // ext words past the fourth
+}
+```
+
+Slots 0 to 3 keep their positions so earlier proxies upgrade in place; slot 2 still holds an upgraded proxy's registry address. `isUpdater` must never take slot 3: both are `mapping(address => bool)`, so every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays` pins every slot, and state added later goes after slot 5. `inlineExt` is a fixed array with no length slot, since the flags say how many `ext` words a quote has; a quote with no flags never touches it. Words a feature stops sending are left in place: they are never read without the flag that wrote them, and keeping them nonzero makes turning the feature back on cheaper (5,000 gas instead of 22,100).
+
+`maxTs` is a `uint64` compared with the full `block.timestamp`, so nothing in the write path wraps in 2106. With no quote for this block, `quote` and `swap` revert `StaleQuote`, naming the block the last quote was for. Since any updater may quote any pair, a leaked updater key can misprice every pair of the instance until `removeUpdater`, or `pause` within the block.
 
 `swap` reverts rather than settle a trade that moves nothing or loses its output: an `amountIn`
 of zero, an input worth less than one wei of the output token, and a `recipient` that is the zero
@@ -46,21 +104,17 @@ hop's input. `swap` cannot be re-entered from a token's transfer; one swap after
 same transaction is fine.
 
 `isActive` answers true when `quote` has what it needs to price the pair: the instance is not
-paused, the pair is listed, the registry holds this block's update for it with a `delta` below
-one and a `mid` that is not zero, and the vault holds some of the output token. It never reverts
-and is not told a size, so a quote for a real amount can still fail on the vault's balance, and a
-swap on its allowance.
+paused, the pair is listed, it has a quote for this block, and the vault holds some of the output
+token. Freshness compares the header's block number and version together, so an unwritten header
+(all zero) is never fresh, not even at block 0. It never reverts and is not told a size, so a quote for a real amount can still fail on
+the vault's balance, and a swap on its allowance.
 
-An instance logs the configuration it starts with: `initialize` emits `OracleChanged`, an
-`UpdaterAuthorized` per updater and a `PairAdded` per pair, the events later changes emit. The
-exception is an instance created by an earlier implementation and upgraded to this one, which
-never logged its oracle or its first updaters; for it the registry's own log is the record.
-`setOracle` moves no updaters, which is why each updater event names the registry it was made
-on. The factory's `PropAMMCreated` names the instance, its creator, its owner, the oracle and the
-updaters. `setPairVault` to the vault a pair already has reverts, and so do `setOracle` to
-the registry the instance already reads, `addPauser` of a pauser it already has and
-`removePauser` of an account that is not one, like `removePair` of a pair that is not listed: no
-event reports a change that did not happen.
+An instance logs the configuration it starts with: `initialize` emits an `UpdaterAuthorized` per
+updater and a `PairAdded` per pair, the events later changes emit. `update` logs nothing. The
+factory's `PropAMMCreated` names the instance, its creator and its owner. `setPairVault` to the
+vault a pair already has reverts, like `removePair` of a pair that is not listed, `addUpdater`
+of an address that already is one, `addPauser` of a pauser the instance already has and
+`removePauser` of an account that is not one: no event reports a change that did not happen.
 
 Instances also implement `IPropAMMFillable`, advertised through ERC-165, which
 `PropAMMRouter`'s split routing (`swapSplitV1`) prices a venue with in one call:

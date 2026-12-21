@@ -80,7 +80,6 @@ wait_for "the mock Ondo API" api_up
 
 echo "== contracts"
 cd "$ROOT/contracts"
-REGISTRY=$(deploy test/mocks/MockOndoStack.sol:MockSmokeRegistry)
 # Ondo's stack, one contract per role: the pause manager, the lists and the compliance that
 # keeps them under Ondo's id, the view the token names, and the multiplier oracle.
 STACK=$(deploy test/mocks/MockOndoStack.sol:MockOndoStack)
@@ -97,15 +96,15 @@ send "$AAPLON" 'setStack(address,address)' "$PAUSE_MANAGER" "$COMPLIANCE_VIEW" -
 send "$USDC" 'setMeta(string,string,uint8)' "USD Coin" USDC 6 --private-key "$DEPLOYER_KEY"
 send "$ORACLE" 'setMultiplier(address,uint128,uint256)' "$AAPLON" "$SVALUE" 0 --private-key "$DEPLOYER_KEY"
 IMPL=$(deploy src/PropAMM.sol:PropAMM)
-INIT=$(cast calldata 'initialize(address,address[],address,(address,address,address)[])' \
-  "$DEPLOYER" "[$UPDATER]" "$REGISTRY" "[($AAPLON,$USDC,$VAULT)]")
+INIT=$(cast calldata 'initialize(address,address[],(address,address,address)[])' \
+  "$DEPLOYER" "[$UPDATER]" "[($AAPLON,$USDC,$VAULT)]")
 PROPAMM=$(deploy lib/openzeppelin-contracts-upgradeable/lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
   --constructor-args "$IMPL" "$INIT")
 send "$AAPLON" 'mint(address,uint256)' "$VAULT" 1000000000000000000000 --private-key "$DEPLOYER_KEY"
 send "$USDC" 'mint(address,uint256)' "$VAULT" 250000000000 --private-key "$DEPLOYER_KEY"
 send "$AAPLON" 'approve(address,uint256)' "$PROPAMM" "$(cast max-uint)" --private-key "$VAULT_KEY"
 send "$USDC" 'approve(address,uint256)' "$PROPAMM" "$(cast max-uint)" --private-key "$VAULT_KEY"
-echo "PropAMM $PROPAMM, registry $REGISTRY"
+echo "PropAMM $PROPAMM"
 
 # The example config, pointed at this chain and the mock API. Builder mode keeps the guards;
 # node mode refuses guards and builders, so everything from the first guard on is cut.
@@ -145,7 +144,7 @@ assert "[[pairs]]" in text and (mode == "node" or ondo in text), f"the {name} co
 open(dst, "w").write(text)
 PY
 }
-run() { UPDATER_KEY_AAPLON_USDC=$UPDATER_KEY "$BIN" --registry "$REGISTRY" "$@"; }
+run() { UPDATER_KEY_AAPLON_USDC=$UPDATER_KEY "$BIN" "$@"; }
 
 echo "== 1. --check passes on the full config"
 write_config builder

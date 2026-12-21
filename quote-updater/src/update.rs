@@ -1,5 +1,5 @@
-//! Builds, stamps and signs the updateState call both send paths (a direct RPC push and a
-//! builder maker quote) publish, so the two only differ in how they get the signed bytes
+//! Builds, stamps and signs the `PropAMM.update` call both send paths (a direct RPC push and
+//! a builder maker quote) publish, so the two only differ in how they get the signed bytes
 //! to the chain.
 
 use std::{
@@ -16,7 +16,7 @@ use ethrex_l2_rpc::signer::{Signable, Signer};
 use ethrex_l2_sdk::{build_generic_tx, calldata::encode_calldata};
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::clients::eth::{EthClient, Overrides};
-use eyre::{Result, WrapErr, ensure, eyre};
+use eyre::{Result, ensure, eyre};
 
 use crate::{
     config::MidBand,
@@ -24,13 +24,31 @@ use crate::{
     head::Head,
     pricing::{Diagnostics, Market, PairShape, Pricer, Refusal, TickCtx},
 };
-const UPDATE_STATE_SIG: &str = "updateState(address,uint256,uint32,uint256[])";
+const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
+
+/// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
+/// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
+/// `UPDATE_VERSION`, `FLAG_WIDE_MID` and `SPREAD_SCALE` in `contracts/src/PropAMM.sol`; the
+/// test vectors shared with `PropAMMOracle.t.sol` pin both sides to the same bytes.
+pub const UPDATE_VERSION: u8 = 1;
+pub const FLAG_WIDE_MID: u8 = 0x01;
+pub(crate) const BLOCK_SHIFT: usize = 208;
+const VERSION_SHIFT: usize = 200;
+const FLAGS_SHIFT: usize = 192;
+const DELTA_SHIFT: usize = 128;
+const BLOCK_BITS: u32 = 48;
+const DELTA_BITS: usize = 64;
+
+/// `meta`, which the contract ignores: `version || flags || payload`, flag `0x01` an 8-byte
+/// big-endian quote id.
+const META_VERSION: u8 = 1;
+const META_QUOTE_ID: u8 = 0x01;
 
 /// Updates are stamped one mainnet block time ahead of the latest block.
 pub const BLOCK_TIME_SECS: u64 = 12;
 
-/// Explicit gas limit: estimation simulates against the parent block, whose timestamp
-/// is behind the update's, so the registry's freshness check would make estimation revert.
+/// Explicit gas limit: estimation simulates against the parent block, whose number is behind
+/// the one the update's header names, so `update` would revert `WrongBlock` under estimation.
 pub const UPDATE_GAS_LIMIT: u64 = 120_000;
 
 /// How long past an update's timestamp its slot may stay empty before it is given up on.
@@ -38,9 +56,9 @@ pub const UPDATE_GAS_LIMIT: u64 = 120_000;
 /// The block for a slot is proposed at the slot's own timestamp and reaches an RPC
 /// within a second or two; one that has not shown up by the attestation deadline (four
 /// seconds in) is one the network is already voting against. Past this, the next block
-/// will carry the *following* slot's timestamp, and the registry accepts an update only
-/// in a block stamped exactly as the update is — so a quote left standing for the missed
-/// slot can never land, and must be re-stamped for the slot still ahead. Read off the
+/// will carry the *following* slot's timestamp, past the quote's `maxTs` — so a quote left
+/// standing for the missed slot can never land, and must be re-signed with the slot still
+/// ahead as its `maxTs`. Read off the
 /// wall clock, like node mode's own next-block check; a clock stepped far ahead would
 /// re-stamp too early, which is why the slack is not smaller.
 pub const MISSED_SLOT_SLACK: Duration = Duration::from_secs(4);
@@ -51,38 +69,45 @@ pub const MISSED_SLOT_SLACK: Duration = Duration::from_secs(4);
 /// that is actually gone ages past this.
 pub const MAX_PRICE_AGE: Duration = Duration::from_secs(30);
 
-/// Where each update is published: the registry it is sent to, and the target, lane and
-/// chain it is published for. Replaces threading `&Args` into the signing path, which only
-/// ever read these four fields off it.
+/// Where each update is published: the PropAMM it is sent to, which stores it, and the lane
+/// and chain it is published for. Replaces threading `&Args` into the signing path, which
+/// only ever read these fields off it.
 pub struct UpdateParams {
-    pub registry: Address,
     pub target: Address,
     pub lane: U256,
     pub chain_id: u64,
 }
 
-/// What each update derives from the latest (parent) block: the timestamp it is stamped
-/// with, one block time ahead, and the parent's base fee its max fee is priced from.
-#[derive(Clone, Copy)]
+/// What each update derives from the latest (parent) block: the block its header names (the
+/// parent's successor), the `maxTs` it carries (one block time ahead of the parent), and the
+/// parent's base fee its max fee is priced from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateStamp {
-    pub ts: u32,
+    pub block: u64,
+    pub ts: u64,
     pub parent_base_fee: u64,
 }
 
 impl UpdateStamp {
     pub fn from_parent(parent: &BlockHeader) -> Result<Self> {
-        Self::derive(parent.timestamp, parent.base_fee_per_gas)
+        Self::derive(parent.number, parent.timestamp, parent.base_fee_per_gas)
     }
 
     /// The same, from the head watcher's view of the latest block.
     pub fn from_head(head: &Head) -> Result<Self> {
-        Self::derive(head.timestamp, head.base_fee_per_gas)
+        Self::derive(head.number, head.timestamp, head.base_fee_per_gas)
     }
 
-    fn derive(timestamp: u64, base_fee_per_gas: Option<u64>) -> Result<Self> {
+    fn derive(number: u64, timestamp: u64, base_fee_per_gas: Option<u64>) -> Result<Self> {
+        let block = number
+            .checked_add(1)
+            .filter(|block| block >> BLOCK_BITS == 0)
+            .ok_or_else(|| eyre!("block {number}'s successor does not fit the header's 48 bits"))?;
         Ok(UpdateStamp {
-            ts: u32::try_from(timestamp + BLOCK_TIME_SECS)
-                .wrap_err("block timestamp overflows u32")?,
+            block,
+            ts: timestamp
+                .checked_add(BLOCK_TIME_SECS)
+                .ok_or_else(|| eyre!("block timestamp {timestamp} overflows u64"))?,
             parent_base_fee: base_fee_per_gas
                 .ok_or_else(|| eyre!("latest block has no base fee; pre-London chain?"))?,
         })
@@ -91,7 +116,7 @@ impl UpdateStamp {
     /// The wall-clock second from which the slot this stamp is for counts as missed:
     /// its timestamp plus [`MISSED_SLOT_SLACK`].
     pub fn missed_at(&self) -> u64 {
-        u64::from(self.ts) + MISSED_SLOT_SLACK.as_secs()
+        self.ts.saturating_add(MISSED_SLOT_SLACK.as_secs())
     }
 
     /// The stamp for the same target block once the wall clock says its slot was missed:
@@ -105,8 +130,10 @@ impl UpdateStamp {
     pub fn after_missed_slots(&self, now_secs: u64) -> Result<Self> {
         let mut next = *self;
         while now_secs >= next.missed_at() {
-            next.ts = u32::try_from(u64::from(next.ts) + BLOCK_TIME_SECS)
-                .wrap_err("block timestamp overflows u32")?;
+            next.ts = next
+                .ts
+                .checked_add(BLOCK_TIME_SECS)
+                .ok_or_else(|| eyre!("block timestamp {} overflows u64", next.ts))?;
         }
         Ok(next)
     }
@@ -122,20 +149,92 @@ pub fn wall_clock_secs() -> u64 {
 /// 12.5% over the parent's, so 2x always covers it, and EIP-1559 refunds the unused
 /// headroom (only base fee + tip is paid), so the margin costs nothing. The SDK default
 /// (eth_gasPrice = parent base fee + a tip estimate) leaves only the tip as headroom: a
-/// rising base fee strands the update in the pool, and late inclusion fails the
-/// registry's exact-timestamp match.
+/// rising base fee strands the update in the pool, and late inclusion fails the header's
+/// block number or its `maxTs`.
 pub fn next_block_max_fee(parent_base_fee: u64, priority_fee: u64) -> u64 {
     parent_base_fee
         .saturating_mul(2)
         .saturating_add(priority_fee)
 }
 
-pub fn ensure_fits_216_bits(delta: U256) -> Result<()> {
+pub fn ensure_fits_header(delta: U256) -> Result<()> {
     ensure!(
-        delta >> 216 == U256::zero(),
-        "delta {delta} does not fit in 216 bits: slot 0 shares its storage word with the timestamp and slot count"
+        delta >> DELTA_BITS == U256::zero(),
+        "delta {delta} does not fit the quote header's 64 bits"
     );
     Ok(())
+}
+
+/// One quote as `PropAMM.update` takes it: the header word, and the `ext` words its flags call
+/// for (the full `mid` under `FLAG_WIDE_MID`, else none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedQuote {
+    pub header: U256,
+    pub ext: Vec<U256>,
+}
+
+/// The quote for `block` at `delta` and `mid`. Refuses what `PropAMM._store` would revert on
+/// (a block past 48 bits, a `delta` not below one whole unit, a zero `mid`), so a quote that
+/// cannot land is never signed.
+pub fn encode_quote(block: u64, delta: U256, mid: U256) -> Result<EncodedQuote> {
+    ensure!(
+        block >> BLOCK_BITS == 0,
+        "block {block} does not fit the header's 48 bits"
+    );
+    ensure!(
+        delta < crate::config::spread_scale(crate::PRICE_DECIMALS),
+        "delta {delta} is not below one whole unit, which PropAMM refuses"
+    );
+    ensure!(!mid.is_zero(), "mid is zero, which PropAMM refuses");
+    let wide = mid > U256::from(u128::MAX);
+    let flags = if wide { FLAG_WIDE_MID } else { 0 };
+    let header = (U256::from(block) << BLOCK_SHIFT)
+        | (U256::from(UPDATE_VERSION) << VERSION_SHIFT)
+        | (U256::from(flags) << FLAGS_SHIFT)
+        | (delta << DELTA_SHIFT)
+        | if wide { U256::zero() } else { mid };
+    Ok(EncodedQuote {
+        header,
+        ext: if wide { vec![mid] } else { Vec::new() },
+    })
+}
+
+/// A stored quote read back (`latestQuote`), as `(block, delta, mid)`; `None` for anything
+/// `encode_quote` would not have produced: another version, a flag it does not set, an inline
+/// `mid` beside `FLAG_WIDE_MID`, `FLAG_WIDE_MID` on a mid that fits inline, a spread of a
+/// whole unit, or `ext` other than its flags call for.
+pub fn decode_quote(header: U256, ext: &[U256]) -> Option<(u64, U256, U256)> {
+    let block = (header >> BLOCK_SHIFT).low_u64();
+    let version = (header >> VERSION_SHIFT).low_u64() & 0xff;
+    let flags = (header >> FLAGS_SHIFT).low_u64() & 0xff;
+    let delta = (header >> DELTA_SHIFT) & U256::from(u64::MAX);
+    let inline = header & U256::from(u128::MAX);
+    if version != u64::from(UPDATE_VERSION)
+        || delta >= crate::config::spread_scale(crate::PRICE_DECIMALS)
+    {
+        return None;
+    }
+    let mid = match (flags, ext) {
+        (0, []) if !inline.is_zero() => inline,
+        (f, [mid])
+            if f == u64::from(FLAG_WIDE_MID)
+                && inline.is_zero()
+                && *mid > U256::from(u128::MAX) =>
+        {
+            *mid
+        }
+        _ => return None,
+    };
+    Some((block, delta, mid))
+}
+
+/// `meta` for an update: empty, or the quote id under `META_QUOTE_ID`.
+pub fn quote_meta(quote_id: Option<u64>) -> Vec<u8> {
+    quote_id.map_or_else(Vec::new, |id| {
+        let mut meta = vec![META_VERSION, META_QUOTE_ID];
+        meta.extend_from_slice(&id.to_be_bytes());
+        meta
+    })
 }
 
 /// Why no price can be published this tick. A closed set, because it is a metric label:
@@ -773,30 +872,30 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
     }
 }
 
-/// updateState(target, lane, ts, slots) calldata, shared by both send paths. The slots are
-/// `[delta, mid]`, plus `quote_id` as a third when one is given; the contract reads the
-/// first two and ignores the rest.
+/// `update(lane, header, maxTs, ext, meta)` calldata, shared by both send paths: the quote
+/// for the stamp's block, good up to its timestamp, with the quote id (when one is given) in
+/// `meta`, which the contract does not store.
 pub fn update_calldata(
     params: &UpdateParams,
-    ts: u32,
+    stamp: &UpdateStamp,
     delta: U256,
     mid: U256,
-    quote_id: Option<U256>,
+    quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let mut slots = vec![Value::Uint(delta), Value::Uint(mid)];
-    slots.extend(quote_id.map(Value::Uint));
+    let quote = encode_quote(stamp.block, delta, mid)?;
     Ok(encode_calldata(
-        UPDATE_STATE_SIG,
+        UPDATE_SIG,
         &[
-            Value::Address(params.target),
             Value::Uint(params.lane),
-            Value::Uint(ts.into()),
-            Value::Array(slots),
+            Value::Uint(quote.header),
+            Value::Uint(stamp.ts.into()),
+            Value::Array(quote.ext.into_iter().map(Value::Uint).collect()),
+            Value::Bytes(quote_meta(quote_id).into()),
         ],
     )?)
 }
 
-/// Builds and signs one updateState transaction without sending it, returning the raw
+/// Builds and signs one update transaction without sending it, returning the raw
 /// type-prefixed RLP bytes a builder (or eth_sendRawTransaction) expects. The priority fee
 /// is zero: quote updates submitted through a builder's maker endpoint do not pay priority
 /// fees. The max fee is priced off the target block's parent (see next_block_max_fee),
@@ -819,9 +918,9 @@ pub async fn sign_update_tx(
     let tx = build_generic_tx(
         client,
         TxType::EIP1559,
-        params.registry,
+        params.target,
         signer.address(),
-        update_calldata(params, stamp.ts, delta, mid, quote_id.map(U256::from))?.into(),
+        update_calldata(params, &stamp, delta, mid, quote_id)?.into(),
         Overrides {
             gas_limit: Some(UPDATE_GAS_LIMIT),
             max_fee_per_gas: Some(next_block_max_fee(stamp.parent_base_fee, 0)),
@@ -841,38 +940,57 @@ pub async fn sign_update_tx(
     Ok(raw)
 }
 
-/// The timestamp a signed update carries, read back out of its raw bytes: what a builder
-/// would see. Test-only, for asserting on what was actually quoted.
+/// What a signed update carries, read back out of its raw bytes: what a builder would see.
+/// Test-only, for asserting on what was actually quoted.
 #[cfg(test)]
-pub(crate) fn stamped_ts(raw_tx: &[u8]) -> u32 {
-    use ethrex_l2_sdk::calldata::decode_calldata;
-    use ethrex_rlp::decode::RLPDecode;
-    let tx = EIP1559Transaction::decode(&raw_tx[1..]).expect("a type-prefixed EIP-1559 tx");
-    let values = decode_calldata(UPDATE_STATE_SIG, tx.data).expect("updateState calldata");
-    let Value::Uint(ts) = values[2] else {
-        panic!("the third argument of updateState is the timestamp");
-    };
-    ts.as_u32()
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stamped {
+    pub to: Address,
+    pub lane: U256,
+    pub block: u64,
+    pub max_ts: u64,
+    pub delta: U256,
+    pub mid: U256,
+    pub meta: Vec<u8>,
 }
 
-/// The slots a signed update carries, read back out of its raw bytes. Test-only, like
-/// `stamped_ts`.
 #[cfg(test)]
-pub(crate) fn stamped_slots(raw_tx: &[u8]) -> Vec<U256> {
+pub(crate) fn stamped(raw_tx: &[u8]) -> Stamped {
+    use ethrex_common::types::TxKind;
     use ethrex_l2_sdk::calldata::decode_calldata;
     use ethrex_rlp::decode::RLPDecode;
     let tx = EIP1559Transaction::decode(&raw_tx[1..]).expect("a type-prefixed EIP-1559 tx");
-    let values = decode_calldata(UPDATE_STATE_SIG, tx.data).expect("updateState calldata");
-    let Value::Array(slots) = &values[3] else {
-        panic!("the fourth argument of updateState is the slots");
+    let TxKind::Call(to) = tx.to else {
+        panic!("an update is a call");
     };
-    slots
+    let values = decode_calldata(UPDATE_SIG, tx.data).expect("update calldata");
+    let [
+        Value::Uint(lane),
+        Value::Uint(header),
+        Value::Uint(max_ts),
+        Value::Array(ext),
+        Value::Bytes(meta),
+    ] = values.as_slice()
+    else {
+        panic!("not update(uint256,uint256,uint64,uint256[],bytes): {values:?}");
+    };
+    let ext: Vec<U256> = ext
         .iter()
-        .map(|slot| match slot {
+        .map(|word| match word {
             Value::Uint(v) => *v,
-            other => panic!("a slot is a uint, not {other:?}"),
+            other => panic!("an ext word is a uint, not {other:?}"),
         })
-        .collect()
+        .collect();
+    let (block, delta, mid) = decode_quote(*header, &ext).expect("a quote this updater signs");
+    Stamped {
+        to,
+        lane: *lane,
+        block,
+        max_ts: max_ts.as_u64(),
+        delta,
+        mid,
+        meta: meta.to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -1171,135 +1289,240 @@ mod tests {
 
     fn params() -> UpdateParams {
         UpdateParams {
-            registry: Address::from_slice(&[0x11; 20]),
             target: Address::from_slice(&[0x22; 20]),
             lane: U256::from(7u64),
             chain_id: 1,
         }
     }
 
-    /// The calldata carries target, lane, timestamp and both slots, in that order, and
-    /// reads back through the same ABI the registry uses.
+    fn stamp() -> UpdateStamp {
+        UpdateStamp {
+            block: 24_000_000,
+            ts: 1_755_000_012,
+            parent_base_fee: 7,
+        }
+    }
+
+    fn hex(text: &str) -> U256 {
+        U256::from_str_radix(text.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// The base vector `PropAMMOracle.t.sol` stores and prices from byte for byte: block
+    /// 24,000,000, 5 bps, 1600, quote id 0xabcd.
     #[test]
-    fn update_calldata_round_trips_through_the_registry_abi() {
-        let params = params();
-        let calldata = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            None,
+    fn the_base_quote_matches_the_design_vector() {
+        let quote = encode_quote(
+            24_000_000,
+            U256::from(5u64) * U256::exp10(14),
+            U256::from(1600u64) * U256::exp10(18),
         )
         .unwrap();
-        let decoded = decode_calldata(UPDATE_STATE_SIG, Bytes::from(calldata)).unwrap();
+        assert_eq!(
+            quote.header,
+            hex("0x0000016e360001000001c6bf526340000000000000000056bc75e2d631000000")
+        );
+        assert!(quote.ext.is_empty());
+        assert_eq!(
+            quote_meta(Some(0xabcd)),
+            vec![0x01, 0x01, 0, 0, 0, 0, 0, 0, 0xab, 0xcd]
+        );
+        assert!(quote_meta(None).is_empty());
+    }
+
+    /// A `mid` past 128 bits goes in `ext[0]` under `FLAG_WIDE_MID`, with zero in the header's
+    /// own field: the design's wide vector, 1e40.
+    #[test]
+    fn a_wide_mid_matches_the_design_vector() {
+        let quote = encode_quote(
+            24_000_000,
+            U256::from(5u64) * U256::exp10(14),
+            U256::exp10(40),
+        )
+        .unwrap();
+        assert_eq!(
+            quote.header,
+            hex("0x0000016e360001010001c6bf5263400000000000000000000000000000000000")
+        );
+        assert_eq!(
+            quote.ext,
+            vec![hex(
+                "0x0000000000000000000000000000001d6329f1c35ca4bfabb9f5610000000000"
+            )]
+        );
+        // The widest inline mid stays inline.
+        let max_inline = U256::from(u128::MAX);
+        let inline = encode_quote(1, U256::zero(), max_inline).unwrap();
+        assert!(inline.ext.is_empty());
+        assert_eq!(inline.header & max_inline, max_inline);
+        let wide = encode_quote(1, U256::zero(), max_inline + 1).unwrap();
+        assert_eq!(wide.ext, vec![max_inline + 1]);
+    }
+
+    /// What PropAMM would revert on is never encoded: a block past 48 bits, a `delta` of one
+    /// whole unit or more, a zero `mid`.
+    #[test]
+    fn encode_quote_refuses_what_propamm_refuses() {
+        let one = U256::exp10(18);
+        assert!(encode_quote(1 << 48, U256::zero(), one).is_err());
+        assert!(encode_quote((1 << 48) - 1, U256::zero(), one).is_ok());
+        assert!(encode_quote(1, one, one).is_err());
+        assert!(encode_quote(1, one - 1, one).is_ok());
+        assert!(encode_quote(1, U256::zero(), U256::zero()).is_err());
+    }
+
+    /// `decode_quote` reads back exactly what `encode_quote` wrote, and nothing this updater
+    /// would not have signed.
+    #[test]
+    fn decode_quote_inverts_encode_quote_and_refuses_the_rest() {
+        let delta = U256::from(5u64) * U256::exp10(14);
+        for mid in [
+            U256::one(),
+            U256::from(u128::MAX),
+            U256::exp10(40),
+            U256::MAX,
+        ] {
+            let quote = encode_quote(24_000_000, delta, mid).unwrap();
+            assert_eq!(
+                decode_quote(quote.header, &quote.ext),
+                Some((24_000_000, delta, mid))
+            );
+        }
+        let base = encode_quote(9, delta, U256::exp10(18)).unwrap();
+        // Another version, an unknown flag, a stray ext word.
+        assert_eq!(
+            decode_quote(base.header ^ (U256::from(3u8) << 200), &[]),
+            None
+        );
+        assert_eq!(
+            decode_quote(base.header | (U256::from(2u8) << 192), &[]),
+            None
+        );
+        assert_eq!(decode_quote(base.header, &[U256::one()]), None);
+        // A never-written lane: all zero.
+        assert_eq!(decode_quote(U256::zero(), &[]), None);
+        // The wide flag without its word, with an inline mid, or with a zero word.
+        let wide = encode_quote(9, delta, U256::exp10(40)).unwrap();
+        assert_eq!(decode_quote(wide.header, &[]), None);
+        assert_eq!(decode_quote(wide.header | U256::one(), &wide.ext), None);
+        assert_eq!(decode_quote(wide.header, &[U256::zero()]), None);
+        // The wide flag on a mid that fits inline: PropAMM stores it, and this updater never
+        // signs it.
+        assert_eq!(decode_quote(wide.header, &[U256::from(u128::MAX)]), None);
+        assert_eq!(decode_quote(wide.header, &[U256::exp10(19)]), None);
+        // A spread of exactly a whole unit, which PropAMM refuses and this updater never
+        // signs, and the largest one below it, which it does.
+        let unit = crate::config::spread_scale(crate::PRICE_DECIMALS);
+        let with_delta = |delta: U256| {
+            (base.header & !(U256::from(u64::MAX) << DELTA_SHIFT)) | (delta << DELTA_SHIFT)
+        };
+        assert_eq!(decode_quote(with_delta(unit), &[]), None);
+        assert_eq!(
+            decode_quote(with_delta(unit - 1), &[]),
+            Some((9, unit - 1, U256::exp10(18)))
+        );
+    }
+
+    /// The calldata is `update(lane, header, maxTs, ext, meta)` and reads back through that
+    /// ABI; the PropAMM is the transaction's `to`, never an argument.
+    #[test]
+    fn update_calldata_round_trips_through_the_update_abi() {
+        let params = params();
+        let stamp = stamp();
+        let calldata = update_calldata(
+            &params,
+            &stamp,
+            U256::from(5u64),
+            U256::exp10(40),
+            Some(0xabcd),
+        )
+        .unwrap();
+        assert_eq!(
+            &calldata[..4],
+            &ethrex_common::utils::keccak(b"update(uint256,uint256,uint64,uint256[],bytes)")[..4]
+        );
+        let quote = encode_quote(stamp.block, U256::from(5u64), U256::exp10(40)).unwrap();
+        let decoded = decode_calldata(UPDATE_SIG, Bytes::from(calldata.clone())).unwrap();
         assert_eq!(
             decoded,
             vec![
-                Value::Address(params.target),
                 Value::Uint(params.lane),
-                Value::Uint(U256::from(1_755_000_012u64)),
-                Value::Array(vec![
-                    Value::Uint(U256::from(5u64)),
-                    Value::Uint(U256::from(9u64))
-                ]),
+                Value::Uint(quote.header),
+                Value::Uint(U256::from(stamp.ts)),
+                Value::Array(vec![Value::Uint(U256::exp10(40))]),
+                Value::Bytes(quote_meta(Some(0xabcd)).into()),
             ]
         );
+        assert!(!calldata.windows(20).any(|w| w == params.target.as_bytes()));
     }
 
-    /// A quote id rides as a third slot after the two the contract reads, and nowhere else:
-    /// everything before the slots is byte-identical to the two-slot calldata.
+    /// Unpriceable input fails the calldata rather than encoding a quote PropAMM reverts on.
     #[test]
-    fn a_quote_id_is_a_third_slot() {
-        let params = params();
-        let quote_id = U256::from(0xDEAD_BEEF_0000_0001u64);
-        let calldata = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            Some(quote_id),
-        )
-        .unwrap();
-        let without = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            None,
-        )
-        .unwrap();
-        // Selector, three static arguments, the array offset and its length: the slots start
-        // after that, and only the length word and the tail differ.
-        let head = 4 + 32 * 4;
-        assert_eq!(calldata[..head], without[..head]);
-        assert_eq!(calldata.len(), without.len() + 32);
-        let decoded = decode_calldata(UPDATE_STATE_SIG, Bytes::from(calldata)).unwrap();
-        assert_eq!(
-            decoded[3],
-            Value::Array(vec![
-                Value::Uint(U256::from(5u64)),
-                Value::Uint(U256::from(9u64)),
-                Value::Uint(quote_id),
-            ])
-        );
-    }
-
-    /// The registry is the transaction's `to`, not an ABI argument, so it must not appear
-    /// in the calldata — a swap of the two would silently publish for the wrong target.
-    #[test]
-    fn update_calldata_does_not_encode_the_registry() {
-        let params = params();
-        let calldata = update_calldata(&params, 1, U256::one(), U256::one(), None).unwrap();
-        assert!(
-            !calldata
-                .windows(20)
-                .any(|w| w == params.registry.as_bytes())
-        );
-        assert!(calldata.windows(20).any(|w| w == params.target.as_bytes()));
+    fn update_calldata_fails_closed() {
+        assert!(update_calldata(&params(), &stamp(), U256::exp10(18), U256::one(), None).is_err());
+        assert!(update_calldata(&params(), &stamp(), U256::zero(), U256::zero(), None).is_err());
     }
 
     #[test]
     fn update_stamp_derives_from_parent_header() {
         let parent = BlockHeader {
+            number: 23_999_999,
             timestamp: 1_755_000_000,
             base_fee_per_gas: Some(7),
             ..Default::default()
         };
         let stamp = UpdateStamp::from_parent(&parent).unwrap();
+        assert_eq!(stamp.block, 24_000_000);
         assert_eq!(stamp.ts, 1_755_000_012);
         assert_eq!(stamp.parent_base_fee, 7);
+        // Past the 2106 wrap a u32 timestamp would hit: `maxTs` is a uint64.
+        let past_2106 = BlockHeader {
+            timestamp: u64::from(u32::MAX),
+            ..parent.clone()
+        };
+        assert_eq!(
+            UpdateStamp::from_parent(&past_2106).unwrap().ts,
+            u64::from(u32::MAX) + BLOCK_TIME_SECS
+        );
         // A chain without a base fee cannot price the max fee.
         let no_base_fee = BlockHeader {
             base_fee_per_gas: None,
             ..parent.clone()
         };
         assert!(UpdateStamp::from_parent(&no_base_fee).is_err());
-        // The registry reads the timestamp as a u32.
-        let far_future = BlockHeader {
-            timestamp: u64::from(u32::MAX),
+        // The header keeps 48 bits of block number.
+        let last = BlockHeader {
+            number: (1 << 48) - 2,
+            ..parent.clone()
+        };
+        assert_eq!(
+            UpdateStamp::from_parent(&last).unwrap().block,
+            (1 << 48) - 1
+        );
+        let past = BlockHeader {
+            number: (1 << 48) - 1,
+            ..parent.clone()
+        };
+        assert!(UpdateStamp::from_parent(&past).is_err());
+        let overflow = BlockHeader {
+            timestamp: u64::MAX,
             ..parent
         };
-        assert!(UpdateStamp::from_parent(&far_future).is_err());
+        assert!(UpdateStamp::from_parent(&overflow).is_err());
     }
 
-    /// A missed slot leaves the target block's number where it was but moves its
-    /// timestamp one block time on; the registry accepts nothing else for it.
+    /// A missed slot leaves the target block's number where it was but moves `maxTs` one
+    /// block time on: the next block keeps the number and carries the next slot's time.
     #[test]
-    fn a_missed_slot_moves_the_stamp_one_block_time_on_and_keeps_the_base_fee() {
-        let stamp = UpdateStamp {
-            ts: 1_755_000_012,
-            parent_base_fee: 7,
-        };
+    fn a_missed_slot_moves_the_stamp_one_block_time_on_and_keeps_the_block() {
+        let stamp = stamp();
         let missed_at = stamp.missed_at();
         // Up to the moment the slot counts as missed, the stamp stands.
-        assert_eq!(
-            stamp.after_missed_slots(missed_at - 1).unwrap().ts,
-            stamp.ts
-        );
+        assert_eq!(stamp.after_missed_slots(missed_at - 1).unwrap(), stamp);
         // From then on, the next slot's.
         let next = stamp.after_missed_slots(missed_at).unwrap();
-        assert_eq!(u64::from(next.ts), u64::from(stamp.ts) + BLOCK_TIME_SECS);
-        // Priced off the same parent, so the base fee is untouched.
+        assert_eq!(next.ts, stamp.ts + BLOCK_TIME_SECS);
+        // Same target block, priced off the same parent.
+        assert_eq!(next.block, stamp.block);
         assert_eq!(next.parent_base_fee, stamp.parent_base_fee);
         // And the new stamp's own slot is not yet missed at that moment.
         assert!(next.missed_at() > missed_at);
@@ -1309,21 +1532,15 @@ mod tests {
     /// still ahead rather than through each missed one a block time at a time.
     #[test]
     fn several_missed_slots_are_skipped_in_one_step() {
-        let stamp = UpdateStamp {
-            ts: 1_755_000_012,
-            parent_base_fee: 7,
-        };
+        let stamp = stamp();
         let now = stamp.missed_at() + 2 * BLOCK_TIME_SECS + 1;
         let next = stamp.after_missed_slots(now).unwrap();
-        assert_eq!(
-            u64::from(next.ts),
-            u64::from(stamp.ts) + 3 * BLOCK_TIME_SECS
-        );
+        assert_eq!(next.ts, stamp.ts + 3 * BLOCK_TIME_SECS);
+        assert_eq!(next.block, stamp.block);
         assert!(next.missed_at() > now, "the new slot must still be ahead");
-        // The registry reads the timestamp as a u32, like from_parent.
         let far_future = UpdateStamp {
-            ts: u32::MAX - 1,
-            parent_base_fee: 7,
+            ts: u64::MAX - 1,
+            ..stamp
         };
         assert!(far_future.after_missed_slots(u64::MAX).is_err());
     }

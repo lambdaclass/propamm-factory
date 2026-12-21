@@ -4,22 +4,15 @@
 //! the config that only make sense in the other mode).
 
 use std::{
+    ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 
 use clap::{CommandFactory, FromArgMatches, Parser, builder::FalseyValueParser};
-use ethrex_common::Address;
 use eyre::{Result, WrapErr, bail, ensure};
 
 use crate::{PRICE_DECIMALS, config, venue};
-
-/// Mainnet PrioUpdateRegistry (MAX_UPDATE_AGE = 0, MAX_UPDATE_LEAD_TIME = 0). The
-/// deployment PropAMM reads from since 2026-09-15. The first one, at
-/// 0xDa7AfeeD01fe625CF15d187a19f94B45f00b8C5F, has a known vulnerability and must never be
-/// the default again: a config with no `registry` line falls back to this constant, so a
-/// wrong value here is a pusher that pushes to the wrong contract without saying so.
-const MAINNET_REGISTRY: &str = "0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81";
 
 /// The backoffice's address when a flag or `[settings] backoffice_addr` names only its port:
 /// this host alone, which is never the wrong place to have bound an API that writes.
@@ -32,13 +25,17 @@ const DEFAULT_BACKOFFICE_PORT: u16 = 8088;
 /// Variables that used to configure the single-builder mode. Kept only to refuse them.
 const REMOVED_VARS: [&str; 2] = ["TITAN_WS", "TITAN_API_KEY"];
 
+/// The registry the updater used to write quotes to, refused for the same reason: the run it
+/// would have configured writes somewhere else.
+const REMOVED_REGISTRY_VAR: &str = "REGISTRY";
+
 /// Where updates go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Mode {
     /// Sign each pair's per-block update locally and stream it to every builder in
     /// `--builders` as a protobuf quote update. The RPC is still used for reads.
     Builder,
-    /// Submit `updateState` transactions to `--rpc-url`: an anvil for local testing, a
+    /// Submit `update` transactions to `--rpc-url`: an anvil for local testing, a
     /// fork, or a real network.
     Node,
 }
@@ -85,9 +82,8 @@ pub(crate) const DEFAULT_RPC_URL: &str = "http://localhost:8545";
 /// updater key, so their nonces stay independent and each lane lands on its own.
 ///
 /// By default (--mode builder) each pair's per-block update is signed locally and streamed
-/// to every builder in --builders; --mode node submits updateState transactions to the
-/// PrioUpdateRegistry over --rpc-url instead, verifying each push by reading it back as
-/// the target.
+/// to every builder in --builders; --mode node sends each update to the target PropAMM
+/// over --rpc-url instead, verifying each push by reading the pair's quote back.
 // The derive lives on this private struct rather than on `Args` because it would also
 // derive `FromArgMatches`, and that impl cannot record what was given: `Args` wraps it to
 // add exactly that, on every parse path.
@@ -122,10 +118,6 @@ pub(crate) struct Flags {
     #[arg(long, env = "RPC_WS_URL")]
     pub(crate) rpc_ws_url: Option<String>,
 
-    /// Registry address
-    #[arg(long, env = "REGISTRY", default_value = MAINNET_REGISTRY, value_parser = parse_address)]
-    pub(crate) registry: Address,
-
     /// Decimal places the published mid and delta are scaled by. PropAMM reads both at
     /// 1e18 (its PRICE_SCALE and SPREAD_SCALE), so 18 is the default and the only value
     /// accepted: there is nothing to set here.
@@ -150,11 +142,11 @@ pub(crate) struct Flags {
     pub(crate) once: bool,
 
     /// Skip pinning the next block timestamp (evm_setNextBlockTimestamp, anvil-only);
-    /// required on real networks. The mainnet registry accepts an update only if its
-    /// timestamp equals the including block's timestamp exactly, so without pinning an
-    /// update (stamped one block time ahead) lands only when included in the very next
-    /// block: a missed slot or delayed inclusion reverts the push, and the service
-    /// retries with a fresh timestamp on the next tick.
+    /// required on real networks. PropAMM accepts an update only in the block its header
+    /// names and while the block's timestamp is at most its `maxTs` (one block time ahead
+    /// of the parent), so without pinning an update lands only when included in the very
+    /// next block: a missed slot or delayed inclusion reverts the push, and the service
+    /// retries for a fresh block on the next tick.
     #[arg(long, env = "NO_PIN", value_parser = FalseyValueParser::new())]
     pub(crate) no_pin: bool,
 
@@ -165,7 +157,7 @@ pub(crate) struct Flags {
     pub(crate) mine: bool,
 
     /// Where updates go: `builder` (the default) signs each pair's per-block update and
-    /// streams it to every builder listed in --builders; `node` submits updateState
+    /// streams it to every builder listed in --builders; `node` submits update
     /// transactions to --rpc-url instead. Builder mode rules out the anvil-only
     /// --mine/--no-pin.
     #[arg(long, env = "MODE", value_enum, default_value_t = Mode::Builder)]
@@ -284,9 +276,9 @@ pub(crate) struct Flags {
     #[arg(long, env = "DISABLE_CROSS_REGION", value_parser = FalseyValueParser::new())]
     pub(crate) disable_cross_region: bool,
 
-    /// Publish each update with a third slot holding its signing instant in UNIX
-    /// nanoseconds, so an update found on chain says by itself when its price was computed.
-    /// The contract reads only the first two slots. Public, and one more storage write per
+    /// Publish each update with its signing instant in UNIX nanoseconds in the update's
+    /// `meta`, so an update found on chain says by itself when its price was computed. The
+    /// contract neither reads nor stores `meta`. Public, and about 200 gas of calldata per
     /// landed update.
     #[arg(long, env = "QUOTE_ID", value_parser = FalseyValueParser::new())]
     pub(crate) quote_id: bool,
@@ -524,7 +516,7 @@ pub(crate) fn apply_file_settings(
             "node" => Mode::Node,
             other => bail!(
                 "[settings] mode is {other:?}; the modes are \"builder\" (quote to the \
-                 builders in [[builder]]) and \"node\" (send updateState over rpc_url)"
+                 builders in [[builder]]) and \"node\" (send update over rpc_url)"
             ),
         };
     }
@@ -537,11 +529,6 @@ pub(crate) fn apply_file_settings(
         && !given("rpc_ws_url")
     {
         args.flags.rpc_ws_url = Some(url.clone());
-    }
-    if let Some(registry) = &settings.registry
-        && !given("registry")
-    {
-        args.flags.registry = config::parse_address(registry).wrap_err("[settings] registry")?;
     }
     if let Some(decimals) = settings.price_decimals
         && !given("price_decimals")
@@ -615,25 +602,29 @@ fn parse_price_decimals(s: &str) -> Result<u32, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// clap's parser, which needs a `String` error. Delegates so the one address-parsing
-/// rule (and its message) lives in `config`.
-fn parse_address(s: &str) -> Result<Address, String> {
-    config::parse_address(s).map_err(|e| format!("{e:#}"))
+/// Refuses a variable an earlier release read and this one does not, if it is set to
+/// something non-empty in `var`: the process environment at startup, and an enclave's
+/// secrets at its boot.
+pub(crate) fn refuse_removed_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    let removed: Vec<&str> = REMOVED_VARS.into_iter().filter(|name| set(name)).collect();
+    ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+    ensure!(!set(REMOVED_REGISTRY_VAR), "{}", registry_error());
+    Ok(())
 }
 
-/// The removed variables that are still set to something non-empty.
-pub(crate) fn removed_vars_present() -> Vec<&'static str> {
-    REMOVED_VARS
-        .iter()
-        .copied()
-        .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        .collect()
+fn registry_error() -> String {
+    format!(
+        "{REMOVED_REGISTRY_VAR} is still set, but no longer read: updates now go to the PropAMM \
+         itself (`target`), which stores its own quotes. Unset it, and see \
+         docs/production.md for moving an instance off the registry."
+    )
 }
 
 /// Why a leftover variable is refused rather than ignored. A removed clap argument means
 /// the variable is silently inert, and someone whose service starts and quotes with an
 /// API key that is no longer read has no way to find out.
-pub(crate) fn removed_vars_error(present: &[&str]) -> String {
+fn removed_vars_error(present: &[&str]) -> String {
     format!(
         "{} still set, but no longer read: the endpoint and key now live in the config \
          file as a [[builder]] entry (see config.example.toml). Move them there and unset \
@@ -722,7 +713,7 @@ pub(crate) fn refuse_backoffice_flags_in_enclave(flags: &Flags) -> Result<()> {
 /// in the config, which is read after the mode is validated. Same intent, later moment.
 ///
 /// The breaker's entire response to a trip is to withdraw the live quote, and node mode
-/// has none to withdraw — it sends `updateState` straight to `--rpc-url`, and an update
+/// has none to withdraw — it sends `update` straight to `--rpc-url`, and an update
 /// that landed cannot be recalled. Accepting the key there would leave exactly the pairs
 /// the operator took the most care over running with no protection at all, which for a
 /// safety feature is the worst failure mode there is.
@@ -740,7 +731,7 @@ pub(crate) fn refuse_breakers_in_node_mode(mode: Mode, config: &config::Config) 
         .collect();
     ensure!(
         armed.is_empty(),
-        "max_deviation is builder-mode only, but {} sets it: node mode pushes updateState \
+        "max_deviation is builder-mode only, but {} sets it: node mode pushes update \
          straight to --rpc-url and has no live quote to withdraw, so those pairs would run \
          unprotected; drop the setting, or use --mode builder",
         armed.join(", ")
@@ -755,7 +746,7 @@ pub(crate) fn refuse_breakers_in_node_mode(mode: Mode, config: &config::Config) 
         .collect();
     ensure!(
         guarded.is_empty(),
-        "[[pairs.guards]] is builder-mode only, but {} has one: node mode pushes updateState \
+        "[[pairs.guards]] is builder-mode only, but {} has one: node mode pushes update \
          straight to --rpc-url and has no live quote for a guard to withdraw; drop the \
          guards, or use --mode builder",
         guarded.join(", ")
@@ -789,7 +780,7 @@ pub(crate) fn validate_mode(
             if builders_set {
                 tracing::warn!(
                     "note: --builders (BUILDERS) is ignored with --mode node, which \
-                     submits updateState transactions to --rpc-url"
+                     submits update transactions to --rpc-url"
                 );
             }
         }
@@ -908,14 +899,6 @@ mod tests {
                     ..Default::default()
                 },
                 "metrics_addr",
-            ),
-            (
-                "registry",
-                config::FileSettings {
-                    registry: Some("0xnothex".to_owned()),
-                    ..Default::default()
-                },
-                "registry",
             ),
             (
                 "price_decimals",
@@ -1175,13 +1158,34 @@ mod tests {
         assert_eq!(names.len(), total, "two arguments share an env var");
     }
 
+    /// `--registry` is gone, and a `REGISTRY` left in the environment is refused by name: an
+    /// operator who set it expects quotes to go somewhere they no longer do.
     #[test]
-    fn parse_address_accepts_prefixed_hex() {
-        assert_eq!(
-            parse_address(MAINNET_REGISTRY).unwrap(),
-            Address::from_slice(&hex::decode("Da7AfEeD021EAFC1c1Af9C362dE477DaD0396B81").unwrap())
-        );
-        assert!(parse_address("0x123").is_err());
+    fn the_registry_flag_is_gone_and_its_variable_is_refused() {
+        let base = ["quote-updater", "--config", "config.toml"];
+        assert!(Args::try_parse_from(base).is_ok());
+        let Err(flag) = Args::try_parse_from([&base[..], &["--registry", "0x01"]].concat()) else {
+            panic!("--registry still parses");
+        };
+        assert_eq!(flag.kind(), clap::error::ErrorKind::UnknownArgument);
+        fn env(vars: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+            move |name| {
+                vars.iter()
+                    .find(|(set, _)| *set == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        }
+        refuse_removed_vars(env(&[])).expect("nothing left over");
+        refuse_removed_vars(env(&[("REGISTRY", "")])).expect("an empty one is unset");
+        let message = refuse_removed_vars(env(&[("REGISTRY", "0xda7a")]))
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("REGISTRY is still set"), "{message}");
+        assert!(message.contains("`target`"), "{message}");
+        let message = refuse_removed_vars(env(&[("TITAN_API_KEY", "k")]))
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("TITAN_API_KEY still set"), "{message}");
     }
 
     /// The scale is not a choice: PropAMM reads 1e18, and a flag naming anything else used

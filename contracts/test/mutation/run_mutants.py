@@ -23,6 +23,7 @@ compile; either failing is an error in this list, not a kill. When a change to t
 breaks a mutant that way, fix the mutant here in the same change.
 """
 
+import collections
 import concurrent.futures
 import json
 import os
@@ -53,6 +54,7 @@ def open_to_anyone(signature):
     return (f"{signature} external onlyOwner {{", f"{signature} external {{")
 
 
+I4 = " " * 4
 I8 = " " * 8
 I12 = " " * 12
 
@@ -79,14 +81,8 @@ MUTANTS = [
         open_to_anyone("function setPairVault(address tokenX, address tokenY, address vault)"),
     ),
     ("access: removePair", PROPAMM, open_to_anyone("function removePair(address tokenX, address tokenY)")),
-    ("access: setOracle", PROPAMM, open_to_anyone("function setOracle(address newOracle)")),
     ("access: addUpdater", PROPAMM, open_to_anyone("function addUpdater(address updater)")),
     ("access: removeUpdater", PROPAMM, open_to_anyone("function removeUpdater(address updater)")),
-    (
-        "access: removeUpdaterFrom",
-        PROPAMM,
-        open_to_anyone("function removeUpdaterFrom(address registry, address updater)"),
-    ),
     (
         "access: withdrawERC20",
         PROPAMM,
@@ -227,16 +223,6 @@ MUTANTS = [
     # isActive, which makes quote's checks by hand so that it never reverts.
     ("isActive: answers for an unlisted pair", PROPAMM, drop(f"{I8}if (vault == address(0)) return false;\n")),
     (
-        "isActive: does not read the registry's answer",
-        PROPAMM,
-        ("if (!ok || !_canPriceFrom(ret)) return false;", "if (!ok) return false;"),
-    ),
-    (
-        "isActive: reads the answer of a registry that reverted",
-        PROPAMM,
-        ("if (!ok || !_canPriceFrom(ret)) return false;", "if (!_canPriceFrom(ret)) return false;"),
-    ),
-    (
         "isActive: an empty vault is active",
         PROPAMM,
         ("return ok && ret.length >= 32 && abi.decode(ret, (uint256)) != 0;", "return ok && ret.length >= 32;"),
@@ -250,65 +236,46 @@ MUTANTS = [
         ),
     ),
     (
-        "isActive: decodes an answer too short for two slots",
-        PROPAMM,
-        drop(f"{I8}if (answer.length < 160) return false;\n"),
-    ),
-    (
-        "isActive: takes the slots from any offset",
-        PROPAMM,
-        ("bool wellFormed = offset == 64 && count >= 2 &&", "bool wellFormed = count >= 2 &&"),
-    ),
-    (
-        "isActive: takes fewer than two slots",
-        PROPAMM,
-        ("bool wellFormed = offset == 64 && count >= 2 &&", "bool wellFormed = offset == 64 &&"),
-    ),
-    (
-        "isActive: takes slots the answer does not hold",
-        PROPAMM,
-        (" && count <= (answer.length - 96) / 32;", ";"),
-    ),
-    (
-        "isActive: ignores the stamp",
-        PROPAMM,
-        ("return wellFormed && stamp == uint32(block.timestamp) &&", "return wellFormed &&"),
-    ),
-    (
-        "isActive: compares the stamp's low 32 bits only",
+        "isActive: prices from a quote of another block",
         PROPAMM,
         (
-            "return wellFormed && stamp == uint32(block.timestamp) &&",
-            "return wellFormed && uint32(stamp) == uint32(block.timestamp) &&",
+            "if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;",
+            "if (pairQuotes[pairKey].header == 0) return false;",
         ),
     ),
-    (
-        "isActive: takes a delta of one or more",
-        PROPAMM,
-        (" && delta < SPREAD_SCALE && mid != 0;", " && mid != 0;"),
-    ),
-    ("isActive: takes a zero mid", PROPAMM, (" && delta < SPREAD_SCALE && mid != 0;", " && delta < SPREAD_SCALE;")),
     # What a price has to be before it is quoted from.
     (
-        "price: any past update is read",
+        "price: a quote of another block is priced from",
         PROPAMM,
         (
-            "oracle.getState(pairKey, uint32(block.timestamp), uint32(block.timestamp));",
-            "oracle.getState(pairKey, 0, type(uint32).max);",
+            "require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));",
+            "require(header != 0, StaleQuote(pairKey, header >> 208));",
         ),
     ),
     (
-        "price: the stamp is not checked",
+        "isActive: an unwritten quote is fresh at block zero",
         PROPAMM,
-        drop(f"{I8}require(updatedAt == uint32(block.timestamp), StaleOracleData(pairKey, updatedAt));\n"),
+        (
+            "if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;",
+            "if (pairQuotes[pairKey].header >> 208 != block.number) return false;",
+        ),
     ),
     (
-        "price: too few slots",
+        "price: an unwritten quote is fresh at block zero",
         PROPAMM,
-        drop(f"{I8}require(slots.length >= 2, InsufficientOracleData(pairKey, slots.length));\n"),
+        (
+            "require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));",
+            "require(header >> 208 == block.number, StaleQuote(pairKey, header >> 208));",
+        ),
     ),
-    ("price: delta of one or more", PROPAMM, drop(f"{I8}require(p.delta < SPREAD_SCALE, SpreadTooWide(p.delta));\n")),
-    ("price: zero mid", PROPAMM, drop(f"{I8}require(mid != 0, InvalidMid(pairKey));\n")),
+    (
+        "price: a wide mid is read from the header",
+        PROPAMM,
+        (
+            "mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));",
+            "mid = uint256(uint128(header));",
+        ),
+    ),
     ("price: empty vault", PROPAMM, drop(f"{I8}require(p.vaultBalance != 0, EmptyVault(tokenOut));\n")),
     ("price: spread reaches one", PROPAMM, drop(f"{I8}require(spread < SPREAD_SCALE, SpreadTooWide(spread));\n")),
     (
@@ -397,62 +364,180 @@ MUTANTS = [
         PROPAMM,
         drop(f"{I8}require(pairVaults[pairKey] != address(0), UnsupportedPair(tokenX, tokenY));\n"),
     ),
-    # The registry: which one, and which updater changes are real.
+    # Listing a pair clears a quote stored for it while it was not listed.
+    ("pairs: listing keeps an earlier quote", PROPAMM, drop(f"{I8}delete pairQuotes[pairKey].header;\n")),
+    # The in-contract oracle's write path.
     (
-        "oracle: initialize takes an address without code",
+        "update: anyone writes",
         PROPAMM,
-        drop(f"{I8}require(oracle_.code.length > 0, InvalidOracle(oracle_));\n"),
-    ),
-    (
-        "oracle: setOracle takes an address without code",
-        PROPAMM,
-        drop(f"{I8}require(newOracle.code.length > 0, InvalidOracle(newOracle));\n"),
-    ),
-    (
-        "oracle: setOracle to the registry it already has",
-        PROPAMM,
-        drop(f"{I8}require(newOracle != address(oracle), OracleUnchanged(newOracle));\n"),
-    ),
-    (
-        "updaters: a key the registry has is added again",
-        PROPAMM,
-        drop(
-            f"{I8}require(!registry.isUpdater(address(this), updater), "
-            "UpdaterAlreadyAuthorized(address(registry), updater));\n"
+        (
+            f"{I8}require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender));\n"
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 used = _store(",
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 used = _store(",
         ),
     ),
     (
-        "updaters: a key the registry does not have is revoked",
+        "updateMany: anyone writes",
         PROPAMM,
-        drop(f"{I12}require(authorized, UpdaterNotAuthorized(address(registry), updater));\n"),
+        (
+            f"{I8}require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender));\n"
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 count = pairKeys.length;\n",
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 count = pairKeys.length;\n",
+        ),
     ),
     (
-        "updaters: revokes on an address without code",
+        "update: a quote for another block lands",
         PROPAMM,
-        drop(f"{I8}require(address(registry).code.length > 0, InvalidOracle(address(registry)));\n"),
+        drop(f"{I8}require(quotedBlock == block.number, WrongBlock(quotedBlock, block.number));\n"),
     ),
+    (
+        "update: lands past maxTs",
+        PROPAMM,
+        (
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 used = _store(",
+            f"{I8}uint256 used = _store(",
+        ),
+    ),
+    (
+        "update: refuses a landing at maxTs",
+        PROPAMM,
+        (
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 used = _store(",
+            f"{I8}require(block.timestamp < maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 used = _store(",
+        ),
+    ),
+    (
+        "update: any version",
+        PROPAMM,
+        drop(f"{I8}require(version == UPDATE_VERSION, UnsupportedUpdateVersion(version));\n"),
+    ),
+    (
+        "update: any flags",
+        PROPAMM,
+        drop(f"{I8}require(flags & ~SUPPORTED_FLAGS == 0, UnsupportedUpdateFlags(flags));\n"),
+    ),
+    (
+        "update: stores a delta of one or more",
+        PROPAMM,
+        (
+            f"{I8}uint256 delta = uint64(header >> 128);\n{I8}require(delta < SPREAD_SCALE, SpreadTooWide(delta));\n",
+            f"{I8}uint256 delta = uint64(header >> 128);\n",
+        ),
+    ),
+    ("update: stores a zero inline mid", PROPAMM, drop(f"{I12}require(uint128(header) != 0, InvalidMid(pairKey));\n")),
+    ("update: stores a zero wide mid", PROPAMM, drop(f"{I12}require(wideMid != 0, InvalidMid(pairKey));\n")),
+    (
+        "update: every wide mid in a batch is the first",
+        PROPAMM,
+        ("uint256 wideMid = ext[cursor];", "uint256 wideMid = ext[0];"),
+    ),
+    (
+        "update: stores an inline mid under the wide flag",
+        PROPAMM,
+        drop(f"{I12}require(uint128(header) == 0, InvalidHeader(header));\n"),
+    ),
+    (
+        "update: reads past the end of ext",
+        PROPAMM,
+        drop(f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n"),
+    ),
+    ("update: a wide mid is not stored", PROPAMM, drop(f"{I12}q.inlineExt[0] = wideMid;\n")),
+    (
+        "update: takes ext the flags do not call for",
+        PROPAMM,
+        (
+            f"{I8}uint256 used = _store(pairKey, header, ext, 0);\n"
+            f"{I8}require(used == ext.length, InvalidExtLength(used, ext.length));\n",
+            f"{I8}_store(pairKey, header, ext, 0);\n",
+        ),
+    ),
+    (
+        "updateMany: lands past maxTs",
+        PROPAMM,
+        (
+            f"{I8}require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));\n"
+            f"{I8}uint256 count = pairKeys.length;\n",
+            f"{I8}uint256 count = pairKeys.length;\n",
+        ),
+    ),
+    (
+        "updateMany: takes a malformed batch",
+        PROPAMM,
+        drop(f"{I8}require(count != 0 && headers.length == count, InvalidBatch(count, headers.length));\n"),
+    ),
+    (
+        "updateMany: stores only the first quote",
+        PROPAMM,
+        ("for (uint256 i = 0; i < count; i++) {", "for (uint256 i = 0; i < 1; i++) {"),
+    ),
+    (
+        "updateMany: every quote reads the first ext word",
+        PROPAMM,
+        ("used = _store(pairKeys[i], headers[i], ext, used);", "_store(pairKeys[i], headers[i], ext, used);"),
+    ),
+    (
+        "updateMany: takes ext the headers do not spend",
+        PROPAMM,
+        (
+            f"{I12}used = _store(pairKeys[i], headers[i], ext, used);\n{I8}}}\n"
+            f"{I8}require(used == ext.length, InvalidExtLength(used, ext.length));\n",
+            f"{I12}used = _store(pairKeys[i], headers[i], ext, used);\n{I8}}}\n",
+        ),
+    ),
+    (
+        "latestQuote: omits a wide mid",
+        PROPAMM,
+        ("if (uint8(header >> 192) & FLAG_WIDE_MID != 0) {\n", "if (false) {\n"),
+    ),
+    # Layout: an upgraded instance's slots keep what they held.
+    ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
+    (
+        "layout: the pair list and the vaults trade slots",
+        PROPAMM,
+        [
+            drop(f"{I4}TokenPair[] public tokenPairs;\n"),
+            (
+                f"{I4}address private __DEPRECATED_oracle;\n",
+                f"{I4}TokenPair[] public tokenPairs;\n{I4}address private __DEPRECATED_oracle;\n",
+            ),
+        ],
+    ),
+    (
+        "layout: the updaters take the pausers' slot",
+        PROPAMM,
+        [
+            drop(f"{I4}mapping(address account => bool) public isPauser;\n"),
+            (
+                f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n",
+                f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n"
+                f"{I4}mapping(address account => bool) public isPauser;\n",
+            ),
+        ],
+    ),
+    # Updaters: which changes are real.
+    ("updaters: initialize skips the updaters", PROPAMM, drop(f"{I12}_addUpdater(updaters[i]);\n")),
+    ("updaters: zero is added as one", PROPAMM, drop(f"{I8}require(updater != address(0), NoUpdater());\n")),
+    (
+        "updaters: an updater is added again",
+        PROPAMM,
+        drop(f"{I8}require(!isUpdater[updater], UpdaterAlreadyAuthorized(updater));\n"),
+    ),
+    (
+        "updaters: an account that is not one is revoked",
+        PROPAMM,
+        drop(f"{I8}require(isUpdater[updater], UpdaterNotAuthorized(updater));\n"),
+    ),
+    ("updaters: removeUpdater revokes nothing", PROPAMM, drop(f"{I8}isUpdater[updater] = false;\n")),
     # Events: what is logged, and that it is logged before the call it announces.
-    ("events: initialize omits the oracle", PROPAMM, drop(f"{I8}emit OracleChanged(oracle_);\n")),
-    (
-        "events: an added updater is not logged",
-        PROPAMM,
-        drop(f"{I8}emit UpdaterAuthorized(updater, address(registry));\n"),
-    ),
-    (
-        "events: a revoked updater is not logged",
-        PROPAMM,
-        drop(f"{I8}emit UpdaterRevoked(updater, address(registry));\n"),
-    ),
-    (
-        "events: an added updater is logged after the registry call",
-        PROPAMM,
-        swap_lines(f"{I8}emit UpdaterAuthorized(updater, address(registry));", f"{I8}registry.addUpdater(updater);"),
-    ),
-    (
-        "events: a revoked updater is logged after the registry call",
-        PROPAMM,
-        swap_lines(f"{I8}emit UpdaterRevoked(updater, address(registry));", f"{I8}registry.removeUpdater(updater);"),
-    ),
+    ("events: an added updater is not logged", PROPAMM, drop(f"{I8}emit UpdaterAuthorized(updater);\n")),
+    ("events: a revoked updater is not logged", PROPAMM, drop(f"{I8}emit UpdaterRevoked(updater);\n")),
     (
         "events: withdrawERC20 logs after the transfer",
         PROPAMM,
@@ -461,7 +546,7 @@ MUTANTS = [
     (
         "events: PropAMMCreated names the creator as owner",
         FACTORY,
-        ("emit PropAMMCreated(propAmm, msg.sender, owner,", "emit PropAMMCreated(propAmm, msg.sender, msg.sender,"),
+        ("emit PropAMMCreated(propAmm, msg.sender, owner);", "emit PropAMMCreated(propAmm, msg.sender, msg.sender);"),
     ),
     # The factory.
     (
@@ -475,13 +560,19 @@ MUTANTS = [
     (
         "factory: the salt leaves out the creator",
         FACTORY,
-        ("abi.encode(creator, owner, oracle, updaters, pairs)", "abi.encode(owner, oracle, updaters, pairs)"),
+        ("abi.encode(creator, owner, updaters, pairs)", "abi.encode(owner, updaters, pairs)"),
     ),
 ]
 
 
 def forge(args, cwd):
     return subprocess.run(["forge", *args], cwd=cwd, capture_output=True, text=True)
+
+
+# Fork tests need an RPC and skip themselves in `setUp` without one. A skipped `setUp` stops a
+# `--fail-fast` run on the spot, exiting 0 with no test run, which would read as every mutant
+# surviving; and they test deployed bytecode, not the mutated source, anyway.
+NOT_FORK = ["--no-match-path", "test/fork/*"]
 
 
 def how_it_ended(run):
@@ -494,17 +585,74 @@ def said(run, limit):
     return "\n".join(part.strip()[-limit:] for part in (run.stdout, run.stderr) if part.strip())
 
 
-def failed_tests(report):
-    """The tests a `forge test --json` report marks failed, or None if `report` is not one."""
+def campaign(kind):
+    """How many runs a fuzz or invariant test made, which a time limit can cut short; None for a unit test."""
+    if not isinstance(kind, dict):
+        return None
+    for name in ("Fuzz", "Invariant"):
+        if name in kind:
+            return kind[name]["runs"]
+    return None
+
+
+def status_of(result):
+    """A test's status, with forge's skip of a test `--fail-fast` cut short (reported as
+    `Skipped` for the reason `interrupted`) told apart from a skip."""
+    if result["status"] == "Skipped" and result.get("reason") == "interrupted":
+        return "Interrupted"
+    return result["status"]
+
+
+def test_statuses(report):
+    """Each test a `forge test --json` report names, with its status and its campaign's runs,
+    or None if `report` is not one."""
     try:
-        return [
-            f"{suite} {test}"
+        return {
+            f"{suite} {test}": (status_of(result), campaign(result.get("kind")))
             for suite, body in json.loads(report).items()
             for test, result in body["test_results"].items()
-            if result["status"] == "Failure"
-        ]
+        }
     except (ValueError, LookupError, TypeError, AttributeError):
         return None
+
+
+def tally(statuses):
+    return "no test report" if statuses is None else ", ".join(
+        f"{n} {status}" for status, n in sorted(collections.Counter(s for s, _ in statuses.values()).items())
+    ) or "no tests"
+
+
+def baseline_error(returncode, statuses):
+    """Why an unmutated run cannot be the baseline, or None: it has to pass, and run something."""
+    if returncode != 0 or not statuses or {status for status, _ in statuses.values()} != {"Success"}:
+        return f"the tests do not all pass before any mutant is applied (`forge test` exited {returncode} with {tally(statuses)})"
+    return None
+
+
+def verdict(returncode, statuses, baseline):
+    """`survived`, `killed`, or None when the run settles neither."""
+    # A survivor is every baseline test run as far as the baseline ran it, and passed; anything
+    # short of that (a skip, a shortened campaign, a test missing) did not show that the tests
+    # miss the mutant.
+    if returncode == 0 and statuses == baseline:
+        return "survived"
+    # A kill is forge's own exit for a failed test, failed by a test the baseline passed. Forge
+    # names a suite's `setUp` only when it fails, so a failed `setUp` of a suite the baseline
+    # passed counts as one of its tests, and the tests the failure interrupted are neither
+    # passes nor skips. A crash, a signal, or a suite the baseline never ran is not a kill.
+    suites = {name.rsplit(" ", 1)[0] for name in baseline}
+    ran = lambda name, status: name in baseline or (
+        name.endswith(" setUp()") and name.rsplit(" ", 1)[0] in suites and status == "Failure"
+    )
+    if (
+        returncode == 1
+        and statuses
+        and all(ran(name, status) for name, (status, _) in statuses.items())
+        and any(status == "Failure" for status, _ in statuses.values())
+        and all(status in ("Failure", "Success", "Interrupted") for status, _ in statuses.values())
+    ):
+        return "killed"
+    return None
 
 
 def copy_of_the_contracts(into):
@@ -515,7 +663,7 @@ def copy_of_the_contracts(into):
     os.symlink(CONTRACTS / "lib", into / "lib", target_is_directory=True)
 
 
-def run_mutant(mutant, workdir, pristine):
+def run_mutant(mutant, workdir, pristine, baseline):
     """Applies one mutant to the copy in `workdir`, judges it, and puts the file back."""
     name, file, edit = mutant
     source = mutated = pristine[file]
@@ -531,16 +679,17 @@ def run_mutant(mutant, workdir, pristine):
             return name, "error", f"it does not compile (`forge build` {how_it_ended(build)}):\n" + said(build, 1500)
         # A fixed seed, so a mutant only a fuzz test catches is caught every run or never. One
         # failed test settles the verdict, so the run stops at the first.
-        tests = forge(["test", "--fuzz-seed", "1", "--fail-fast", "--json"], workdir)
-        failed = failed_tests(tests.stdout)
-        if tests.returncode == 0 and failed == []:
-            return name, "survived", ""
-        if tests.returncode != 0 and failed:
-            return name, "killed", ""
-        # Forge failed, not a test. Counted as a kill, this would hide a mutant that survives.
-        report = "printed no test report" if failed is None else f"reported {len(failed)} failed tests"
+        tests = forge(["test", "--fuzz-seed", "1", "--fail-fast", "--json", *NOT_FORK], workdir)
+        statuses = test_statuses(tests.stdout)
+        settled = verdict(tests.returncode, statuses, baseline)
+        if settled:
+            return name, settled, ""
         output = (tests.stderr.strip() or tests.stdout.strip())[-1500:]
-        return name, "error", f"`forge test` {how_it_ended(tests)} and {report}" + (f":\n{output}" if output else "")
+        return (
+            name,
+            "error",
+            f"`forge test` {how_it_ended(tests)} with {tally(statuses)}" + (f":\n{output}" if output else ""),
+        )
     finally:
         target.write_text(source)
 
@@ -562,14 +711,13 @@ def main(argv):
         first = pathlib.Path(tmp) / "0"
         first.mkdir()
         copy_of_the_contracts(first)
-        # Unmutated, the suite has to pass: otherwise every mutant would look killed.
-        baseline = forge(["test", "--fuzz-seed", "1"], first)
-        if baseline.returncode != 0:
-            print(
-                f"the tests fail before any mutant is applied (`forge test` {how_it_ended(baseline)}):\n"
-                + said(baseline, 3000),
-                file=sys.stderr,
-            )
+        # Unmutated, the suite has to pass, and run something: otherwise every mutant would look
+        # killed, or none could be told apart from a run that tested nothing.
+        unmutated = forge(["test", "--fuzz-seed", "1", "--json", *NOT_FORK], first)
+        baseline = test_statuses(unmutated.stdout)
+        refused = baseline_error(unmutated.returncode, baseline)
+        if refused:
+            print(refused + ":\n" + said(unmutated, 3000), file=sys.stderr)
             return 2
 
         # One copy per worker, each starting from the first one's build.
@@ -583,7 +731,7 @@ def main(argv):
         def judge(mutant):
             workdir = workdirs.get()
             try:
-                return run_mutant(mutant, workdir, pristine)
+                return run_mutant(mutant, workdir, pristine, baseline)
             finally:
                 workdirs.put(workdir)
 

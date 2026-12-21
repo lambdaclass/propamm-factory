@@ -3,32 +3,13 @@ pragma solidity ^0.8.35;
 
 import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
-import {PropAMM, InvalidOracle, NotAToken, UnauthorizedPauser, UpdaterAlreadyAuthorized} from "../src/PropAMM.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {PropAMM, NotAToken, UnauthorizedPauser, UpdaterAlreadyAuthorized} from "../src/PropAMM.sol";
 import {CreationIsDisabled, PropAMMFactory} from "../src/PropAMMFactory.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 
-/// Recording stand-in for the registry: creating an instance calls addUpdater on the registry
-/// address it is created against, which holds no code in the test environment, so setUp etches this
-/// contract's code there. It records authorizations per target, exactly like the real registry,
-/// which is what makes it possible to check each instance authorized its own updaters.
-contract RegistryStub {
-    mapping(address target => mapping(address updater => bool)) public isUpdater;
-
-    function addUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = true;
-    }
-
-    function removeUpdater(address updater) external {
-        isUpdater[msg.sender][updater] = false;
-    }
-}
-
 contract PropAMMFactoryTest is Test {
-    address constant PUR_ADDR = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
-    /// A second registry, so tests can tell a per-instance oracle from a shared one. Any address
-    /// with registry code behind it will do; this one is deliberately not the mainnet PUR.
-    address constant OTHER_PUR_ADDR = 0x00000000000000000000000000000000000000E2;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
 
@@ -43,16 +24,15 @@ contract PropAMMFactoryTest is Test {
     address updater = makeAddr("updater");
     address secondUpdater = makeAddr("second-updater");
     PropAMMFactory factory;
-    /// The updater set every test creates with, more than one so the plural path is the default.
+    /// The updaters every test creates with, more than one so the plural path is the default.
     address[] updaters;
+    /// The pairs every test creates with: USDC/USDT on `vault`.
     PropAMM.PairConfig[] pairs;
     /// MockERC20's runtime, etched wherever a test lists a token: `_addPair` refuses a token
     /// address without code, and the mainnet addresses below have none on a bare test chain.
     bytes tokenCode;
 
     function setUp() public {
-        vm.etch(PUR_ADDR, address(new RegistryStub()).code);
-        vm.etch(OTHER_PUR_ADDR, address(new RegistryStub()).code);
         tokenCode = address(new MockERC20()).code;
         vm.etch(USDC, tokenCode);
         vm.etch(USDT, tokenCode);
@@ -63,14 +43,14 @@ contract PropAMMFactoryTest is Test {
     }
 
     function test_createPropAMM_deploysAtComputedAddress() public {
-        address predicted = factory.computeAddress(address(this), owner, PUR_ADDR, updaters, pairs);
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        address predicted = factory.computeAddress(address(this), owner, updaters, pairs);
+        address propAmm = factory.createPropAMM(owner, updaters, pairs);
         assertEq(propAmm, predicted);
         assertGt(propAmm.code.length, 0);
     }
 
     function test_createPropAMM_registersInstance() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        address propAmm = factory.createPropAMM(owner, updaters, pairs);
         assertEq(factory.allPropAMMsLength(), 1);
         assertEq(factory.allPropAMMs(0), propAmm);
         address[] memory mine = factory.propAMMsOf(address(this));
@@ -79,7 +59,7 @@ contract PropAMMFactoryTest is Test {
     }
 
     function test_createPropAMM_setsPairsAndVault() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         IPropAMM.TokenPair[] memory got = propAmm.getPairs();
         assertEq(got.length, 1);
         assertEq(got[0].token0, USDC);
@@ -87,60 +67,21 @@ contract PropAMMFactoryTest is Test {
         assertEq(propAmm.vaultFor(USDC, USDT), vault);
     }
 
-    function test_createPropAMM_authorizesEveryUpdaterOnRegistry() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
-        // Authorized for the instance itself, not the factory: under a proxy, initialize runs
-        // with the proxy as msg.sender, which is the target whose lanes the updaters may write.
-        assertTrue(RegistryStub(PUR_ADDR).isUpdater(propAmm, updater));
-        assertTrue(RegistryStub(PUR_ADDR).isUpdater(propAmm, secondUpdater));
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(address(factory), updater));
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(address(factory), secondUpdater));
+    /// The updaters are the instance's own, not the factory's: the factory is never one.
+    function test_createPropAMM_authorizesEveryUpdater() public {
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
+        assertTrue(propAmm.isUpdater(updater));
+        assertTrue(propAmm.isUpdater(secondUpdater));
         // Only the addresses passed in, nothing else.
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(propAmm, address(this)));
+        assertFalse(propAmm.isUpdater(address(this)));
+        assertFalse(propAmm.isUpdater(address(factory)));
     }
 
-    /// The oracle is per-instance, not per-factory: each instance stores the registry it was
-    /// created against and authorizes its updaters there, leaving the other registry untouched.
-    function test_createPropAMM_authorizesUpdatersOnItsOwnOracle() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
-        address other = factory.createPropAMM(owner, OTHER_PUR_ADDR, updaters, pairs);
-
-        assertEq(address(PropAMM(propAmm).oracle()), PUR_ADDR);
-        assertEq(address(PropAMM(other).oracle()), OTHER_PUR_ADDR);
-
-        assertTrue(RegistryStub(PUR_ADDR).isUpdater(propAmm, updater));
-        assertTrue(RegistryStub(OTHER_PUR_ADDR).isUpdater(other, updater));
-        // Neither instance registered itself on the registry it was not created against.
-        assertFalse(RegistryStub(OTHER_PUR_ADDR).isUpdater(propAmm, updater));
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(other, updater));
-    }
-
-    /// The same creator can run one instance per registry: the oracle reaches the CREATE2 address
-    /// through both the salt and the initialize calldata, so instances that differ only by it land
-    /// apart and computeAddress still predicts where. (Either route alone would separate them, so
-    /// no test from outside can tell which one is doing the work.)
-    function test_createPropAMM_differentOraclesGetDifferentAddresses() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
-        address other = factory.createPropAMM(owner, OTHER_PUR_ADDR, updaters, pairs);
-        assertTrue(propAmm != other);
-        assertEq(factory.computeAddress(address(this), owner, OTHER_PUR_ADDR, updaters, pairs), other);
-    }
-
-    /// An instance may start out with nobody allowed to push updates; the owner can add updaters
+    /// An instance may start out with nobody allowed to push quotes; the owner can add updaters
     /// later, so an empty set is a valid way to create one.
     function test_createPropAMM_acceptsNoUpdaters() public {
-        address[] memory none = new address[](0);
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, none, pairs);
-        assertGt(propAmm.code.length, 0);
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(propAmm, updater));
-    }
-
-    /// The documented creation flow passes no updaters, so nothing at creation would call the
-    /// oracle: the factory path has to refuse an address without code too.
-    function test_createPropAMM_refusesAnOracleWithoutCode() public {
-        address eoa = makeAddr("eoa-oracle");
-        vm.expectRevert(abi.encodeWithSelector(InvalidOracle.selector, eoa));
-        factory.createPropAMM(owner, eoa, new address[](0), pairs);
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, new address[](0), pairs));
+        assertFalse(propAmm.isUpdater(updater));
     }
 
     /// Pairs listed at creation go through the same `_addPair` check as `addPair`.
@@ -149,87 +90,88 @@ contract PropAMMFactoryTest is Test {
         PropAMM.PairConfig[] memory p = new PropAMM.PairConfig[](1);
         p[0] = PropAMM.PairConfig({token0: ghost, token1: USDC, vault: vault});
         vm.expectRevert(abi.encodeWithSelector(NotAToken.selector, ghost));
-        factory.createPropAMM(owner, PUR_ADDR, updaters, p);
+        factory.createPropAMM(owner, updaters, p);
     }
 
-    /// `initialize` adds updaters the way `addUpdater` does, so a key listed twice is refused
-    /// rather than logged twice.
+    /// `initialize` adds updaters the way `addUpdater` does, so one listed twice is refused rather
+    /// than logged twice.
     function test_createPropAMM_refusesADuplicateUpdater() public {
         address[] memory twice = new address[](2);
         twice[0] = updater;
         twice[1] = updater;
-        vm.expectRevert(abi.encodeWithSelector(UpdaterAlreadyAuthorized.selector, PUR_ADDR, updater));
-        factory.createPropAMM(owner, PUR_ADDR, twice, pairs);
+        vm.expectRevert(abi.encodeWithSelector(UpdaterAlreadyAuthorized.selector, updater));
+        factory.createPropAMM(owner, twice, pairs);
     }
 
-    /// A creation's events, in this order: the instance's own configuration (its oracle, each
-    /// updater, each pair; emitted inside initialize, so from the predicted address, before the
-    /// proxy constructor returns), then the factory's PropAMMCreated. The creation event names
-    /// neither pairs nor vaults; PairAdded is where indexers read them. The oracle and updaters
-    /// are in both, so an indexer following only the instance has them too.
+    /// A creation's events, in this order: the instance's own configuration (each updater, then
+    /// each pair; emitted inside initialize, so from the predicted address, before the proxy
+    /// constructor returns), then the factory's PropAMMCreated. The creation event names neither
+    /// updaters, pairs nor vaults; the instance's own events are where indexers read them.
     function test_createPropAMM_emitsTheInstancesConfigurationThenCreated() public {
-        address predicted = factory.computeAddress(address(this), owner, PUR_ADDR, updaters, pairs);
+        address predicted = factory.computeAddress(address(this), owner, updaters, pairs);
         vm.expectEmit(true, true, true, true, predicted);
-        emit PropAMM.OracleChanged(PUR_ADDR);
+        emit PropAMM.UpdaterAuthorized(updater);
         vm.expectEmit(true, true, true, true, predicted);
-        emit PropAMM.UpdaterAuthorized(updater, PUR_ADDR);
-        vm.expectEmit(true, true, true, true, predicted);
-        emit PropAMM.UpdaterAuthorized(secondUpdater, PUR_ADDR);
+        emit PropAMM.UpdaterAuthorized(secondUpdater);
         vm.expectEmit(true, true, true, true, predicted);
         emit PropAMM.PairAdded(USDC, USDT, vault);
         vm.expectEmit(true, true, true, true, address(factory));
-        emit PropAMMFactory.PropAMMCreated(predicted, address(this), owner, PUR_ADDR, updaters);
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        emit PropAMMFactory.PropAMMCreated(predicted, address(this), owner);
+        factory.createPropAMM(owner, updaters, pairs);
     }
 
     /// The event names the owner the creator chose, not the creator: an owner finds the instances
     /// made for it by the event's third topic, whoever sent the transaction.
     function test_createPropAMM_createdEventNamesTheOwner() public {
         address theirOwner = makeAddr("their-owner");
-        address predicted = factory.computeAddress(address(this), theirOwner, PUR_ADDR, updaters, pairs);
+        address predicted = factory.computeAddress(address(this), theirOwner, updaters, pairs);
         vm.expectEmit(true, true, true, true, address(factory));
-        emit PropAMMFactory.PropAMMCreated(predicted, address(this), theirOwner, PUR_ADDR, updaters);
-        factory.createPropAMM(theirOwner, PUR_ADDR, updaters, pairs);
+        emit PropAMMFactory.PropAMMCreated(predicted, address(this), theirOwner);
+        factory.createPropAMM(theirOwner, updaters, pairs);
     }
 
     function test_createPropAMM_revertsOnDuplicate() public {
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
         vm.expectRevert();
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
     }
 
     function test_createPropAMM_differentCreatorsGetDifferentAddresses() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        address propAmm = factory.createPropAMM(owner, updaters, pairs);
         vm.prank(makeAddr("someone-else"));
-        address other = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        address other = factory.createPropAMM(owner, updaters, pairs);
         assertTrue(propAmm != other);
     }
 
-    /// The salt commits to the updater set, so the same creator can deploy one instance per set,
-    /// and the order they list them in is part of that set.
+    /// The address commits to the updater set, so the same creator can deploy one instance per
+    /// set, and the order they list them in is part of that set; computeAddress predicts each.
+    /// (The initialize call alone already tells the sets apart; this does not check the salt.)
     function test_createPropAMM_differentUpdaterSetsGetDifferentAddresses() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        address propAmm = factory.createPropAMM(owner, updaters, pairs);
 
         address[] memory justOne = new address[](1);
         justOne[0] = updater;
-        address fewer = factory.createPropAMM(owner, PUR_ADDR, justOne, pairs);
+        address fewer = factory.createPropAMM(owner, justOne, pairs);
 
         address[] memory reversed = new address[](2);
         reversed[0] = secondUpdater;
         reversed[1] = updater;
-        address swapped = factory.createPropAMM(owner, PUR_ADDR, reversed, pairs);
+        address swapped = factory.createPropAMM(owner, reversed, pairs);
 
         assertTrue(propAmm != fewer);
         assertTrue(propAmm != swapped);
         assertTrue(fewer != swapped);
+        assertEq(factory.computeAddress(address(this), owner, updaters, pairs), propAmm);
+        assertEq(factory.computeAddress(address(this), owner, justOne, pairs), fewer);
+        assertEq(factory.computeAddress(address(this), owner, reversed, pairs), swapped);
     }
 
     /// Every instance is a proxy over the factory's single implementation, but keeps its own
     /// state, so one instance's pairs are invisible to another.
     function test_instancesShareTheImplementationButNotState() public {
-        PropAMM first = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM first = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         vm.prank(makeAddr("someone-else"));
-        PropAMM second = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM second = PropAMM(factory.createPropAMM(owner, updaters, pairs));
 
         assertGt(address(factory.implementation()).code.length, 0);
         assertEq(first.getPairs().length, 1);
@@ -246,7 +188,7 @@ contract PropAMMFactoryTest is Test {
         address theirOwner = makeAddr("their-owner");
         address tokenA = _token("token-a");
         address tokenB = _token("token-b");
-        PropAMM propAmm = PropAMM(factory.createPropAMM(theirOwner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(theirOwner, updaters, pairs));
 
         assertEq(propAmm.owner(), theirOwner);
 
@@ -264,8 +206,8 @@ contract PropAMMFactoryTest is Test {
     /// The salt commits to the owner too, so one creator can deploy an instance per owner with
     /// otherwise identical parameters.
     function test_createPropAMM_differentOwnersGetDifferentAddresses() public {
-        address propAmm = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
-        address other = factory.createPropAMM(makeAddr("another-owner"), PUR_ADDR, updaters, pairs);
+        address propAmm = factory.createPropAMM(owner, updaters, pairs);
+        address other = factory.createPropAMM(makeAddr("another-owner"), updaters, pairs);
         assertTrue(propAmm != other);
     }
 
@@ -276,12 +218,12 @@ contract PropAMMFactoryTest is Test {
         PropAMM.PairConfig[] memory elsewhere = new PropAMM.PairConfig[](1);
         elsewhere[0] = PropAMM.PairConfig({token0: USDC, token1: USDT, vault: otherVault});
 
-        address predictedHere = factory.computeAddress(address(this), owner, PUR_ADDR, updaters, pairs);
-        address predictedThere = factory.computeAddress(address(this), owner, PUR_ADDR, updaters, elsewhere);
+        address predictedHere = factory.computeAddress(address(this), owner, updaters, pairs);
+        address predictedThere = factory.computeAddress(address(this), owner, updaters, elsewhere);
         assertTrue(predictedHere != predictedThere);
 
-        address here = factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
-        address there = factory.createPropAMM(owner, PUR_ADDR, updaters, elsewhere);
+        address here = factory.createPropAMM(owner, updaters, pairs);
+        address there = factory.createPropAMM(owner, updaters, elsewhere);
         assertEq(here, predictedHere);
         assertEq(there, predictedThere);
         assertEq(PropAMM(here).vaultFor(USDC, USDT), vault);
@@ -300,24 +242,25 @@ contract PropAMMFactoryTest is Test {
         three[1] = PropAMM.PairConfig({token0: weth, token1: USDC, vault: vaultB});
         three[2] = PropAMM.PairConfig({token0: wbtc, token1: USDC, vault: vaultB});
 
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, three));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, three));
         assertEq(propAmm.getPairs().length, 3);
         assertEq(propAmm.vaultFor(USDC, USDT), vault);
         assertEq(propAmm.vaultFor(weth, USDC), vaultB);
         assertEq(propAmm.vaultFor(wbtc, USDC), vaultB);
     }
 
+    /// Rotating a key with no gap: add the new one, then remove the old.
     function test_ownerCanManageUpdaters() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address newUpdater = makeAddr("new-updater");
         propAmm.addUpdater(newUpdater);
-        assertTrue(RegistryStub(PUR_ADDR).isUpdater(address(propAmm), newUpdater));
-        propAmm.removeUpdater(newUpdater);
-        assertFalse(RegistryStub(PUR_ADDR).isUpdater(address(propAmm), newUpdater));
+        propAmm.removeUpdater(updater);
+        assertTrue(propAmm.isUpdater(newUpdater));
+        assertFalse(propAmm.isUpdater(updater));
     }
 
     function test_ownerCanManagePairs() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address tokenA = _token("token-a");
         address tokenB = _token("token-b");
         propAmm.addPair(tokenA, tokenB, vault);
@@ -331,7 +274,7 @@ contract PropAMMFactoryTest is Test {
     }
 
     function test_ownerCanUpgradeTheirInstance() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address newImplementation = address(new PropAMM());
 
         propAmm.upgradeToAndCall(newImplementation, "");
@@ -343,7 +286,7 @@ contract PropAMMFactoryTest is Test {
     }
 
     function test_nonOwnerCannotManage() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address rando = makeAddr("rando");
         // Deployed up front: a CREATE between expectRevert and the call it guards would consume
         // the expectation itself.
@@ -366,8 +309,6 @@ contract PropAMMFactoryTest is Test {
         vm.expectRevert(notOwner);
         propAmm.removeUpdater(updater);
         vm.expectRevert(notOwner);
-        propAmm.removeUpdaterFrom(PUR_ADDR, updater);
-        vm.expectRevert(notOwner);
         propAmm.addPair(tokenA, tokenB, vault);
         vm.expectRevert(notOwner);
         propAmm.removePair(USDC, USDT);
@@ -375,8 +316,6 @@ contract PropAMMFactoryTest is Test {
         propAmm.setPairVault(USDC, USDT, rando);
         vm.expectRevert(notOwner);
         propAmm.upgradeToAndCall(newImplementation, "");
-        vm.expectRevert(notOwner);
-        propAmm.setOracle(OTHER_PUR_ADDR);
         // `pause` is open to pausers too, so it has its own error.
         vm.expectRevert(abi.encodeWithSelector(UnauthorizedPauser.selector, rando));
         propAmm.pause();
@@ -394,26 +333,32 @@ contract PropAMMFactoryTest is Test {
     }
 
     /// An instance is set up once, by the factory, and nobody can set it up again: not with
-    /// `initialize`, and not with a migration step. An instance pointed at a price source of a
-    /// caller's choosing fills at whatever price that source names, out of vaults that have
-    /// approved it, so the oracle must stay the owner's to change, through `setOracle`.
+    /// `initialize`, and not with a migration step. An instance re-initialized by a caller would
+    /// be theirs, with keys of their choosing pricing fills out of vaults that have approved it.
     function test_nobodyCanReinitializeAFactoryInstance() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address rando = makeAddr("rando");
-        // A real contract: `initialize` refuses an oracle without code, which would make the call
-        // below revert whether or not the instance can be initialized again.
-        address evilOracle = address(new RegistryStub());
 
+        // No pairs, so nothing but the initializer guard can refuse the call.
         vm.startPrank(rando);
-        vm.expectRevert();
-        propAmm.initialize(rando, new address[](0), evilOracle, new PropAMM.PairConfig[](0));
-        // The migration step `reinitializeV2(address)` is gone: no function answers its selector.
-        (bool ok,) = address(propAmm).call(abi.encodeWithSignature("reinitializeV2(address)", evilOracle));
-        assertFalse(ok);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        propAmm.initialize(rando, _rando(rando), new PropAMM.PairConfig[](0));
         vm.stopPrank();
+        // The migration step `reinitializeV2(address)` is gone: its selector appears nowhere in
+        // the implementation's code, so no dispatch can reach it, and the owner's call reverts.
+        bytes4 gone = bytes4(keccak256("reinitializeV2(address)"));
+        bytes memory code = address(factory.implementation()).code;
+        for (uint256 i = 0; i + 4 <= code.length; i++) {
+            bytes4 word = bytes4(code[i]) | (bytes4(code[i + 1]) >> 8) | (bytes4(code[i + 2]) >> 16)
+                | (bytes4(code[i + 3]) >> 24);
+            assertTrue(word != gone, "reinitializeV2's selector is in the implementation");
+        }
+        vm.prank(owner);
+        (bool ok,) = address(propAmm).call(abi.encodeWithSelector(gone, rando));
+        assertFalse(ok);
 
-        assertEq(address(propAmm.oracle()), PUR_ADDR);
         assertEq(propAmm.owner(), owner);
+        assertFalse(propAmm.isUpdater(rando));
     }
 
     function test_constructor_setsFactoryOwnerWithCreationOpen() public view {
@@ -428,7 +373,7 @@ contract PropAMMFactoryTest is Test {
 
     /// The factory's owner can stop creation, and has no say over the instances themselves.
     function test_factoryOwnerCannotManageInstances() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         vm.prank(factoryOwner);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, factoryOwner));
         propAmm.addPair(_token("token-a"), _token("token-b"), vault);
@@ -442,13 +387,13 @@ contract PropAMMFactoryTest is Test {
 
         assertTrue(factory.creationDisabled());
         vm.expectRevert(CreationIsDisabled.selector);
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
         assertEq(factory.allPropAMMsLength(), 0);
     }
 
     /// Only the factory's owner: not an outsider, and not the owner of an instance it created.
     function test_disableCreation_onlyFactoryOwner() public {
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
         address rando = makeAddr("rando");
 
         vm.prank(rando);
@@ -458,7 +403,7 @@ contract PropAMMFactoryTest is Test {
         factory.disableCreation();
 
         assertFalse(factory.creationDisabled());
-        factory.createPropAMM(makeAddr("another-owner"), PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(makeAddr("another-owner"), updaters, pairs);
         assertEq(factory.allPropAMMsLength(), 2);
     }
 
@@ -482,13 +427,13 @@ contract PropAMMFactoryTest is Test {
         assertTrue(factory.creationDisabled());
         vm.prank(newOwner);
         vm.expectRevert(CreationIsDisabled.selector);
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
     }
 
     /// Disabling stops new instances only. Those already created stay listed and stay their
     /// owners' to manage and upgrade, and computeAddress still names where they live.
     function test_disableCreation_leavesExistingInstancesAlone() public {
-        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, PUR_ADDR, updaters, pairs));
+        PropAMM propAmm = PropAMM(factory.createPropAMM(owner, updaters, pairs));
         address newImplementation = address(new PropAMM());
 
         vm.prank(factoryOwner);
@@ -497,7 +442,7 @@ contract PropAMMFactoryTest is Test {
         assertEq(factory.allPropAMMsLength(), 1);
         assertEq(factory.allPropAMMs(0), address(propAmm));
         assertEq(factory.propAMMsOf(address(this))[0], address(propAmm));
-        assertEq(factory.computeAddress(address(this), owner, PUR_ADDR, updaters, pairs), address(propAmm));
+        assertEq(factory.computeAddress(address(this), owner, updaters, pairs), address(propAmm));
 
         propAmm.addPair(_token("token-a"), _token("token-b"), vault);
         assertEq(propAmm.getPairs().length, 2);
@@ -541,7 +486,7 @@ contract PropAMMFactoryTest is Test {
         factory.disableCreation();
 
         assertFalse(factory.creationDisabled());
-        factory.createPropAMM(owner, PUR_ADDR, updaters, pairs);
+        factory.createPropAMM(owner, updaters, pairs);
         assertEq(factory.allPropAMMsLength(), 1);
     }
 
@@ -550,5 +495,11 @@ contract PropAMMFactoryTest is Test {
     function _token(string memory label) internal returns (address t) {
         t = makeAddr(label);
         vm.etch(t, tokenCode);
+    }
+
+    /// A list of one updater.
+    function _rando(address account) internal pure returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = account;
     }
 }

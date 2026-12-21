@@ -5,10 +5,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use ethrex_rpc::{
-    clients::eth::EthClient,
-    types::block_identifier::{BlockIdentifier, BlockTag},
-};
+use ethrex_rpc::clients::eth::EthClient;
 use eyre::{Result, WrapErr, ensure, eyre};
 use url::Url;
 
@@ -17,8 +14,8 @@ use crate::{
     cli::{
         Args, Mode, apply_file_settings, refuse_backoffice_flags_in_enclave,
         refuse_backoffice_in_node_mode, refuse_breakers_in_node_mode,
-        refuse_open_backoffice_in_enclave, removed_vars_error, removed_vars_present,
-        should_serve_metrics, validate_mode,
+        refuse_open_backoffice_in_enclave, refuse_removed_vars, should_serve_metrics,
+        validate_mode,
     },
     config, exporter, head, metrics,
     node::push_update,
@@ -174,8 +171,7 @@ async fn run_inner(
     let mut tasks = Tasks::default();
     // Refused before anything connects: a leftover key is a live credential, and the run
     // it would have authenticated must not start.
-    let removed = removed_vars_present();
-    ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+    refuse_removed_vars(|name| std::env::var_os(name))?;
 
     // One ctrl-c listener for the whole process, raised into a value every pair observes
     // whenever it next looks — including a pair between restarts, which has no future of
@@ -416,7 +412,7 @@ async fn run_inner(
     // local, cheap and deterministic, while the RPC calls below are slow and can fail
     // transiently. Behind them this error would be unreachable by the only person it is
     // written for — whoever has no builders configured would first have to get an RPC up,
-    // the registry deployed and the updaters authorized to be told so.
+    // the PropAMM deployed and the updaters authorized to be told so.
     // With a backoffice an empty config is a fresh server about to be configured through
     // its API. Without one it is the mistake it has always been.
     let backoffice_bound = backoffice_addr.is_some();
@@ -454,7 +450,7 @@ async fn run_inner(
                 !list.is_empty() || backoffice_bound,
                 "no builders configured in {source}; builder mode has nothing to quote to \
                  without at least one [[builder]] entry (see config.example.toml), or pass \
-                 --mode node to submit updateState transactions to --rpc-url instead"
+                 --mode node to submit update transactions to --rpc-url instead"
             );
             Some((source, Arc::new(config::BuildersConfig { builders: list })))
         }
@@ -512,31 +508,24 @@ async fn run_inner(
         );
     }
     let client = EthClient::new(url).wrap_err("failed to create RPC client")?;
-    let code = client
-        .get_code(args.flags.registry, BlockIdentifier::Tag(BlockTag::Latest))
-        .await
-        .wrap_err("failed to connect to RPC")?;
-    ensure!(
-        !code.is_empty(),
-        "no code at registry {:#x}",
-        args.flags.registry
-    );
-    // Once per process, for both send paths: see SendOpts::chain_id.
+    // Once per process, for both send paths: see SendOpts::chain_id. The first RPC call, so
+    // also the one that says the endpoint is unreachable.
     let chain_id: u64 = client
         .get_chain_id()
         .await
-        .wrap_err("failed to read the chain id")?
+        .wrap_err("failed to connect to RPC: could not read the chain id")?
         .try_into()
         .map_err(|_| eyre!("chain id does not fit a u64"))?;
 
     // Printed on every run, not just --check: the operator sees exactly which lanes, which
     // orientations and which keys are about to publish, before anything is sent.
+    let target_kind = preflight::read_target_kind(&client, config.target).await;
     let report = preflight::build_report(
         &client,
         &config,
-        args.flags.registry,
         |name: &str| key_lookup(name),
         &kinds,
+        target_kind,
     )
     .await?;
     // The report ends in a newline and the output layer adds one per event.
@@ -642,7 +631,6 @@ async fn run_inner(
     record_config(recorder.as_ref(), &shared.snapshot(), "startup");
 
     let opts = SendOpts {
-        registry: args.flags.registry,
         target,
         chain_id,
         no_pin: args.flags.no_pin,
@@ -847,6 +835,7 @@ async fn run_inner(
             tasks.adopt(handle);
         }
         let mut service = Service {
+            target_kind,
             client: client.clone(),
             opts: opts.clone(),
             builders,
@@ -859,7 +848,6 @@ async fn run_inner(
             reload_metrics: metrics.register_reload()?,
             endpoints: endpoints.clone(),
             price_decimals: args.flags.price_decimals,
-            registry: args.flags.registry,
             histories,
             readers,
             recorder: recorder.clone(),
@@ -1453,6 +1441,8 @@ api_key = "k"
         let handle = fx.updater().start(fx.args(&[]));
         fx.builder.wait_for(1, Duration::from_secs(10)).await;
 
+        let code_reads = fx.rpc.calls("eth_getCode").len();
+        assert_eq!(code_reads, 1, "the boot reads the target's code once");
         let line = tokio::time::timeout(Duration::from_secs(10), handle.reload())
             .await
             .expect("the run answers a reload")
@@ -1460,6 +1450,12 @@ api_key = "k"
         assert!(
             line.contains("matches what is running; nothing to do"),
             "{line}"
+        );
+        // The target is fixed at boot, and so is what its code said.
+        assert_eq!(
+            fx.rpc.calls("eth_getCode").len(),
+            code_reads,
+            "a reload read the target's code again"
         );
 
         handle.shutdown();
@@ -1469,6 +1465,39 @@ api_key = "k"
             .expect("stops within 20s")
             .expect("runs and stops cleanly");
         assert_eq!(outcome, Outcome::Success);
+    }
+
+    /// The target's code is read at startup, and only a contract runs: a codeless target, or
+    /// one whose code could not be read, fails `--check` and stops the run before it quotes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_refuses_a_target_that_is_not_a_contract() {
+        use std::time::Duration;
+        let fx = Fixture::spawn("target-code").await;
+        for unreadable in [false, true] {
+            if unreadable {
+                fx.rpc.set_failing("eth_getCode", true);
+            } else {
+                fx.rpc.set_code("0x");
+            }
+            let checked = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&["--check"])).wait(),
+            )
+            .await
+            .expect("--check ends")
+            .expect("--check reports, it does not error");
+            assert_eq!(checked, Outcome::CheckFailed, "unreadable: {unreadable}");
+
+            let run = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&[])).wait(),
+            )
+            .await
+            .expect("refused, not left running");
+            let err = format!("{:#}", run.expect_err("the run refuses it"));
+            assert!(err.contains("preflight failed"), "{err}");
+            assert_eq!(fx.builder.count(), 0, "nothing was quoted");
+        }
     }
 
     /// The handle is shared, never consumed: a caller races `wait()` against a stop trigger
@@ -2277,15 +2306,17 @@ api_key = "k"
         let ten = Duration::from_secs(10);
         assert!(fx.builder.wait_for(1, ten).await, "the lane quotes first");
 
-        // Preflight's read of the target's code: answered only past its 3s bound.
-        fx.rpc.set_delay("eth_getCode", Duration::from_secs(30));
-        let asked = fx.rpc.calls("eth_getCode").len();
+        // Preflight's read of the key's balance: answered only past its 3s bound.
+        fx.rpc.set_delay("eth_getBalance", Duration::from_secs(30));
+        let asked = fx.rpc.calls("eth_getBalance").len();
         let reloading = tokio::spawn({
             let handle = std::sync::Arc::clone(&handle);
             async move { handle.reload().await }
         });
         assert!(
-            fx.rpc.wait_for_calls("eth_getCode", asked + 1, ten).await,
+            fx.rpc
+                .wait_for_calls("eth_getBalance", asked + 1, ten)
+                .await,
             "the reload is waiting on the chain"
         );
 

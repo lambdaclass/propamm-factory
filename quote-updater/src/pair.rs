@@ -951,7 +951,6 @@ pub(crate) async fn collect_prices(
 /// pair-specific.
 #[derive(Clone)]
 pub(crate) struct SendOpts {
-    pub(crate) registry: Address,
     pub(crate) target: Address,
     /// Fetched once at startup: the chain a signer signs for cannot change under a running
     /// process, and leaving it unset costs an eth_chainId inside every signing.
@@ -971,7 +970,7 @@ pub(crate) struct SendOpts {
     /// Where the quote loop records every update it signs, when recording is on. Carried
     /// here for the same reason as `price_decimals`.
     pub(crate) recorder: Option<record::Recorder>,
-    /// Whether each update carries its signing instant as a third slot; see `--quote-id`.
+    /// Whether each update carries its signing instant in its `meta`; see `--quote-id`.
     pub(crate) quote_id: bool,
 }
 
@@ -2084,9 +2083,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2164,9 +2163,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2247,9 +2246,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
