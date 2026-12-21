@@ -11,6 +11,7 @@ abstract contract Quotes is Test {
     uint256 internal constant UPDATE_VERSION = 1;
     uint256 internal constant FLAG_WIDE_MID = 0x01;
     uint256 internal constant FLAG_SIZE_TABLE = 0x02;
+    uint256 internal constant FLAG_ASYM_TABLE = 0x08;
 
     /// A quote header from its fields, with no range checks, so tests can build bad ones.
     function _header(uint256 blockNumber, uint256 version, uint256 flags, uint256 delta, uint256 mid)
@@ -65,6 +66,26 @@ abstract contract Quotes is Test {
         }
         for (uint256 i = 0; i < table.length; i++) {
             ext[base.length + i] = table[i];
+        }
+    }
+
+    /// `_quoteWithTable` with a table per side: `rows0` for takers selling token0, then, under
+    /// `FLAG_ASYM_TABLE`, `rows1`'s words for takers selling token1.
+    function _quoteWithTables(uint256 delta, uint256 mid, uint256[] memory rows0, uint256[] memory rows1)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        uint256[] memory first;
+        (header, first) = _quoteWithTable(delta, mid, rows0);
+        header |= FLAG_ASYM_TABLE << 192;
+        uint256[] memory second = _tableWords(rows1);
+        ext = new uint256[](first.length + second.length);
+        for (uint256 i = 0; i < first.length; i++) {
+            ext[i] = first[i];
+        }
+        for (uint256 i = 0; i < second.length; i++) {
+            ext[first.length + i] = second[i];
         }
     }
 

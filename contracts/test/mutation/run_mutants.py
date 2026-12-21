@@ -496,41 +496,49 @@ MUTANTS = [
             f"{I12}used = _store(pairKeys[i], headers[i], ext, used);\n{I8}}}\n",
         ),
     ),
-    ("latestQuote: omits a wide mid", PROPAMM, drop(f"{I8}if (wide != 0) ext[0] = q.inlineExt[0];\n")),
     (
-        "latestQuote: omits the size table",
+        "latestQuote: omits a wide mid",
         PROPAMM,
-        ("uint256[] memory table = _tableOf(q, header);", "uint256[] memory table = new uint256[](0);"),
+        ("for (uint256 i = 0; i < ext.length; i++) {\n            ext[i] = _ext(q, i);", "for (uint256 i = 1; i < ext.length; i++) {\n            ext[i] = _ext(q, i);"),
+    ),
+    ("latestQuote: omits the size table", PROPAMM, ("ext = new uint256[](at + words);", "ext = new uint256[](at);")),
+    (
+        "latestQuote: omits the second table",
+        PROPAMM,
+        ("(uint256 at, uint256 words,) = _tableSpan(q, header, 1);", "(uint256 at, uint256 words,) = _tableSpan(q, header, 0);"),
     ),
     # Size tables: what `update` stores, and how a stored table prices.
     (
         "size table: reads a first word past the end of ext",
         PROPAMM,
         (
-            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I12}(uint256 n,",
-            f"{I12}(uint256 n,",
+            f"{I8}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I8}(uint256 n,",
+            f"{I8}(uint256 n,",
         ),
     ),
     (
         "size table: reads its words past the end of ext",
         PROPAMM,
-        drop(f"{I12}require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));\n"),
+        drop(f"{I8}require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));\n"),
     ),
     (
         "size table: the last row may take the whole spread",
         PROPAMM,
-        drop(f"{I12}require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));\n"),
+        drop(f"{I8}require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));\n"),
     ),
     ("size table: the first row's charge is checked, not the last's", SIZE_TABLE, ("return prevCharge * UNIT;", "return (w[0] & FIELD_MASK) * UNIT;")),
     (
         "size table: stored over a wide mid",
         PROPAMM,
-        ("uint256 from = flags & FLAG_WIDE_MID;", "uint256 from = 0;"),
+        (
+            "if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);",
+            "if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, 0, delta);",
+        ),
     ),
     (
         "size table: read from under a wide mid",
         PROPAMM,
-        ("uint256 from = uint8(header >> 192) & FLAG_WIDE_MID;", "uint256 from = 0;"),
+        ("at = flags & FLAG_WIDE_MID;", "at = 0;"),
     ),
     (
         "size table: words past the fourth read as zero",
@@ -720,6 +728,35 @@ MUTANTS = [
     ("size table: quoteFillable starts from no fills", SIZE_TABLE, ("uint256 pos = filled;", "uint256 pos = 0;")),
     ("size table: quoteFillable stops at a row it fills exactly", SIZE_TABLE, ("if (budget / rate < endAt - pos) return", "if (budget / rate <= endAt - pos) return")),
     ("size table: quoteFillable offers a unit past the budget", SIZE_TABLE, ("if (budget / rate < endAt - pos) return (worth * rate + budget, rate);", "if (budget / rate < endAt - pos) return (worth * rate + budget + rate, rate);")),
+    # A table per side (FLAG_ASYM_TABLE): stored after the first, read by side 1 only.
+    (
+        "asym table: taken without a first table",
+        PROPAMM,
+        ("flags & ~SUPPORTED_FLAGS == 0 && (flags & FLAG_ASYM_TABLE == 0 || flags & FLAG_SIZE_TABLE != 0)", "flags & ~SUPPORTED_FLAGS == 0"),
+    ),
+    (
+        "asym table: the reserved retail flag is taken",
+        PROPAMM,
+        ("SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;", "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE | 0x04;"),
+    ),
+    (
+        "asym table: the second table is neither checked nor stored",
+        PROPAMM,
+        drop(f"{I8}if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);\n"),
+    ),
+    (
+        "asym table: stored over the first table",
+        PROPAMM,
+        (
+            "if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);",
+            "if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, flags & FLAG_WIDE_MID, delta);",
+        ),
+    ),
+    ("asym table: side 1 reads the first table", PROPAMM, ("if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {", "if (false) {")),
+    ("asym table: the sides read each other's table", PROPAMM, ("if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {", "if (side == 0 && flags & FLAG_ASYM_TABLE != 0) {")),
+    ("asym table: the second table starts where the first does", PROPAMM, drop(f"{I12}at += words;\n")),
+    ("asym table: the second table's first word is the first's", PROPAMM, drop(f"{I12}first = _ext(q, at);\n")),
+    ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, p.side);", "_quoteOf(p.pairKey, 0);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (

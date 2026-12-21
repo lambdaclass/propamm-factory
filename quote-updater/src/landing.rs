@@ -201,7 +201,7 @@ fn held_at(
     header: U256,
     ext: &[U256],
     signed: &HashSet<(U256, U256)>,
-    table: Option<&crate::size_table::SizeTable>,
+    table: Option<&crate::size_table::SizeCharges>,
 ) -> Held {
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
         return Held::Missed;
@@ -425,11 +425,11 @@ mod tests {
     #[test]
     fn a_pair_with_size_charges_lands_only_its_own_table() {
         const BLOCK: u64 = 1_000;
-        let parse = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let parse = |text: &str| crate::size_table::SizeCharges::parse(text).unwrap();
         let (own, other) = (parse("10:0, rest:5"), parse("10:0, rest:6"));
         let (delta, mid) = (U256::from(5), U256::from(4_000));
         let signed: HashSet<(U256, U256)> = [(delta, mid)].into();
-        let stored = |table: Option<&crate::size_table::SizeTable>| {
+        let stored = |table: Option<&crate::size_table::SizeCharges>| {
             crate::update::encode_quote(BLOCK, delta, mid, table).unwrap()
         };
         let held =
@@ -444,6 +444,22 @@ mod tests {
         let mut whole = stored(Some(&own));
         whole.ext[0] ^= (U256::from(500u64) ^ U256::from(1_000_000u64)) << 40;
         assert_eq!(held(whole), Held::Unsignable);
+
+        // A table per side lands only as both: the first alone, or the two the other way
+        // round, is a shape it signs under other settings.
+        let table = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let sides = |side0: &str, side1: &str| {
+            crate::size_table::SizeCharges::by_side(table(side0), table(side1)).unwrap()
+        };
+        let own = sides("10:0, rest:5", "rest:3");
+        let held =
+            |q: crate::update::EncodedQuote| held_at(BLOCK, q.header, &q.ext, &signed, Some(&own));
+        assert_eq!(held(stored(Some(&own))), Held::Signed);
+        assert_eq!(held(stored(Some(&parse("10:0, rest:5")))), Held::Unsigned);
+        assert_eq!(
+            held(stored(Some(&sides("rest:3", "10:0, rest:5")))),
+            Held::Unsigned
+        );
     }
 
     /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own

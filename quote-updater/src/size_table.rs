@@ -15,6 +15,11 @@
 //! The table goes in the update's `ext` under `FLAG_SIZE_TABLE`, after the wide `mid` when
 //! there is one: the row count in bits 240..247 of the first word, then six 40-bit rows to a
 //! word, `end (20) | charge (20)`, both in millionths. The last row's end is zero.
+//!
+//! A pair may charge each side its own table (`size_charges_selling_base`,
+//! `size_charges_buying_base`): the update then also sets `FLAG_ASYM_TABLE`, and the second
+//! side's table follows the first's. One table covers takers selling token0, the other takers
+//! selling token1 ([`SizeCharges`]).
 
 use ethrex_common::U256;
 use eyre::{Result, WrapErr, ensure};
@@ -38,6 +43,9 @@ const COUNT_SHIFT: usize = 240;
 /// `mid` without spilling. The contract takes up to 255; this is the updater's cap, and
 /// raising it needs no contract change.
 pub(crate) const MAX_ROWS: usize = 18;
+/// The most words a pair's tables may take together, for the same reason: a table per side
+/// is up to six rows a word each, and both fit in these three.
+pub(crate) const MAX_WORDS: usize = MAX_ROWS / ROWS_PER_WORD;
 /// The bits `PropAMM` counts a block's fills in, and the most a vault it prices a size table
 /// against may hold of the token it pays out: `FILL_MASK`.
 pub(crate) const FILL_BITS: usize = 104;
@@ -50,10 +58,102 @@ struct Row {
     charge: u32,
 }
 
-/// A pair's size charges, parsed and in order.
+/// One size table, parsed and in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SizeTable {
     rows: Vec<Row>,
+}
+
+/// A pair's size charges as its updates carry them: one table both sides pay, or a table per
+/// side, which the update carries under `FLAG_ASYM_TABLE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SizeCharges {
+    /// The table takers selling token0 pay, then the one takers selling token1 pay: the same
+    /// table twice when both sides pay one, which an update carries once.
+    sides: [SizeTable; 2],
+}
+
+impl SizeCharges {
+    /// One table, `size_charges`, for both sides.
+    pub fn parse(text: &str) -> Result<SizeCharges> {
+        SizeTable::parse(text).map(SizeCharges::both)
+    }
+
+    pub(crate) fn both(table: SizeTable) -> SizeCharges {
+        SizeCharges {
+            sides: [table.clone(), table],
+        }
+    }
+
+    /// A table for takers selling token0 and one for takers selling token1; two equal tables
+    /// are one table both sides pay. Refuses two that take more than [`MAX_WORDS`] together.
+    pub fn by_side(side0: SizeTable, side1: SizeTable) -> Result<SizeCharges> {
+        let charges = SizeCharges {
+            sides: [side0, side1],
+        };
+        let words = charges.words().len();
+        ensure!(
+            words <= MAX_WORDS,
+            "the two sides' tables take {words} words together, more than the {MAX_WORDS} a \
+             pair may publish: {} rows over both sides, six to a word for each side",
+            charges.sides[0].rows.len() + charges.sides[1].rows.len()
+        );
+        Ok(charges)
+    }
+
+    /// Whether the sides pay different tables, so the update carries both under
+    /// `FLAG_ASYM_TABLE`.
+    pub(crate) fn asymmetric(&self) -> bool {
+        self.sides[0] != self.sides[1]
+    }
+
+    /// The words the update's `ext` carries: the first table's, then, when the sides differ,
+    /// the second's.
+    pub(crate) fn words(&self) -> Vec<U256> {
+        let mut words = self.sides[0].words();
+        if self.asymmetric() {
+            words.extend(self.sides[1].words());
+        }
+        words
+    }
+
+    /// The charges at the start of `words` as `PropAMM` reads them, two tables under
+    /// `asymmetric`, and the words they take; `None` for any this updater never publishes: a
+    /// table [`SizeTable::from_words`] refuses, two equal tables under `FLAG_ASYM_TABLE`, which
+    /// it publishes as one, or two past [`MAX_WORDS`].
+    pub(crate) fn from_words(words: &[U256], asymmetric: bool) -> Option<(SizeCharges, usize)> {
+        let (first, len) = SizeTable::from_words(words)?;
+        if !asymmetric {
+            return Some((SizeCharges::both(first), len));
+        }
+        let (second, more) = SizeTable::from_words(&words[len..])?;
+        (first != second && len + more <= MAX_WORDS).then_some((
+            SizeCharges {
+                sides: [first, second],
+            },
+            len + more,
+        ))
+    }
+
+    /// The most any part of a fill pays on top of `delta`, on either side.
+    fn top_charge(&self, price_decimals: u32) -> U256 {
+        self.sides[0]
+            .top_charge(price_decimals)
+            .max(self.sides[1].top_charge(price_decimals))
+    }
+
+    /// The charges as they are published: `10:0, 30:2, rest:5`, or each side's.
+    pub(crate) fn describe(&self) -> String {
+        if self.asymmetric() {
+            format!(
+                "takers selling token0 {}; selling token1 {}",
+                self.sides[0].describe(),
+                self.sides[1].describe()
+            )
+        } else {
+            self.sides[0].describe()
+        }
+    }
 }
 
 impl SizeTable {
@@ -222,12 +322,12 @@ impl SizeTable {
 }
 
 /// Refuses a spread `PropAMM` would refuse: `delta` (scaled by `10^price_decimals`), with
-/// the pair's top size charge on top, must stay below one whole unit, or a fill in that row
-/// would pay out nothing. The one rule the core's backstop, `encode_quote` and
+/// the pair's top size charge on either side on top, must stay below one whole unit, or a fill
+/// in that row would pay out nothing. The one rule the core's backstop, `encode_quote` and
 /// `decode_quote` all apply.
 pub(crate) fn check_spread(
     delta: U256,
-    table: Option<&SizeTable>,
+    table: Option<&SizeCharges>,
     price_decimals: u32,
 ) -> Result<()> {
     let unit = crate::config::spread_scale(price_decimals);
@@ -406,6 +506,7 @@ mod tests {
 
         let unit = U256::exp10(18);
         let top = U256::from(500_000_000_000_000u64);
+        let three = SizeCharges::both(three);
         check_spread(unit - top - 1, Some(&three), 18).unwrap();
         let err = format!(
             "{:#}",
@@ -482,5 +583,88 @@ mod tests {
         ] {
             assert_eq!(SizeTable::from_words(&[bad]), None, "{bad:#x}");
         }
+    }
+
+    fn by_side(side0: &str, side1: &str) -> SizeCharges {
+        SizeCharges::by_side(table(side0), table(side1)).unwrap()
+    }
+
+    /// Two different tables ride one after the other, side 0's first, and read back only as
+    /// this updater publishes them: under `FLAG_ASYM_TABLE` and different. Two equal tables
+    /// are one table, published once.
+    #[test]
+    fn a_table_per_side_rides_side_zero_first_and_reads_back_only_as_published() {
+        let charges = by_side("10:0, 30:2, rest:5", "rest:3");
+        assert!(charges.asymmetric());
+        let words = charges.words();
+        assert_eq!(
+            words,
+            [table("10:0, 30:2, rest:5").words(), table("rest:3").words()].concat()
+        );
+        assert_eq!(
+            SizeCharges::from_words(&words, true),
+            Some((charges.clone(), 2))
+        );
+        // Read as one table, the first is all there is, and the second word is left over.
+        assert_eq!(
+            SizeCharges::from_words(&words, false),
+            Some((SizeCharges::parse("10:0, 30:2, rest:5").unwrap(), 1))
+        );
+        assert_eq!(SizeCharges::from_words(&words[..1], true), None);
+        // The other way round is another pair of tables.
+        let swapped = by_side("rest:3", "10:0, 30:2, rest:5");
+        assert_ne!(swapped, charges);
+        assert_eq!(swapped.words()[0], table("rest:3").words()[0]);
+
+        let same = by_side("rest:3", "rest:3");
+        assert!(!same.asymmetric());
+        assert_eq!(same, SizeCharges::parse("rest:3").unwrap());
+        assert_eq!(same.words(), table("rest:3").words());
+        let twice = [table("rest:3").words(), table("rest:3").words()].concat();
+        assert_eq!(SizeCharges::from_words(&twice, true), None);
+    }
+
+    /// Both sides' tables fit three words together, like one table's eighteen rows.
+    #[test]
+    fn two_tables_take_at_most_three_words() {
+        let rows = |n: usize| {
+            (1..=n)
+                .map(|i| format!("{i}:{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(by_side(&rows(6), &rows(12)).words().len(), 3);
+        assert_eq!(by_side(&rows(12), &rows(6)).words().len(), 3);
+        let err = format!(
+            "{:#}",
+            SizeCharges::by_side(table(&rows(7)), table(&rows(12))).unwrap_err()
+        );
+        assert!(err.contains("take 4 words together"), "{err}");
+        // Equal, they are one table: eighteen rows, three words.
+        assert_eq!(by_side(&rows(18), &rows(18)).words().len(), 3);
+
+        let four = [table(&rows(7)).words(), table(&rows(12)).words()].concat();
+        assert_eq!(four.len(), 4);
+        assert_eq!(SizeCharges::from_words(&four, true), None);
+    }
+
+    /// The spread check holds `delta` below a unit beside either side's top charge, and the
+    /// log says which side pays what.
+    #[test]
+    fn either_sides_top_charge_bounds_the_spread() {
+        let unit = U256::exp10(18);
+        for charges in [
+            by_side("10:1, rest:5", "rest:9"),
+            by_side("rest:9", "10:1, rest:5"),
+        ] {
+            let top = U256::from(900_000_000_000_000u64);
+            check_spread(unit - top - 1, Some(&charges), 18).unwrap();
+            assert!(check_spread(unit - top, Some(&charges), 18).is_err());
+        }
+        assert_eq!(
+            by_side("10:1, rest:5", "rest:9").describe(),
+            "takers selling token0 10:1, rest:5; selling token1 rest:9"
+        );
+        assert_eq!(by_side("rest:9", "rest:9").describe(), "rest:9");
     }
 }

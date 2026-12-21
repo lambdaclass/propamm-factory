@@ -3,7 +3,7 @@ pragma solidity ^0.8.35;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {PropAMM, FilledOverflow, InvalidExtLength, SpreadTooWide} from "../src/PropAMM.sol";
+import {PropAMM, FilledOverflow, InvalidExtLength, SpreadTooWide, UnsupportedUpdateFlags} from "../src/PropAMM.sol";
 import {InvalidSizeTable, MalformedSizeTable} from "../src/SizeTable.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {Quotes} from "./utils/Quotes.sol";
@@ -652,8 +652,248 @@ contract PropAMMSizeTableTest is Quotes {
     }
 
     //------------------------------
+    // FLAG_ASYM_TABLE: a table per side
+    //------------------------------
+
+    /// The per-side vector shared with `quote-updater` (`update.rs`): the size-table vector with
+    /// `rest:3` for takers selling token1.
+    function test_vectors_tablePerSide() public {
+        vm.roll(24_000_000);
+        uint256 header = 0x0000016e3600010a0001c6bf526340000000000000000056bc75e2d631000000;
+        uint256[] memory ext = new uint256[](2);
+        ext[0] = 0x000300000000000000000000000000000000000001f4493e0000c8186a000000;
+        ext[1] = 0x000100000000000000000000000000000000000000000000000000000000012c;
+        (uint256 built, uint256[] memory builtExt) = _quoteWithTables(DELTA, MID, _steps(), _flat(300));
+        assertEq(header, built, "header");
+        assertEq(ext, builtExt, "ext");
+        _send(wethUsdt, header, ext);
+        assertEq(amm.quote(WETH, USDT, 8_000e18), _usdt(8_000, DELTA + 1e14));
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
+    }
+
+    /// Takers selling token0 (WETH here) pay the first table, takers selling token1 the second.
+    function test_asym_eachSideReadsItsOwnTable() public {
+        _publishBySide(DELTA, _steps(), _flat(300));
+        // 8,000 WETH is 20% of the USDT: half free, half at 2 bp.
+        assertEq(amm.quote(WETH, USDT, 8_000e18), _usdt(8_000, DELTA + 1e14));
+        // 12.8M USDT is 20% of the WETH, at 3 bp all the way.
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
+
+        _publishBySide(DELTA, _flat(300), _steps());
+        assertEq(amm.quote(WETH, USDT, 8_000e18), _usdt(8_000, DELTA + 3e14));
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 1e14));
+    }
+
+    /// Each side prices, fills, counts and caps exactly as a quote carrying only its own table:
+    /// the same answers from `quote`, `quoteFillable` and `swap`, one fill after another.
+    function testFuzz_asym_eachSideIsItsOwnTableAlone(uint256 seed, uint256 x, uint256 y, uint256 want, bool sell0)
+        public
+    {
+        uint256[] memory rows0 = _random(seed, 1 + seed % 15);
+        uint256[] memory rows1 = _random(uint256(keccak256(abi.encode(seed, "side 1"))), 1 + (seed >> 4) % 15);
+        uint256 before = vm.snapshotState();
+        _publishBySide(DELTA, rows0, rows1);
+        uint256[] memory bySide = _sideAnswers(sell0, x, y, want);
+        vm.revertToState(before);
+        _publish(DELTA, sell0 ? rows0 : rows1);
+        assertEq(bySide, _sideAnswers(sell0, x, y, want));
+    }
+
+    /// The second table starts where the first ends, after any wide `mid`: with a wide `mid` and a
+    /// three-word first table it is `ext[4]`, the first word in `overflowExt`. `latestQuote` hands
+    /// both back as sent, and each side prices from its own.
+    function test_asym_theSecondTableStartsWhereTheFirstEnds() public {
+        for (uint256 wide = 0; wide < 2; wide++) {
+            for (uint256 words0 = 1; words0 <= 3; words0++) {
+                _nextBlock();
+                uint256 mid = wide == 1 ? uint256(type(uint128).max) + 1 : MID;
+                (uint256 header, uint256[] memory ext) = _quoteWithTables(DELTA, mid, _ladder(6 * words0), _flat(300));
+                assertEq(ext.length, wide + words0 + 1);
+                _send(wethUsdt, header, ext);
+
+                (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(wethUsdt);
+                assertEq(storedHeader, header, "header");
+                assertEq(stored, ext, "ext");
+                assertEq(_storedExt(wethUsdt, wide + words0), ext[wide + words0], "second table's word");
+
+                // Worth 1.6 USDT at MID; one wei is worth about 340 at the wide `mid`.
+                uint256 weth = wide == 1 ? 1 : 1e15;
+                uint256 sold0 = amm.quote(WETH, USDT, weth);
+                uint256 sold1 = amm.quote(USDT, WETH, 12_800_000e6);
+                uint256 before = vm.snapshotState();
+                (header, ext) = _quoteWithTable(DELTA, mid, _ladder(6 * words0));
+                _send(wethUsdt, header, ext);
+                assertEq(amm.quote(WETH, USDT, weth), sold0, "side 0");
+                (header, ext) = _quoteWithTable(DELTA, mid, _flat(300));
+                _send(wethUsdt, header, ext);
+                assertEq(amm.quote(USDT, WETH, 12_800_000e6), sold1, "side 1");
+                vm.revertToState(before);
+            }
+        }
+    }
+
+    /// A quote's flags say which stored words are its tables, whatever earlier quotes left behind.
+    function test_asym_aLaterQuoteReadsOnlyItsOwnTables() public {
+        _publishBySide(DELTA, _ladder(12), _flat(300));
+
+        // One table: both sides read it, and the second table's word left in storage is not read.
+        _nextBlock();
+        _publish(DELTA, _steps());
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 1e14));
+        (, uint256[] memory stored) = amm.latestQuote(wethUsdt);
+        assertEq(stored.length, 1);
+
+        // Two tables again, the first now one word: the second lands where the first's second
+        // word was.
+        _nextBlock();
+        _publishBySide(DELTA, _steps(), _flat(500));
+        assertEq(amm.quote(WETH, USDT, 8_000e18), _usdt(8_000, DELTA + 1e14));
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 5e14));
+        (, stored) = amm.latestQuote(wethUsdt);
+        assertEq(stored.length, 2);
+    }
+
+    /// `FLAG_ASYM_TABLE` adds a table to `FLAG_SIZE_TABLE`'s; alone it is a flag this
+    /// implementation cannot price. `0x04` is reserved and refused too.
+    function test_asym_refusesASecondTableWithoutAFirst() public {
+        uint256[] memory words = _tableWords(_steps());
+        _expectFlagsRefused(FLAG_ASYM_TABLE, words);
+        _expectFlagsRefused(FLAG_SIZE_TABLE | 0x04, words);
+        _expectFlagsRefused(FLAG_SIZE_TABLE | 0x04 | FLAG_ASYM_TABLE, _concat(words, words));
+    }
+
+    /// The second table is checked as the first is: its count, its rows, its top charge with
+    /// `delta`, and the words its count calls for.
+    function test_asym_refusesAMalformedSecondTable() public {
+        uint256[] memory first = _tableWords(_steps());
+        uint256[] memory none = new uint256[](1);
+        none[0] = _row(0, 100);
+        _expectBySideRefused(DELTA, _concat(first, none), abi.encodeWithSelector(MalformedSizeTable.selector, 0));
+
+        uint256[] memory unordered = _steps();
+        unordered[1] = _row(50_000, 200);
+        _expectBySideRefused(
+            DELTA, _concat(first, _tableWords(unordered)), abi.encodeWithSelector(InvalidSizeTable.selector, 1)
+        );
+
+        _expectBySideRefused(
+            DELTA,
+            _concat(first, _tableWords(_flat(999_500))),
+            abi.encodeWithSelector(SpreadTooWide.selector, DELTA + 999_500e12)
+        );
+        // The first table's top charge is fine at that delta; the second's is not.
+        _expectBySideRefused(
+            SPREAD_SCALE - 400e12,
+            _concat(_tableWords(_flat(100)), _tableWords(_flat(400))),
+            abi.encodeWithSelector(SpreadTooWide.selector, SPREAD_SCALE)
+        );
+
+        _expectBySideRefused(DELTA, first, abi.encodeWithSelector(InvalidExtLength.selector, 2, 1));
+        uint256[] memory eight = _tableWords(_ladder(8));
+        uint256[] memory short = new uint256[](1);
+        short[0] = eight[0];
+        _expectBySideRefused(DELTA, _concat(first, short), abi.encodeWithSelector(InvalidExtLength.selector, 3, 2));
+
+        // A word past both tables.
+        uint256[] memory extra = _concat(_concat(first, _tableWords(_flat(300))), new uint256[](1));
+        _expectBySideRefused(DELTA, extra, abi.encodeWithSelector(InvalidExtLength.selector, 2, 3));
+    }
+
+    /// In a batch each quote reads its own tables, two or one, and the next quote's words start
+    /// after them.
+    function test_asym_updateManyReadsEachQuotesTables() public {
+        uint256[] memory keys = new uint256[](2);
+        keys[0] = wethUsdt;
+        keys[1] = wethUsdc;
+        uint256[] memory headers = new uint256[](2);
+        uint256[] memory first;
+        uint256[] memory second;
+        (headers[0], first) = _quoteWithTables(DELTA, MID, _ladder(8), _flat(300));
+        (headers[1], second) = _quoteWithTables(DELTA, uint256(type(uint128).max) + 1, _flat(100), _steps());
+        vm.prank(updater);
+        amm.updateMany(keys, headers, _now(), _concat(first, second), "");
+
+        (uint256 usdtHeader, uint256[] memory usdtExt) = amm.latestQuote(wethUsdt);
+        assertEq(usdtHeader, headers[0]);
+        assertEq(usdtExt, first);
+        (uint256 usdcHeader, uint256[] memory usdcExt) = amm.latestQuote(wethUsdc);
+        assertEq(usdcHeader, headers[1]);
+        assertEq(usdcExt, second);
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
+    }
+
+    /// Fills on one side leave the other side's table where it started.
+    function test_asym_eachSideCountsOnItsOwnTable() public {
+        _publishBySide(DELTA, _steps(), _steps());
+        _swap(WETH, USDT, 12_000e18);
+        assertEq(amm.quote(USDT, WETH, 6_400_000e6), _weth(4_000, DELTA));
+        assertEq(amm.quote(WETH, USDT, 4_000e18), _usdt(4_000, DELTA + 5e14));
+    }
+
+    //------------------------------
     // Helpers
     //------------------------------
+
+    /// One row: `charge` millionths at every size.
+    function _flat(uint256 charge) internal pure returns (uint256[] memory r) {
+        r = new uint256[](1);
+        r[0] = _row(0, charge);
+    }
+
+    function _publishBySide(uint256 delta, uint256[] memory rows0, uint256[] memory rows1) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithTables(delta, MID, rows0, rows1);
+        _send(wethUsdt, header, ext);
+    }
+
+    /// What one side answers: a quote, the fillable part of `want` and its output, then a fill of
+    /// `x` and a quote of `y` after it.
+    function _sideAnswers(bool sell0, uint256 x, uint256 y, uint256 want) internal returns (uint256[] memory r) {
+        (address tokenIn, address tokenOut) = _tokens(sell0);
+        x = _amount(sell0, x);
+        y = _amount(sell0, y);
+        r = new uint256[](5);
+        r[0] = amm.quote(tokenIn, tokenOut, x);
+        (r[1], r[2]) =
+            amm.quoteFillable(tokenIn, tokenOut, sell0 ? bound(want, 1, 80_000e18) : bound(want, 1, 128_000_000e6));
+        r[3] = _swap(tokenIn, tokenOut, x);
+        r[4] = amm.quote(tokenIn, tokenOut, y);
+    }
+
+    /// Word `i` of a pair's stored `ext`, read from storage: `inlineExt` for the first four,
+    /// `overflowExt` past them.
+    function _storedExt(uint256 key, uint256 i) internal view returns (uint256) {
+        bytes32 base = keccak256(abi.encode(key, QUOTES_SLOT));
+        if (i < 4) return uint256(vm.load(address(amm), bytes32(uint256(base) + 1 + i)));
+        return uint256(vm.load(address(amm), keccak256(abi.encode(i, bytes32(uint256(base) + 5)))));
+    }
+
+    function _expectFlagsRefused(uint256 flags, uint256[] memory ext) internal {
+        vm.prank(updater);
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, flags));
+        amm.update(wethUsdt, _header(vm.getBlockNumber(), UPDATE_VERSION, flags, DELTA, MID), _now(), ext, "");
+    }
+
+    function _expectBySideRefused(uint256 delta, uint256[] memory ext, bytes memory reason) internal {
+        uint256 header = _header(vm.getBlockNumber(), UPDATE_VERSION, FLAG_SIZE_TABLE | FLAG_ASYM_TABLE, delta, MID);
+        vm.prank(updater);
+        vm.expectRevert(reason);
+        amm.update(wethUsdt, header, _now(), ext, "");
+    }
+
+    function _concat(uint256[] memory a, uint256[] memory b) internal pure returns (uint256[] memory c) {
+        c = new uint256[](a.length + b.length);
+        for (uint256 i = 0; i < a.length; i++) {
+            c[i] = a[i];
+        }
+        for (uint256 i = 0; i < b.length; i++) {
+            c[a.length + i] = b[i];
+        }
+    }
+
+    /// The expected WETH out of selling `weth` whole WETH's worth of USDT at `spread`.
+    function _weth(uint256 weth, uint256 spread) internal pure returns (uint256) {
+        return weth * 1e18 * (SPREAD_SCALE - spread) / 1e18;
+    }
 
     /// First 10% of the vault free, 10% to 30% at 2 bp, above that 5 bp.
     function _steps() internal pure returns (uint256[] memory r) {

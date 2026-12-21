@@ -42,14 +42,16 @@ bit 255        208 207   200 199   192 191     128 127          0
 
 `delta` and `mid` are at 1e18, so an inline `mid` covers prices up to ~3.4e20 whole `token1` per
 `token0`. `version` is 1. Flag `0x01` is a `mid` too wide for 128 bits, which then travels as
-the quote's first `ext` word; flag `0x02` is a size table, whose words follow it (see below).
-Each feature takes the next flag bit and appends its words to `ext` in bit order, and an
-implementation rejects any bit it does not know. `meta` is the updater's own data (a quote id)
+the quote's first `ext` word; flag `0x02` is a size table, whose words follow it, and flag
+`0x08` a second one, for takers selling token1 (see below). Each feature takes the next flag bit
+and appends its words to `ext` in bit order, and an implementation rejects any bit it does not
+know: `0x04`, held for retail flow, and `0x10` to `0x80` are refused today, and so is `0x08`
+without `0x02`. `meta` is the updater's own data (a quote id)
 and is not stored. A quote lands only from an updater, only in the block its
 header names, and only while `block.timestamp <= maxTs`: the block number keeps it from pricing in
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
-unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table whose last row
+unknown flag, a `delta` below one, a nonzero `mid`, well-formed size tables whose last row
 leaves `delta` plus its charge below one, exactly the `ext` its flags call for), so a
 stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
 vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
@@ -140,6 +142,16 @@ priced under a table and paying the same token out of the same vault are counted
 order pays no less than the whole would, split across pairs too. A table of `n` rows
 (1 to 255) takes `ceil(n / 6)` words, with `n` in bits 240 to 247 of the first; `SizeTable.sol`
 has the rest of the layout, and "Size charges" in [the manual](manual.md) how to set one.
+
+One table prices both directions. Under flag `0x08` the update carries a table per side: the
+`0x02` table prices takers selling token0, and a second, after its words and checked the same
+way, takers selling token1. The shares a table reads follow the token the vault pays out, so one
+table already charges the side that drains a scarce token sooner; what it cannot do is charge
+only the side that adds to a position the vault holds, which a table per side can. Each `ext`
+word is stored at its place in the quote's own `ext`, so the second table starts at word
+`wide + words of the first`. A taker selling token0 reads its table as under one; a taker
+selling token1 reads one slot more, the first table's first word, to find where its own starts.
+`latestQuote` returns both tables as sent.
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
 

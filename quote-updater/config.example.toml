@@ -382,6 +382,14 @@ max_deviation = "0.002"
 # reads size tables, which `--check` asks.
 # See "Size charges" in docs/manual.md.
 # size_charges = "10:0, 30:2, rest:5"
+#
+# Optional: a table for one side only, in place of `size_charges` there. Takers selling the
+# base, here, pay 50 bp past 5% of the vault; takers buying it keep `size_charges`. One of
+# these alone, with no `size_charges`, is refused: the other side has no table. Both sides'
+# tables take at most three words together, six rows a word each. Needs a PropAMM that reads
+# a table per side. See "A table per side" in docs/manual.md.
+# size_charges_selling_base = "5:0, rest:50"
+# size_charges_buying_base = "10:0, 30:2, rest:5"
 
 # A pair priced by a pricing kind a binary registered (docs/building-your-own.md),
 # the same way `feed`, `fixed` and `volatile` are. A stanza naming a kind its

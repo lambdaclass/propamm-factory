@@ -18,7 +18,7 @@ use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::clients::eth::{EthClient, Overrides};
 use eyre::{Result, WrapErr, ensure, eyre};
 
-use crate::size_table::SizeTable;
+use crate::size_table::SizeCharges;
 use crate::{
     config::MidBand,
     feed::PriceSample,
@@ -29,12 +29,13 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 
 /// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
 /// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
-/// `UPDATE_VERSION`, `FLAG_WIDE_MID`, `FLAG_SIZE_TABLE` and `SPREAD_SCALE` in
+/// `UPDATE_VERSION`, `FLAG_WIDE_MID`, `FLAG_SIZE_TABLE`, `FLAG_ASYM_TABLE` and `SPREAD_SCALE` in
 /// `contracts/src/PropAMM.sol`; the test vectors shared with `PropAMMOracle.t.sol` and
 /// `PropAMMSizeTable.t.sol` pin both sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
 pub const FLAG_SIZE_TABLE: u8 = 0x02;
+pub const FLAG_ASYM_TABLE: u8 = 0x08;
 pub(crate) const BLOCK_SHIFT: usize = 208;
 const VERSION_SHIFT: usize = 200;
 const FLAGS_SHIFT: usize = 192;
@@ -54,14 +55,14 @@ pub const BLOCK_TIME_SECS: u64 = 12;
 /// the one the update's header names, so `update` would revert `WrongBlock` under estimation.
 pub const UPDATE_GAS_LIMIT: u64 = 120_000;
 
-/// What each word of a size table raises the limit by. The first update to write a word pays
+/// What each word of a pair's size tables raises the limit by. The first update to write a word pays
 /// for a fresh storage slot, 22,100 gas, plus the checks on its rows, and the limit is not
 /// estimated.
 pub const SIZE_TABLE_WORD_GAS: u64 = 25_000;
 
 /// The gas limit of one update: [`UPDATE_GAS_LIMIT`], raised for each word of the pair's size
-/// table.
-pub fn update_gas_limit(table: Option<&SizeTable>) -> u64 {
+/// tables.
+pub fn update_gas_limit(table: Option<&SizeCharges>) -> u64 {
     UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS * table.map_or(0, |table| table.words().len() as u64)
 }
 
@@ -110,7 +111,7 @@ pub struct UpdateParams {
     pub lane: U256,
     pub chain_id: u64,
     /// The pair's size charges, published with every update; `None` for a pair without any.
-    pub size_table: Option<Arc<SizeTable>>,
+    pub size_table: Option<Arc<SizeCharges>>,
 }
 
 /// What each update derives from the latest (parent) block: the block its header names (the
@@ -202,22 +203,23 @@ pub fn ensure_fits_header(delta: U256) -> Result<()> {
 
 /// One quote as `PropAMM.update` takes it: the header word, and the `ext` words its flags call
 /// for: the full `mid` under `FLAG_WIDE_MID`, then the size table's words under
-/// `FLAG_SIZE_TABLE`.
+/// `FLAG_SIZE_TABLE`, then the second side's under `FLAG_ASYM_TABLE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedQuote {
     pub header: U256,
     pub ext: Vec<U256>,
 }
 
-/// The quote for `block` at `delta` and `mid`, with the pair's size table when it has one.
-/// Refuses what `PropAMM._store` would revert on (a block past 48 bits, a `delta` that with
-/// the table's top charge on top is not below one whole unit, a zero `mid`), so a quote that
-/// cannot land is never signed.
+/// The quote for `block` at `delta` and `mid`, with the pair's size tables when it has them:
+/// one, or one per side under `FLAG_ASYM_TABLE` when the sides differ. Refuses what
+/// `PropAMM._store` would revert on (a block past 48 bits, a `delta` that with either side's
+/// top charge on top is not below one whole unit, a zero `mid`), so a quote that cannot land
+/// is never signed.
 pub fn encode_quote(
     block: u64,
     delta: U256,
     mid: U256,
-    table: Option<&SizeTable>,
+    table: Option<&SizeCharges>,
 ) -> Result<EncodedQuote> {
     ensure!(
         block >> BLOCK_BITS == 0,
@@ -231,6 +233,9 @@ pub fn encode_quote(
     let mut ext = if wide { vec![mid] } else { Vec::new() };
     if let Some(table) = table {
         flags |= FLAG_SIZE_TABLE;
+        if table.asymmetric() {
+            flags |= FLAG_ASYM_TABLE;
+        }
         ext.extend(table.words());
     }
     let header = (U256::from(block) << BLOCK_SHIFT)
@@ -247,14 +252,15 @@ pub struct StoredQuote {
     pub block: u64,
     pub delta: U256,
     pub mid: U256,
-    pub table: Option<SizeTable>,
+    pub table: Option<SizeCharges>,
 }
 
 /// A stored quote read back (`latestQuote`); `None` for anything `encode_quote` never
 /// produces: another version, a flag it does not set, an inline `mid` beside
-/// `FLAG_WIDE_MID`, `FLAG_WIDE_MID` on a mid that fits inline, a size table this updater
-/// never publishes (`SizeTable::from_words`), a spread PropAMM refuses
-/// (`size_table::check_spread`), or `ext` other than its flags call for.
+/// `FLAG_WIDE_MID`, `FLAG_WIDE_MID` on a mid that fits inline, `FLAG_ASYM_TABLE` without
+/// `FLAG_SIZE_TABLE`, size tables this updater never publishes (`SizeCharges::from_words`),
+/// a spread PropAMM refuses (`size_table::check_spread`), or `ext` other than its flags call
+/// for.
 pub fn decode_quote(header: U256, ext: &[U256]) -> Option<StoredQuote> {
     let block = (header >> BLOCK_SHIFT).low_u64();
     let version = (header >> VERSION_SHIFT).low_u64() & 0xff;
@@ -262,7 +268,7 @@ pub fn decode_quote(header: U256, ext: &[U256]) -> Option<StoredQuote> {
     let delta = (header >> DELTA_SHIFT) & U256::from(u64::MAX);
     let inline = header & U256::from(u128::MAX);
     if version != u64::from(UPDATE_VERSION)
-        || flags & !u64::from(FLAG_WIDE_MID | FLAG_SIZE_TABLE) != 0
+        || flags & !u64::from(FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE) != 0
     {
         return None;
     }
@@ -278,14 +284,15 @@ pub fn decode_quote(header: U256, ext: &[U256]) -> Option<StoredQuote> {
         }
         (inline, ext)
     };
+    let asymmetric = flags & u64::from(FLAG_ASYM_TABLE) != 0;
     let table = if flags & u64::from(FLAG_SIZE_TABLE) != 0 {
-        let (table, len) = SizeTable::from_words(rest)?;
+        let (table, len) = SizeCharges::from_words(rest, asymmetric)?;
         if len != rest.len() {
             return None;
         }
         Some(table)
     } else {
-        if !rest.is_empty() {
+        if asymmetric || !rest.is_empty() {
             return None;
         }
         None
@@ -459,7 +466,7 @@ pub struct ValueSource {
     landings: tokio::sync::watch::Sender<Option<crate::pricing::LandingReport>>,
     /// The pair's size charges, which every update it publishes carries; `None` for a pair
     /// that states none.
-    size_table: Option<Arc<SizeTable>>,
+    size_table: Option<Arc<SizeCharges>>,
 }
 
 /// What a pricer's build declared, bound to its metric series, and the tasks it started.
@@ -606,13 +613,13 @@ impl ValueSource {
     }
 
     /// The pair's size charges, for both send paths to publish with its price.
-    pub(crate) fn with_size_table(mut self, size_table: Option<Arc<SizeTable>>) -> Self {
+    pub(crate) fn with_size_table(mut self, size_table: Option<Arc<SizeCharges>>) -> Self {
         self.size_table = size_table;
         self
     }
 
     /// The pair's size charges, if it states any.
-    pub(crate) fn size_table(&self) -> Option<Arc<SizeTable>> {
+    pub(crate) fn size_table(&self) -> Option<Arc<SizeCharges>> {
         self.size_table.clone()
     }
 
@@ -1036,7 +1043,7 @@ pub(crate) struct Stamped {
     pub max_ts: u64,
     pub delta: U256,
     pub mid: U256,
-    pub table: Option<SizeTable>,
+    pub table: Option<SizeCharges>,
     pub meta: Vec<u8>,
     pub gas_limit: u64,
 }
@@ -1092,6 +1099,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::size_table::SizeTable;
 
     mod quote_guards {
         use super::*;
@@ -1524,8 +1532,8 @@ mod tests {
         );
     }
 
-    fn steps(text: &str) -> SizeTable {
-        SizeTable::parse(text).unwrap()
+    fn steps(text: &str) -> SizeCharges {
+        SizeCharges::parse(text).unwrap()
     }
 
     /// The design's size-table vector, which `PropAMMSizeTable.t.sol` stores byte for byte:
@@ -1559,6 +1567,99 @@ mod tests {
             hex("0x0000016e360001030001c6bf5263400000000000000000000000000000000000")
         );
         assert_eq!(wide.ext, [vec![U256::exp10(40)], table.words()].concat());
+    }
+
+    /// The per-side vector `PropAMMSizeTable.t.sol` stores byte for byte: the size-table quote
+    /// with `rest:3` for takers selling token1, under `FLAG_ASYM_TABLE` too, its word after the
+    /// first table's.
+    #[test]
+    fn a_table_per_side_matches_the_design_vector() {
+        let charges = SizeCharges::by_side(
+            SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
+            SizeTable::parse("rest:3").unwrap(),
+        )
+        .unwrap();
+        let quote = encode_quote(
+            24_000_000,
+            U256::from(5u64) * U256::exp10(14),
+            U256::from(1600u64) * U256::exp10(18),
+            Some(&charges),
+        )
+        .unwrap();
+        assert_eq!(
+            quote.header,
+            hex("0x0000016e3600010a0001c6bf526340000000000000000056bc75e2d631000000")
+        );
+        assert_eq!(
+            quote.ext,
+            vec![
+                hex("0x000300000000000000000000000000000000000001f4493e0000c8186a000000"),
+                hex("0x000100000000000000000000000000000000000000000000000000000000012c"),
+            ]
+        );
+        let wide = encode_quote(
+            24_000_000,
+            U256::from(5u64) * U256::exp10(14),
+            U256::exp10(40),
+            Some(&charges),
+        )
+        .unwrap();
+        assert_eq!(
+            wide.header,
+            hex("0x0000016e3600010b0001c6bf5263400000000000000000000000000000000000")
+        );
+        assert_eq!(wide.ext, [vec![U256::exp10(40)], quote.ext].concat());
+    }
+
+    /// A quote with a table per side reads back with both, and not at all as one table, with
+    /// `FLAG_ASYM_TABLE` and no first table, or with the same table twice, which this updater
+    /// publishes as one.
+    #[test]
+    fn decode_quote_reads_back_a_table_per_side() {
+        let delta = U256::from(5u64) * U256::exp10(14);
+        let flags = |header: U256, flags: u8| {
+            (header & !(U256::from(0xffu8) << FLAGS_SHIFT)) | (U256::from(flags) << FLAGS_SHIFT)
+        };
+        let charges = SizeCharges::by_side(
+            SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
+            SizeTable::parse("1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, rest:8").unwrap(),
+        )
+        .unwrap();
+        for mid in [U256::exp10(18), U256::exp10(40)] {
+            let quote = encode_quote(9, delta, mid, Some(&charges)).unwrap();
+            assert_eq!(
+                decode_quote(quote.header, &quote.ext),
+                Some(StoredQuote {
+                    block: 9,
+                    delta,
+                    mid,
+                    table: Some(charges.clone()),
+                })
+            );
+            assert_eq!(
+                decode_quote(quote.header, &quote.ext[..quote.ext.len() - 1]),
+                None
+            );
+            let wide = u8::from(mid > U256::from(u128::MAX));
+            assert_eq!(
+                decode_quote(flags(quote.header, wide | FLAG_SIZE_TABLE), &quote.ext),
+                None
+            );
+            assert_eq!(
+                decode_quote(flags(quote.header, wide | FLAG_ASYM_TABLE), &quote.ext),
+                None
+            );
+            let one = SizeTable::parse("10:0, 30:2, rest:5").unwrap().words();
+            let mut twice = quote.ext[..usize::from(wide)].to_vec();
+            twice.extend([one.clone(), one].concat());
+            assert_eq!(decode_quote(quote.header, &twice), None);
+        }
+        // With no table at all.
+        let plain = encode_quote(9, delta, U256::exp10(18), None).unwrap();
+        assert_eq!(
+            decode_quote(flags(plain.header, FLAG_ASYM_TABLE), &[]),
+            None
+        );
     }
 
     /// Both send paths build their transaction from `update_overrides`, which takes the gas
@@ -1662,26 +1763,44 @@ mod tests {
             "../../contracts/snapshots/PropAMMGasTest.json"
         ))
         .unwrap();
-        // No table, and the most rows each limit is set for: one, two and three words.
-        for (rows, name) in [
-            (0, "update_wideMid_fresh"),
-            (6, "update_sizeTable6_fresh"),
-            (12, "update_sizeTable12_fresh"),
-            (crate::size_table::MAX_ROWS, "update_sizeTable18_fresh"),
+        // No table, the most rows each limit is set for (one, two and three words), and a
+        // table per side in two and three words.
+        for (rows, second, name) in [
+            (0, 0, "update_wideMid_fresh"),
+            (6, 0, "update_sizeTable6_fresh"),
+            (12, 0, "update_sizeTable12_fresh"),
+            (crate::size_table::MAX_ROWS, 0, "update_sizeTable18_fresh"),
+            (6, 6, "update_asymTable6_6_fresh"),
+            (6, 12, "update_asymTable6_12_fresh"),
+            (12, 6, "update_asymTable12_6_fresh"),
         ] {
             let measured: u64 = snapshot[name]
                 .as_str()
                 .and_then(|gas| gas.parse().ok())
                 .unwrap_or_else(|| panic!("{name} is not in the gas snapshot"));
-            // The table the contract test publishes: row i ends at 5(i + 1)% and charges i bp.
-            let text = (0..rows)
-                .map(|i| match i + 1 == rows {
-                    true => format!("rest:{i}"),
-                    false => format!("{}:{i}", 5 * (i + 1)),
+            // The tables the contract test publishes: row i ends at 5(i + 1)% and charges i bp,
+            // a second side's from 1 bp.
+            let text = |rows: usize, from: usize| {
+                (0..rows)
+                    .map(|i| match i + 1 == rows {
+                        true => format!("rest:{}", from + i),
+                        false => format!("{}:{}", 5 * (i + 1), from + i),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let table = (rows > 0).then(|| {
+                let first = SizeTable::parse(&text(rows, 0)).unwrap();
+                Arc::new(match second {
+                    0 => SizeCharges::both(first),
+                    _ => SizeCharges::by_side(first, SizeTable::parse(&text(second, 1)).unwrap())
+                        .unwrap(),
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let table = (rows > 0).then(|| Arc::new(steps(&text)));
+            });
+            assert_eq!(
+                table.as_ref().map_or(0, |t| t.words().len()),
+                rows.div_ceil(6) + second.div_ceil(6)
+            );
             let params = UpdateParams {
                 size_table: table.clone(),
                 ..params()
@@ -1701,7 +1820,7 @@ mod tests {
             let limit = update_gas_limit(table.as_deref());
             assert!(
                 needed <= limit,
-                "{rows} rows: {needed} gas needed, {limit} the limit"
+                "{name}: {needed} gas needed, {limit} the limit"
             );
         }
     }
