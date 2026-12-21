@@ -53,11 +53,13 @@ unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table who
 leaves `delta` plus its charge below one, exactly the `ext` its flags call for), so a
 stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
 vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
-Two things are not caught on write and revert every trade while `isActive` answers true: a wide
+Three things are not caught on write and revert every trade while `isActive` answers true: a wide
 `mid` so large that scaling it by `token1`'s decimals overflows (`update` makes no external call,
-so it cannot read them), and a token whose `decimals()` stopped answering after it was listed.
+so it cannot read them), a token whose `decimals()` stopped answering after it was listed, and,
+under a size table, a vault holding more than `2^104 - 1` of the output token, which `fills`
+cannot count (`FilledOverflow`, for every trade in that direction).
 `updateMany` checks every quote the same way, and the caller once; one bad quote reverts the whole
-batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
+batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags, and a size table's row count, say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
 `latestQuote` still returns it until `addPair` lists the pair, which clears it.
 
 A quote is good for the block it names. Each update carries a pair's full state for that block,
@@ -133,8 +135,9 @@ fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. 
 carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
 this much more", the part of a fill inside each row paying that row's charge. A block's fills
 in one direction are counted together, in `fills`, so each continues the table from where the
-last one stopped and a split order pays no less than the whole would. See "Size charges" in
-[the manual](manual.md).
+last one stopped and a split order pays no less than the whole would. A table of `n` rows
+(1 to 255) takes `ceil(n / 6)` words, with `n` in bits 240 to 247 of the first; `SizeTable.sol`
+has the rest of the layout, and "Size charges" in [the manual](manual.md) how to set one.
 
 Instances also implement `IPropAMMPullPayment`, advertised through ERC-165, for callers that pay by allowance instead of transferring first: `swapPull` takes `tokenIn` from `msg.sender` straight to the pair's vault and prices what the vault received, so it takes fee-on-transfer `tokenIn`.
 

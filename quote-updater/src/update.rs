@@ -30,8 +30,8 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 /// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
 /// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
 /// `UPDATE_VERSION`, `FLAG_WIDE_MID`, `FLAG_SIZE_TABLE` and `SPREAD_SCALE` in
-/// `contracts/src/PropAMM.sol`; the test vectors shared with `PropAMMOracle.t.sol` pin both
-/// sides to the same bytes.
+/// `contracts/src/PropAMM.sol`; the test vectors shared with `PropAMMOracle.t.sol` and
+/// `PropAMMSizeTable.t.sol` pin both sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
 pub const FLAG_SIZE_TABLE: u8 = 0x02;
