@@ -1203,7 +1203,7 @@ pub fn parse_raw(toml_text: &str) -> Result<RawConfig> {
              with gamma, k, kappa and the rest"
         } else if text.contains("unknown field `registry`") {
             "; there is no registry any more: updates go to `target`, which stores its own \
-             quotes (see docs/in-contract-oracle.md)"
+             quotes (see docs/components.md)"
         } else {
             ""
         };

@@ -295,8 +295,8 @@ contract PropAMMSizeTableTest is Quotes {
         amm.updateMany(keys, headers, _now(), extra, "");
     }
 
-    /// `docs/in-contract-oracle.md`'s size-table vector, `10:0, 30:2, rest:5` at block 24,000,000,
-    /// which `quote-updater` pins too.
+    /// The size-table vector shared with `quote-updater` (`size_table.rs`), `10:0, 30:2, rest:5`
+    /// at block 24,000,000.
     function test_vectors_sizeTable() public {
         vm.roll(24_000_000);
         uint256 header = 0x0000016e360001020001c6bf526340000000000000000056bc75e2d631000000;

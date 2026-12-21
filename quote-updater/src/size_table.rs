@@ -368,7 +368,7 @@ mod tests {
     }
 
     /// The layout `contracts/src/SizeTable.sol` reads, and the vector
-    /// `docs/in-contract-oracle.md` and `contracts/test/PropAMMSizeTable.t.sol` pin.
+    /// `contracts/test/PropAMMSizeTable.t.sol` pins.
     #[test]
     fn rows_are_packed_where_the_contract_reads_them() {
         let three = table("10:0, 30:2, rest:5");

@@ -139,8 +139,7 @@ pub enum TargetKind {
 
 /// Classifies the target from its code, where `None` means the `eth_getCode` call failed.
 ///
-/// This is what retires the "has code ⇒ is a PropAMM" assumption, rather than patching
-/// the branches where it happened to blow up. A delegated EOA has code but is not a
+/// Having code does not make a target a PropAMM. A delegated EOA has code but is not a
 /// contract, and calling `pairVaults(uint256)` on it reaches whatever it delegates to:
 /// today that reverts or returns undecodable data, and a delegate whose fallback returns
 /// 32 zero bytes, or a nonzero word, would answer `pairVaults` and `isUpdater` as a PropAMM

@@ -77,8 +77,8 @@ pub(crate) enum Landing {
 /// `signed` is every `(delta, mid)` this pair signed for the block, all with `params`'s size
 /// table, which a quote must carry word for word to be its. The block alone cannot
 /// say whose update the pair holds: the instance takes a quote only in the block its header
-/// names, so every write to a pair in one block is stamped alike, and another key's write
-/// used to be booked here as this pair's update landing.
+/// names, so every write to a pair in one block is stamped alike, and the price is what tells
+/// this pair's write from another key's.
 ///
 /// A price that is none of those is not yet another key's. This process is not the only
 /// thing that signs with this pair's key: the loop that ran before a restart or a reload
