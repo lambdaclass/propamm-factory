@@ -77,12 +77,16 @@ USDT := 0xdAC17F958D2ee523a2206206994597C13D831ec7
 # recipe's shell.
 USDC_USDT_LANE = $$(cast keccak $$(cast concat-hex $(USDC) $(USDT)))
 
-# `update`'s header quoting PRICE and DELTA for the block after the latest: block (48 bits),
-# version 1, no flags, delta (64), mid (128), as hex. Shell arithmetic is 64-bit, so the
-# fields are formatted by cast and padded, not shifted.
-QUOTE_HEADER = $$(printf '0x%012x0100%16s%32s' $$(( $$(cast block-number --rpc-url $(RPC_URL)) + 1 )) \
-	$$(cast to-hex $$(cast to-wei $(DELTA) ether) | cut -c3-) \
-	$$(cast to-hex $$(cast to-wei $(PRICE) ether) | cut -c3-) | tr ' ' 0)
+# Sets HEADER and EXT, `update`'s header and ext quoting PRICE and DELTA for the block after
+# the latest. The header packs block (48 bits), version 1, flags (8), delta (64) and mid (128);
+# a mid past 128 bits goes in EXT under FLAG_WIDE_MID (1), with zero in the header's field, as
+# quote-updater's encode_quote does. cast packs the fields and refuses one that does not fit.
+SET_QUOTE = MID=$$(cast to-wei $(PRICE) ether); DELTA_WEI=$$(cast to-wei $(DELTA) ether); \
+	BLOCK=$$(cast block-number --rpc-url $(RPC_URL)); \
+	if cast abi-encode 'f(uint128)' $$MID >/dev/null 2>&1; then FLAGS=0; INLINE_MID=$$MID; EXT='[]'; \
+	else FLAGS=1; INLINE_MID=0; EXT="[$$MID]"; fi; \
+	HEADER=$$(cast abi-encode --packed 'f(uint48,uint8,uint8,uint64,uint128)' \
+	  $$(( BLOCK + 1 )) 1 $$FLAGS $$DELTA_WEI $$INLINE_MID)
 
 # Extra tokens the multi-pair fork test quotes.
 WETH := 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
@@ -246,8 +250,9 @@ update-price:
 	set -e; PROP=$(PROPAMM_LOOKUP); \
 	TS=$$(( $$(cast block latest -f timestamp --rpc-url $(RPC_URL)) + 12 )); \
 	cast rpc evm_setNextBlockTimestamp $$TS --rpc-url $(RPC_URL); \
+	$(SET_QUOTE); \
 	cast send $$PROP 'update(uint256,uint256,uint64,uint256[],bytes)' \
-		$(USDC_USDT_LANE) $(QUOTE_HEADER) $$TS '[]' 0x \
+		$(USDC_USDT_LANE) $$HEADER $$TS "$$EXT" 0x \
 		--async --private-key $(ANVIL_KEY) --rpc-url $(RPC_URL); \
 	cast rpc anvil_mine --rpc-url $(RPC_URL)
 
@@ -261,8 +266,9 @@ swap:
 	if [ -z "$$WAIT" ]; then \
 	  TS=$$(( $$(cast block latest -f timestamp --rpc-url $(RPC_URL)) + 12 )); \
 	  cast rpc evm_setNextBlockTimestamp $$TS --rpc-url $(RPC_URL); \
+	  $(SET_QUOTE); \
 	  cast send $$PROP 'update(uint256,uint256,uint64,uint256[],bytes)' \
-	    $(USDC_USDT_LANE) $(QUOTE_HEADER) $$TS '[]' 0x \
+	    $(USDC_USDT_LANE) $$HEADER $$TS "$$EXT" 0x \
 	    --async --private-key $(ANVIL_KEY) --rpc-url $(RPC_URL) >/dev/null; \
 	fi; \
 	NONCE=$$(cast nonce $(TRADER_ADDR) --rpc-url $(RPC_URL)); \
