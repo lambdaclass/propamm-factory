@@ -302,25 +302,6 @@ contract PropAMMGasTest is Quotes {
         assertLt(side1, side0 + 4_200, "side 1 reads more than the first table's first word");
     }
 
-    /// Side 1 reads only the first word of side 0's table, however many it takes: under a 12-row
-    /// first table and a 6-row second, each side reads two words of tables. Compared, not
-    /// recorded: the update warms the accounts, which `vm.cool` leaves warm.
-    function test_gas_sideOneReadsOnlyTheFirstTablesFirstWord() public {
-        (uint256 header, uint256[] memory ext) = _quoteWithTables(5e14, 60_000e18, _freshRows(12, 0), _freshRows(6, 1));
-        vm.prank(updater);
-        propAmm.update(keys[2], header, uint64(vm.getBlockTimestamp()), ext, "");
-        uint256 cold = vm.snapshotState();
-        vm.cool(address(propAmm));
-        propAmm.quote(WBTC, USDC, 1e8);
-        uint256 side0 = vm.lastFrameGas().gasTotalUsed;
-        vm.revertToState(cold);
-        vm.cool(address(propAmm));
-        propAmm.quote(USDC, WBTC, 60_000e6);
-        uint256 side1 = vm.lastFrameGas().gasTotalUsed;
-        assertLt(side1, side0 + 2_100, "side 1 reads more of the first table than its first word");
-        assertLt(side0, side1 + 2_100, "side 0 reads less than its two words");
-    }
-
     /// A cold quote under a size table: the table's word and the vault's count of tokenOut are two more
     /// cold reads than a quote without one.
     function test_gas_quoteUnderASizeTable() public {

@@ -1830,6 +1830,21 @@ mod tests {
         }
     }
 
+    /// Each side's table takes words of its own, so two one-row tables raise the limit by two
+    /// words, not one.
+    #[test]
+    fn the_gas_limit_counts_each_sides_words() {
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let sides = SizeCharges::by_side(table("rest:1"), table("rest:2")).unwrap();
+        assert_eq!(
+            update_gas_limit(Some(&sides)),
+            UPDATE_GAS_LIMIT + 2 * 25_000
+        );
+        let both = SizeCharges::both(table("10:0, 20:1, 30:2, 40:3, 50:4, rest:5"));
+        assert_eq!(update_gas_limit(Some(&both)), UPDATE_GAS_LIMIT + 25_000);
+        assert_eq!(update_gas_limit(None), UPDATE_GAS_LIMIT);
+    }
+
     /// Unpriceable input fails the calldata rather than encoding a quote PropAMM reverts on.
     #[test]
     fn update_calldata_fails_closed() {

@@ -718,8 +718,18 @@ contract PropAMMSizeTableTest is Quotes {
 
                 // Worth 1.6 USDT at MID; one wei is worth about 340 at the wide `mid`.
                 uint256 weth = wide == 1 ? 1 : 1e15;
+                vm.record();
                 uint256 sold0 = amm.quote(WETH, USDT, weth);
+                (bytes32[] memory reads,) = vm.accesses(address(amm));
+                assertFalse(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 0 reads the second table");
+                vm.record();
                 uint256 sold1 = amm.quote(USDT, WETH, 12_800_000e6);
+                (reads,) = vm.accesses(address(amm));
+                assertTrue(_reads(reads, _extSlot(wethUsdt, wide)), "side 1 skips the first table's first word");
+                for (uint256 k = 1; k < words0; k++) {
+                    assertFalse(_reads(reads, _extSlot(wethUsdt, wide + k)), "side 1 reads more of the first table");
+                }
+                assertTrue(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 1 skips its table");
                 uint256 before = vm.snapshotState();
                 (header, ext) = _quoteWithTable(DELTA, mid, _ladder(6 * words0));
                 _send(wethUsdt, header, ext);
@@ -838,8 +848,14 @@ contract PropAMMSizeTableTest is Quotes {
             if (flags & FLAG_ASYM_TABLE != 0) ext[k++] = table;
             uint256 header =
                 _header(vm.getBlockNumber(), UPDATE_VERSION, flags, DELTA, flags & FLAG_WIDE_MID != 0 ? 0 : MID);
+            if (!priced) {
+                // Refused before `ext` is read: with none of the words the flags call for, too.
+                vm.prank(updater);
+                vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, flags));
+                amm.update(wethUsdt, header, _now(), new uint256[](0), "");
+                vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, flags));
+            }
             vm.prank(updater);
-            if (!priced) vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, flags));
             amm.update(wethUsdt, header, _now(), ext, "");
             if (priced) {
                 (uint256 stored, uint256[] memory storedExt) = amm.latestQuote(wethUsdt);
@@ -910,9 +926,20 @@ contract PropAMMSizeTableTest is Quotes {
     /// Word `i` of a pair's stored `ext`, read from storage: `inlineExt` for the first four,
     /// `overflowExt` past them.
     function _storedExt(uint256 key, uint256 i) internal view returns (uint256) {
+        return uint256(vm.load(address(amm), _extSlot(key, i)));
+    }
+
+    function _extSlot(uint256 key, uint256 i) internal pure returns (bytes32) {
         bytes32 base = keccak256(abi.encode(key, QUOTES_SLOT));
-        if (i < 4) return uint256(vm.load(address(amm), bytes32(uint256(base) + 1 + i)));
-        return uint256(vm.load(address(amm), keccak256(abi.encode(i, bytes32(uint256(base) + 5)))));
+        if (i < 4) return bytes32(uint256(base) + 1 + i);
+        return keccak256(abi.encode(i, bytes32(uint256(base) + 5)));
+    }
+
+    function _reads(bytes32[] memory reads, bytes32 slot) internal pure returns (bool) {
+        for (uint256 i = 0; i < reads.length; i++) {
+            if (reads[i] == slot) return true;
+        }
+        return false;
     }
 
     function _expectFlagsRefused(uint256 flags, uint256[] memory ext) internal {
