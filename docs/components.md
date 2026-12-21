@@ -56,8 +56,9 @@ vault holds, or an impact past the spread scale) it would refuse at that price f
 Three things are not caught on write and revert every trade while `isActive` answers true: a wide
 `mid` so large that scaling it by `token1`'s decimals overflows (`update` makes no external call,
 so it cannot read them), a token whose `decimals()` stopped answering after it was listed, and,
-under a size table, a vault holding more than `2^104 - 1` of the output token, which `fills`
-cannot count (`FilledOverflow`, for every trade in that direction).
+under a size table, a vault's output-token balance, or what a block's fills in one direction are
+worth, past the `2^104 - 1` that `fills` holds (`FilledOverflow`, for every trade in that
+direction).
 `updateMany` checks every quote the same way, and the caller once; one bad quote reverts the whole
 batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags, and a size table's row count, say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
 `latestQuote` still returns it until `addPair` lists the pair, which clears it.
