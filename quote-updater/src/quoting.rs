@@ -1339,7 +1339,8 @@ async fn drive(
         let mut summary = carried.carry_over(target_block);
         gate.begin_block();
         let mut halted = false;
-        // Every (delta, mid) signed for this block: a builder may include any of them, and
+        // Every (slot 0, mid) signed for this block, slot 0 being `delta` with the retail
+        // delta packed above it when the pair has one: a builder may include any of them, and
         // the read-back after the block tells a price that is one of these from one that
         // another key wrote (see `verify_landed`). One entry per price move, so a few
         // hundred at the fastest a liquid pair requotes, dropped with the block.
@@ -1436,7 +1437,10 @@ async fn drive(
                     {
                         Ok(raw_tx) => {
                             gate.published(quote);
-                            signed.insert(quote);
+                            if let Ok(key) = crate::landing::signed_as(params.retail_delta, priced)
+                            {
+                                signed.insert(key);
+                            }
                             block_quote_id = quote_id;
                             // Set only here, after a successful sign and send: a failed
                             // attempt retries next tick with the same quote (see

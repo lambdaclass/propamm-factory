@@ -69,9 +69,10 @@ pub(crate) enum Landing {
 /// quote, wrong `asset_pairs` semantics and a missed slot that makes `ts` wrong all
 /// render identically to success until something reads the lane.
 ///
-/// `signed` is every `(delta, mid)` this pair signed for the block. The timestamp alone
-/// cannot say whose update the lane holds: the registry takes a write only in the block
-/// whose timestamp it carries, so every write to a lane in one block is stamped alike, and
+/// `signed` is every `(slot 0, mid)` this pair signed for the block. Slot 0 holds `delta`,
+/// with the retail delta packed above it when the pair has one. The timestamp alone cannot
+/// say whose update the lane holds: the registry takes a write only in the block whose
+/// timestamp it carries, so every write to a lane in one block is stamped alike, and
 /// another key's write used to be booked here as this pair's update landing.
 ///
 /// A price that is none of those is not yet another key's. This process is not the only
@@ -181,6 +182,15 @@ pub(crate) fn unquoted(landing: Landing) -> Landing {
 /// that is none of them, under this block's stamp, is not this pair's: only the first two
 /// slots are compared, since the third, when there is one, is a signing instant that a
 /// pair does not keep per version.
+/// What `signed` keeps for one signed update: its first two slots, as the lane will hold them.
+pub(crate) fn signed_as(
+    retail_delta: Option<crate::retail::RetailDelta>,
+    priced: crate::update::Priced,
+) -> eyre::Result<(U256, U256)> {
+    let slots = crate::update::update_slots(retail_delta, priced, None)?;
+    Ok((slots[0], slots[1]))
+}
+
 fn landing_of(stamped: bool, slots: &[Value], signed: &HashSet<(U256, U256)>) -> Landing {
     if !stamped {
         return Landing::Missed;
@@ -395,6 +405,34 @@ mod tests {
         assert_eq!(
             landing_of(false, &slots(&[5, 4_000]), &signed),
             Landing::Missed
+        );
+    }
+
+    /// With a retail delta the lane holds `delta` with it packed above, so that is what
+    /// `signed` keeps for the update to read as landed.
+    #[test]
+    fn an_update_with_a_retail_delta_reads_as_landed() {
+        let retail = Some(crate::retail::RetailDelta::parse("0.0002").unwrap());
+        let mid = U256::from(4_000u64) * U256::exp10(18);
+        let priced = crate::update::Priced {
+            delta: U256::from(500_000_000_000_000u64),
+            mid,
+            feed_mid: mid,
+        };
+        let lane: Vec<Value> = crate::update::update_slots(retail, priced, None)
+            .unwrap()
+            .into_iter()
+            .map(Value::Uint)
+            .collect();
+
+        let signed: HashSet<(U256, U256)> = [signed_as(retail, priced).unwrap()].into();
+        assert_eq!(landing_of(true, &lane, &signed), Landing::Landed);
+
+        let plain: HashSet<(U256, U256)> = [(priced.delta, priced.mid)].into();
+        assert_eq!(
+            landing_of(true, &lane, &plain),
+            Landing::Foreign,
+            "the bare delta is not what the lane holds"
         );
     }
 
