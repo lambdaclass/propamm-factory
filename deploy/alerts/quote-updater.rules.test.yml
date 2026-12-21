@@ -6,8 +6,8 @@
 #
 # Scoped to PusherSignerNearlyDry and its level check PusherSignerDry, plus
 # PusherStockCalendarEnding and PusherStockCalendarEnded, PusherVenueLate, the loss-path
-# rules and PusherSourcesDisagree (at the end), which are new enough to want their labels
-# and wording proven. The first is a `predict_linear`, which is the only
+# rules, PusherSourcesDisagree and PusherBuilderRejecting (at the end), which are new enough
+# to want their labels and wording proven. The first is a `predict_linear`, which is the only
 # expression in the file whose *silence* is a designed behaviour rather than a side effect of
 # a comparison coming out false: one NaN sample anywhere in the range suppresses it entirely,
 # and that is what stops a failed eth_getBalance paging an operator about a key that is fine.
@@ -498,3 +498,129 @@ tests:
             exp_annotations:
               summary: "SUSTAINED: withdrawn because its venues disagree"
               description: "The pair's venues have disagreed by more than its limit for five minutes, so it is not quoting. quote_updater_feed_divergence shows the gap and the per-venue mids show which venue is off. Fix or remove that venue, or raise max_source_divergence if the gap is the venues' ordinary one."
+
+
+  # PusherBuilderRejecting: the share of a pair's answered updates (acks, withdrawals and
+  # rejections) that one builder rejects. Each pair answers at a different rate, so no fixed
+  # divisor can stand in for the ratio. WITHDRAWING is quiet only because its withdrawals
+  # count as answers, and OVER_WITHDRAWING fires only if they count once. NOACKS has a
+  # rejections series alone, and builder a's series on the same pair must not stand in for
+  # builder b's missing ones. NOACKS_WITHDRAWING has withdrawals but no acks, and is quiet
+  # only if the withdrawals still count. PAST rejected everything in its first two minutes
+  # and nothing since, so only a rate over the recent window keeps it quiet. BURSTY answers
+  # once every two minutes, all rejections, and fires only if the window spans a burst.
+  - interval: 15s
+    name: a builder rejecting over a tenth of a pair's updates raises a ticket, a few percent does not
+    input_series:
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="CLEAN"}'
+        values: "0+300x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="CLEAN"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="CLEAN"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="LATE"}'
+        values: "0+190x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="LATE"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="LATE"}'
+        values: "0+10x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="UNDER"}'
+        values: "0+362x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="UNDER"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="UNDER"}'
+        values: "0+38x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="WITHDRAWING"}'
+        values: "0+161x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="WITHDRAWING"}'
+        values: "0+20x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="WITHDRAWING"}'
+        values: "0+19x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="IDLE"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="IDLE"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="IDLE"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="OVER"}'
+        values: "0+179x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="OVER"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="OVER"}'
+        values: "0+21x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="UNKNOWN"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="UNKNOWN"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="UNKNOWN"}'
+        values: "0+60x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="NOACKS"}'
+        values: "0+60x120"
+      - series: 'quote_updater_builder_acks_total{builder="a",pair="NOACKS"}'
+        values: "0+300x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="a",pair="NOACKS"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+138x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+40x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+22x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="PAST"}'
+        values: "0+0x8 300+300x111"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="PAST"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="PAST"}'
+        values: "0+300x8 2400+0x111"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="NOACKS_WITHDRAWING"}'
+        values: "0+19x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="NOACKS_WITHDRAWING"}'
+        values: "0+1x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="BURSTY"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="BURSTY"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="BURSTY"}'
+        values: "0 300 300 300 300 300 300 300 300 600 600 600 600 600 600 600 600 900 900 900 900 900 900 900 900 1200 1200 1200 1200 1200 1200 1200 1200 1500 1500 1500 1500 1500 1500 1500 1500 1800 1800 1800 1800 1800 1800 1800 1800 2100 2100 2100 2100 2100 2100 2100 2100 2400 2400 2400 2400 2400 2400 2400 2400 2700 2700 2700 2700 2700 2700 2700 2700 3000 3000 3000 3000 3000 3000 3000 3000 3300 3300 3300 3300 3300 3300 3300 3300 3600 3600 3600 3600 3600 3600 3600 3600 3900 3900 3900 3900 3900 3900 3900 3900 4200 4200 4200 4200 4200 4200 4200 4200 4500 4500 4500 4500 4500 4500 4500 4500"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PusherBuilderRejecting
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: PusherBuilderRejecting
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: OVER
+            exp_annotations:
+              summary: "b rejected 10.5% of its answers for OVER"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: UNKNOWN
+            exp_annotations:
+              summary: "b rejected 100% of its answers for UNKNOWN"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: NOACKS
+            exp_annotations:
+              summary: "b rejected 100% of its answers for NOACKS"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: OVER_WITHDRAWING
+            exp_annotations:
+              summary: "b rejected 11% of its answers for OVER_WITHDRAWING"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: BURSTY
+            exp_annotations:
+              summary: "b rejected 100% of its answers for BURSTY"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
