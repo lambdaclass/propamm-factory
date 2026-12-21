@@ -137,7 +137,7 @@ pub(crate) async fn push_update(
     }
 
     let quote_id = opts.quote_id.then(|| U256::from(quote_id::mint()));
-    let calldata = update::update_calldata(&params, ts, delta, mid, quote_id)?;
+    let calldata = update::update_calldata(&params, ts, priced, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -197,17 +197,8 @@ pub(crate) async fn push_update(
     // mode's characteristic failure — landed in no bucket. `confirm_and_verify` still uses
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
-    if let Err(err) = confirm_and_verify(
-        client,
-        live,
-        opts,
-        &params,
-        tx_hash,
-        ts,
-        (delta, mid),
-        quote_id,
-    )
-    .await
+    if let Err(err) =
+        confirm_and_verify(client, live, opts, &params, tx_hash, ts, priced, quote_id).await
     {
         let outcome = err
             .downcast_ref::<PostSendFailure>()
@@ -270,9 +261,10 @@ async fn confirm_and_verify(
     params: &UpdateParams,
     tx_hash: H256,
     ts: u32,
-    (delta, mid): (U256, U256),
+    priced: update::Priced,
     quote_id: Option<U256>,
 ) -> Result<()> {
+    let (delta, mid) = (priced.delta, priced.mid);
     let label = &live.pair.label;
     let receipt = wait_for_transaction_receipt(tx_hash, client, RECEIPT_RETRIES).await?;
     if !receipt.receipt.status {
@@ -311,7 +303,7 @@ async fn confirm_and_verify(
     let got = decode_return_data("r(uint32,uint256[])", &ret)?;
     // The registry stores the slots as sent, so every one is read back: the pair's retail
     // delta and the quote id too, when there are.
-    let slots = update::update_slots(params.retail_delta, delta, mid, quote_id)?
+    let slots = update::update_slots(params.retail_delta, priced, quote_id)?
         .into_iter()
         .map(Value::Uint)
         .collect();

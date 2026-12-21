@@ -1416,13 +1416,20 @@ async fn drive(
                     // Minted at the sign, not at the price: it says when these bytes were
                     // produced, and nothing before.
                     let quote_id = opts.quote_id.then(quote_id::mint);
+                    let priced = priced.filter(|p| (p.delta, p.mid) == quote).unwrap_or(
+                        crate::update::Priced {
+                            delta: quote.0,
+                            mid: quote.1,
+                            feed_mid: quote.1,
+                        },
+                    );
                     match sign_update_tx(
                         client,
                         &live.pair.signer,
                         params,
                         stamp,
                         nonce,
-                        quote,
+                        priced,
                         quote_id,
                     )
                     .await
@@ -1446,16 +1453,13 @@ async fn drive(
                             if let Some(recorder) = &opts.recorder {
                                 let to_f64 =
                                     |v: U256| crate::feed::scaled_to_f64(v, opts.price_decimals);
-                                let feed_mid = priced
-                                    .filter(|p| (p.delta, p.mid) == quote)
-                                    .map_or(quote.1, |p| p.feed_mid);
                                 recorder.quote(crate::record::QuoteRow {
                                     prop_amm: opts.target,
                                     lane: live.pair.lane,
                                     label: label.to_string(),
                                     block: target_block,
                                     ts: wall_clock_secs() as i64,
-                                    feed_mid: to_f64(feed_mid),
+                                    feed_mid: to_f64(priced.feed_mid),
                                     published_mid: to_f64(quote.1),
                                     delta: to_f64(quote.0),
                                     terms: crate::record::terms_from(&source.diagnostics_now()),

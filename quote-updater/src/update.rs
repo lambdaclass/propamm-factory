@@ -799,15 +799,14 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
 /// contract reads the first two and ignores the rest.
 pub(crate) fn update_slots(
     retail_delta: Option<crate::retail::RetailDelta>,
-    delta: U256,
-    mid: U256,
+    priced: Priced,
     quote_id: Option<U256>,
 ) -> Result<Vec<U256>> {
     let deltas = match retail_delta {
-        Some(retail_delta) => retail_delta.pack(delta)?,
-        None => delta,
+        Some(retail_delta) => retail_delta.pack(priced.delta, priced.mid, priced.feed_mid)?,
+        None => priced.delta,
     };
-    let mut slots = vec![deltas, mid];
+    let mut slots = vec![deltas, priced.mid];
     slots.extend(quote_id);
     Ok(slots)
 }
@@ -817,11 +816,10 @@ pub(crate) fn update_slots(
 pub fn update_calldata(
     params: &UpdateParams,
     ts: u32,
-    delta: U256,
-    mid: U256,
+    priced: Priced,
     quote_id: Option<U256>,
 ) -> Result<Vec<u8>> {
-    let slots = update_slots(params.retail_delta, delta, mid, quote_id)?
+    let slots = update_slots(params.retail_delta, priced, quote_id)?
         .into_iter()
         .map(Value::Uint)
         .collect();
@@ -853,7 +851,7 @@ pub async fn sign_update_tx(
     params: &UpdateParams,
     stamp: UpdateStamp,
     nonce: u64,
-    (delta, mid): (U256, U256),
+    priced: Priced,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
     let tx = build_generic_tx(
@@ -861,7 +859,7 @@ pub async fn sign_update_tx(
         TxType::EIP1559,
         params.registry,
         signer.address(),
-        update_calldata(params, stamp.ts, delta, mid, quote_id.map(U256::from))?.into(),
+        update_calldata(params, stamp.ts, priced, quote_id.map(U256::from))?.into(),
         Overrides {
             gas_limit: Some(UPDATE_GAS_LIMIT),
             max_fee_per_gas: Some(next_block_max_fee(stamp.parent_base_fee, 0)),
@@ -1219,18 +1217,27 @@ mod tests {
         }
     }
 
+    /// A quote with no skew: `feed_mid` is `mid`.
+    fn priced(delta: u64, mid: u64) -> Priced {
+        Priced {
+            delta: U256::from(delta),
+            mid: U256::from(mid),
+            feed_mid: U256::from(mid),
+        }
+    }
+
     /// A retail delta rides in slot 0 above `delta` and adds no slot; a quote id still takes
     /// the third.
     #[test]
     fn a_retail_delta_rides_in_slot_0() {
         let retail_delta = Some(crate::retail::RetailDelta::parse("0.000003").unwrap());
         let (delta, mid, id) = (U256::from(5u64), U256::from(9u64), U256::from(0xABCDu64));
-        let slots = update_slots(retail_delta, delta, mid, None).unwrap();
+        let slots = update_slots(retail_delta, priced(5, 9), None).unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0] & U256::from(u64::MAX), delta, "delta");
         assert_ne!(slots[0] >> 64, U256::zero(), "the retail delta above it");
         assert_eq!(slots[1], mid);
-        let with_id = update_slots(retail_delta, delta, mid, Some(id)).unwrap();
+        let with_id = update_slots(retail_delta, priced(5, 9), Some(id)).unwrap();
         assert_eq!(with_id, [slots[0], mid, id]);
     }
 
@@ -1239,14 +1246,7 @@ mod tests {
     #[test]
     fn update_calldata_round_trips_through_the_registry_abi() {
         let params = params();
-        let calldata = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            None,
-        )
-        .unwrap();
+        let calldata = update_calldata(&params, 1_755_000_012, priced(5, 9), None).unwrap();
         let decoded = decode_calldata(UPDATE_STATE_SIG, Bytes::from(calldata)).unwrap();
         assert_eq!(
             decoded,
@@ -1268,22 +1268,9 @@ mod tests {
     fn a_quote_id_is_a_third_slot() {
         let params = params();
         let quote_id = U256::from(0xDEAD_BEEF_0000_0001u64);
-        let calldata = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            Some(quote_id),
-        )
-        .unwrap();
-        let without = update_calldata(
-            &params,
-            1_755_000_012,
-            U256::from(5u64),
-            U256::from(9u64),
-            None,
-        )
-        .unwrap();
+        let calldata =
+            update_calldata(&params, 1_755_000_012, priced(5, 9), Some(quote_id)).unwrap();
+        let without = update_calldata(&params, 1_755_000_012, priced(5, 9), None).unwrap();
         // Selector, three static arguments, the array offset and its length: the slots start
         // after that, and only the length word and the tail differ.
         let head = 4 + 32 * 4;
@@ -1305,7 +1292,7 @@ mod tests {
     #[test]
     fn update_calldata_does_not_encode_the_registry() {
         let params = params();
-        let calldata = update_calldata(&params, 1, U256::one(), U256::one(), None).unwrap();
+        let calldata = update_calldata(&params, 1, priced(1, 1), None).unwrap();
         assert!(
             !calldata
                 .windows(20)
