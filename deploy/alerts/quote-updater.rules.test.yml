@@ -503,8 +503,10 @@ tests:
   # PusherBuilderRejecting: the share of a pair's answered updates (acks, withdrawals and
   # rejections) that one builder rejects. Each pair answers at a different rate, so no fixed
   # divisor can stand in for the ratio. WITHDRAWING is quiet only because its withdrawals
-  # count as answers. NOACKS has a rejections series alone, and builder a's acks on the same
-  # pair must not stand in for builder b's missing ones.
+  # count as answers, and OVER_WITHDRAWING fires only if they count once. NOACKS has a
+  # rejections series alone, and builder a's series on the same pair must not stand in for
+  # builder b's missing ones. PAST rejected everything in its first two minutes and nothing
+  # since, so only a rate over the recent window keeps it quiet.
   - interval: 15s
     name: a builder rejecting over a tenth of a pair's updates raises a ticket, a few percent does not
     input_series:
@@ -554,6 +556,20 @@ tests:
         values: "0+60x120"
       - series: 'quote_updater_builder_acks_total{builder="a",pair="NOACKS"}'
         values: "0+300x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="a",pair="NOACKS"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+138x120"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+40x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="OVER_WITHDRAWING"}'
+        values: "0+22x120"
+      - series: 'quote_updater_builder_acks_total{builder="b",pair="PAST"}'
+        values: "0+0x8 300+300x111"
+      - series: 'quote_updater_builder_withdrawals_total{builder="b",pair="PAST"}'
+        values: "0+0x120"
+      - series: 'quote_updater_builder_rejections_total{builder="b",pair="PAST"}'
+        values: "0+300x8 2400+0x111"
     alert_rule_test:
       - eval_time: 10m
         alertname: PusherBuilderRejecting
@@ -566,19 +582,26 @@ tests:
               builder: b
               pair: OVER
             exp_annotations:
-              summary: "b is rejecting 10.5% of OVER's updates"
-              description: "For ten minutes this builder has rejected more than a tenth of the updates sent to it for this pair. A pool or asset_pairs it does not recognise gets nearly all of them rejected. The pusher log shows the error as `<builder> rejected: <error>` in the per-block builder line of each block where a rejection was the builder's last answer. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+              summary: "b rejected 10.5% of its answers for OVER"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise gets nearly every update rejected. The error is in the pusher log as `<builder> rejected: <error>`, but each block's line keeps one answer per builder, so not every block with a rejection shows it. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
           - exp_labels:
               severity: ticket
               builder: b
               pair: UNKNOWN
             exp_annotations:
-              summary: "b is rejecting 100% of UNKNOWN's updates"
-              description: "For ten minutes this builder has rejected more than a tenth of the updates sent to it for this pair. A pool or asset_pairs it does not recognise gets nearly all of them rejected. The pusher log shows the error as `<builder> rejected: <error>` in the per-block builder line of each block where a rejection was the builder's last answer. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+              summary: "b rejected 100% of its answers for UNKNOWN"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise gets nearly every update rejected. The error is in the pusher log as `<builder> rejected: <error>`, but each block's line keeps one answer per builder, so not every block with a rejection shows it. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
           - exp_labels:
               severity: ticket
               builder: b
               pair: NOACKS
             exp_annotations:
-              summary: "b is rejecting 100% of NOACKS's updates"
-              description: "For ten minutes this builder has rejected more than a tenth of the updates sent to it for this pair. A pool or asset_pairs it does not recognise gets nearly all of them rejected. The pusher log shows the error as `<builder> rejected: <error>` in the per-block builder line of each block where a rejection was the builder's last answer. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+              summary: "b rejected 100% of its answers for NOACKS"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise gets nearly every update rejected. The error is in the pusher log as `<builder> rejected: <error>`, but each block's line keeps one answer per builder, so not every block with a rejection shows it. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          - exp_labels:
+              severity: ticket
+              builder: b
+              pair: OVER_WITHDRAWING
+            exp_annotations:
+              summary: "b rejected 11% of its answers for OVER_WITHDRAWING"
+              description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise gets nearly every update rejected. The error is in the pusher log as `<builder> rejected: <error>`, but each block's line keeps one answer per builder, so not every block with a rejection shows it. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
