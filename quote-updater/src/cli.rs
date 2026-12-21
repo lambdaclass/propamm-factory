@@ -617,7 +617,7 @@ fn registry_error() -> String {
     format!(
         "{REMOVED_REGISTRY_VAR} is still set, but no longer read: updates now go to the PropAMM \
          itself (`target`), which stores its own quotes. Unset it, and see \
-         docs/in-contract-oracle.md for moving an instance off the registry."
+         docs/production.md for moving an instance off the registry."
     )
 }
 

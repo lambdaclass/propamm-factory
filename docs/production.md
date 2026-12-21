@@ -237,15 +237,26 @@ If you add a new pair (and thus a new updater), the new updater key goes in `.en
 Grafana is at `http://<IP from .env>:3000`. Day-to-day commands (reload, logs, updates) are in
 [`deploy/README.md`](../deploy/README.md).
 
-## Moving a registry-era PropAMM to this implementation
+## Migrating a PropAMM off the registry
 
 A PropAMM created by the earlier factory reads prices from an external registry, which this
 quote updater no longer writes to, and its updater wallets are authorized on that registry. The
 upgrade moves both into the PropAMM: one owner batch revokes each wallet on the registry,
 upgrades the proxy, and authorizes the wallets again on the PropAMM, and the updated quote
 updater starts once that batch has landed. The pair quotes nothing from the upgrade until its
-first update lands. The steps, and what to check before each, are in
-[in-contract-oracle.md](in-contract-oracle.md#migrating-existing-proxies).
+first update lands: a few blocks if the owner batch and the updater switch are coordinated.
+
+Check the proxy's storage layout first: proxies from before commit 86c6b64 have another one (`__DEPRECATED_vault` at slot 0, `pairVaults` at slot 3) and must never be upgraded onto this implementation.
+
+1. **If the instance ever moved registries** (`setOracle`), revoke its keys on each earlier one with `removeUpdaterFrom(registry, key)` first: the new implementation has no registry functions. Those keys cannot price the instance after the upgrade; revoking them keeps them from writing lanes anything else might read.
+2. **One owner batch** (a Safe multisend), in this order:
+   - `removeUpdater(key)` for each key on the current registry, while the registry-era implementation can still revoke it. The keys are the registry's `UpdaterAdded(proxy, key)` logs not followed by an `UpdaterRemoved`; check each with `isUpdater(proxy, key)` there.
+   - `upgradeToAndCall(newImpl, "")`. Slot 2 is left holding the old registry's address (`__DEPRECATED_oracle`) and is never read; slot 3 keeps any pausers.
+   - `addUpdater(key)` for each updater, on the new implementation. The same key can stay: it is revoked on the registry and authorized on the instance.
+
+   `removeUpdater` and `addUpdater` keep their names and selectors across the upgrade but act on different state: before it on the registry, after it on the instance. Their place in the batch decides which.
+3. **Start the quote updater** once the batch has landed. Its preflight asks the target `isUpdater(signer)`, which the registry-era implementation does not answer (the registry's own is `isUpdater(address,address)`), so it refuses to start before the upgrade.
+4. **Confirm landings** with the updater's per-block read-back (`latestQuote`, see `quote_updater_landings_total` in [manual.md](manual.md)). To settle a block, look for a successful receipt, in that block, of a transaction the updater signed for it.
 
 ## Next steps
 

@@ -10,7 +10,7 @@ createPropAMM(owner, updaters, pairs)
 
 `owner` manages the instance afterwards, `updaters` are the addresses allowed to publish quotes,
 for every pair, and `pairs` is a list of `(token0, token1, vault)`: the two tokens and the wallet
-that holds the inventory for that pair. Each pair can have its own vault.
+that holds the inventory for that pair. Each pair can have its own vault. `computeAddress(creator, owner, updaters, pairs)` predicts the instance's address; the CREATE2 salt commits to the creator, the updaters and every pair's vault, so two creations that differ only in a vault land at different addresses.
 
 The factory has an owner of its own, set when it is deployed, whose one power is
 `disableCreation`: it stops `createPropAMM` for good and emits `CreationDisabled`. Nothing turns
@@ -40,9 +40,11 @@ bit 255        208 207   200 199   192 191     128 127          0
     | blockNumber | version | flags |   delta   |      mid      |
 ```
 
-`delta` and `mid` are at 1e18. `version` is 1. The only flag is `0x01`, a `mid` too wide for 128
-bits, which then travels as the quote's one `ext` word. `meta` is the updater's own data (a quote
-id) and is not stored. A quote lands only from an updater, only in the block its
+`delta` and `mid` are at 1e18, so an inline `mid` covers prices up to ~3.4e20 whole `token1` per
+`token0`. `version` is 1. The only flag is `0x01`, a `mid` too wide for 128
+bits, which then travels as the quote's one `ext` word; a later feature takes the next flag bit
+and appends its words to `ext` in bit order, and an implementation rejects any bit it does not
+know. `meta` is the updater's own data (a quote id) and is not stored. A quote lands only from an updater, only in the block its
 header names, and only while `block.timestamp <= maxTs`: the block number keeps it from pricing in
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
@@ -53,7 +55,7 @@ Two things are not caught on write and revert every trade while `isActive` answe
 `mid` so large that scaling it by `token1`'s decimals overflows (`update` makes no external call,
 so it cannot read them), and a token whose `decimals()` stopped answering after it was listed.
 `updateMany` checks every quote the same way, and the caller once; one bad quote reverts the whole
-batch. A quote for a pair the instance does not list is stored but never priced from;
+batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
 `latestQuote` still returns it until `addPair` lists the pair, which clears it.
 
 A quote is good for the block it names. Each update carries a pair's full state for that block,
@@ -62,7 +64,7 @@ block, so the one before may never have landed. `latestQuote(pairKey)` answers t
 stored, fresh or not, for the updater to check what landed.
 
 Rotating an updater's key needs no gap: `addUpdater` the new key, switch the updater to it,
-`removeUpdater` the old one. `isUpdater` answers for one address; the `UpdaterAuthorized` and
+`removeUpdater` the old one. Revoking a key stops its next update, not the quotes it already landed in the block; `pause` stops those from pricing within the block. `isUpdater` answers for one address; the `UpdaterAuthorized` and
 `UpdaterRevoked` events are the full list. Listing a pair clears any quote stored for it, so a
 pair listed in a block, for the first time or again, prices only from a quote that lands after.
 
@@ -70,7 +72,29 @@ An instance created by an earlier implementation, which read prices from an exte
 stops reading it once upgraded to this one: its pairs quote only once their own quotes land. Revoke
 its keys on the registry (`removeUpdater`, on the earlier implementation) in the same owner batch as
 the upgrade, then `addUpdater` on the new one: the two functions keep their names and selectors
-across the upgrade, so which one a call reaches depends on its place in the batch.
+across the upgrade, so which one a call reaches depends on its place in the batch. The steps are
+in [production.md](production.md#migrating-a-propamm-off-the-registry).
+
+The storage layout, with the quote state appended after the slots earlier proxies already use:
+
+```solidity
+TokenPair[] public tokenPairs;                              // slot 0
+mapping(uint256 pairKey => address) public pairVaults;      // slot 1
+address private __DEPRECATED_oracle;                        // slot 2, never read
+mapping(address account => bool) public isPauser;           // slot 3
+mapping(address account => bool) public isUpdater;          // slot 4
+mapping(uint256 pairKey => PairQuote) internal pairQuotes;  // slot 5
+
+struct PairQuote {
+    uint256 header;                          // base + 0
+    uint256[4] inlineExt;                    // base + 1..4, the first four ext words
+    mapping(uint256 => uint256) overflowExt; // ext words past the fourth
+}
+```
+
+Slots 0 to 3 keep their positions so earlier proxies upgrade in place; slot 2 still holds an upgraded proxy's registry address. `isUpdater` must never take slot 3: both are `mapping(address => bool)`, so every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays` pins every slot, and state added later goes after slot 5. `inlineExt` is a fixed array with no length slot, since the flags say how many `ext` words a quote has; a quote with no flags never touches it. Words a feature stops sending are left in place: they are never read without the flag that wrote them, and keeping them nonzero makes turning the feature back on cheaper (5,000 gas instead of 22,100).
+
+`maxTs` is a `uint64` compared with the full `block.timestamp`, so nothing in the write path wraps in 2106. With no quote for this block, `quote` and `swap` revert `StaleQuote`, naming the block the last quote was for. Since any updater may quote any pair, a leaked updater key can misprice every pair of the instance until `removeUpdater`, or `pause` within the block.
 
 `swap` reverts rather than settle a trade that moves nothing or loses its output: an `amountIn`
 of zero, an input worth less than one wei of the output token, and a `recipient` that is the zero
@@ -81,7 +105,8 @@ same transaction is fine.
 
 `isActive` answers true when `quote` has what it needs to price the pair: the instance is not
 paused, the pair is listed, it has a quote for this block, and the vault holds some of the output
-token. It never reverts and is not told a size, so a quote for a real amount can still fail on
+token. Freshness compares the header's block number and version together, so an unwritten header
+(all zero) is never fresh, not even at block 0. It never reverts and is not told a size, so a quote for a real amount can still fail on
 the vault's balance, and a swap on its allowance.
 
 An instance logs the configuration it starts with: `initialize` emits an `UpdaterAuthorized` per

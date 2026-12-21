@@ -29,7 +29,7 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 /// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
 /// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
 /// `UPDATE_VERSION`, `FLAG_WIDE_MID` and `SPREAD_SCALE` in `contracts/src/PropAMM.sol`; the
-/// test vectors in `docs/in-contract-oracle.md` pin both sides to the same bytes.
+/// test vectors shared with `PropAMMOracle.t.sol` pin both sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
 pub(crate) const BLOCK_SHIFT: usize = 208;
@@ -1307,8 +1307,8 @@ mod tests {
         U256::from_str_radix(text.trim_start_matches("0x"), 16).unwrap()
     }
 
-    /// `docs/in-contract-oracle.md`'s base vector, which `PropAMMOracle.t.sol` stores and
-    /// prices from byte for byte: block 24,000,000, 5 bps, 1600, quote id 0xabcd.
+    /// The base vector `PropAMMOracle.t.sol` stores and prices from byte for byte: block
+    /// 24,000,000, 5 bps, 1600, quote id 0xabcd.
     #[test]
     fn the_base_quote_matches_the_design_vector() {
         let quote = encode_quote(

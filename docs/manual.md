@@ -505,7 +505,7 @@ single-band charge above.
 With two deltas we would send `[δ_ask, δ_bid, mid]`, three numbers, and the contract would
 need new code to pick δ_ask or δ_bid depending on trade direction. With the shift we send
 `[delta, mid']` where `delta = spread/2` and `mid' = mid − skew`: the same two numbers, in the
-same header fields, the updater sends today, so the contract code that reads the header's
+same header fields every update carries, so the contract code that reads the header's
 `delta` as the spread and its `mid` as the mid and charges `mid ± delta` works unchanged. Stable pairs send
 `[delta, mid]` exactly as now (σ = 0 means skew = 0, so `mid' = mid`), volatile pairs send
 `[spread/2, mid − skew]`, and the contract cannot tell the difference and does not need to.
@@ -1121,7 +1121,7 @@ What goes in it:
 - `UPDATER_KEY_*` — one private key per pair, under whatever name that pair's `key_env`
   gives. Each key's address must be authorized by the target via `addUpdater`, and must hold
   ETH for base fee; `--check` reports both and prints the exact `addUpdater` calls that are
-  missing. Keys pay no priority fee in builder mode, but still need base-fee ETH for the
+  missing. The target's code is read once at startup: a target with no code, or one that does not answer `isUpdater(address)` (a PropAMM still on the registry-era implementation), fails the check and stops the run before it quotes. Keys pay no priority fee in builder mode, but still need base-fee ETH for the
   updates that land.
 Everything below is a `[settings]` key first and an environment variable second: the
 variable exists so a flag-driven run stays possible, and setting one overrides the file.
@@ -1144,7 +1144,7 @@ variable exists so a flag-driven run stays possible, and setting one overrides t
   update's `meta`, so an update found on chain says by itself when its price was computed.
   Public: anyone reading the calldata sees it. Shown as `quote_id 0x…` in the block summary.
   PropAMM neither reads nor stores `meta`, so it costs only its calldata, about 200 gas per
-  landed update. Off by default.
+  landed update. Off by default. On, `meta` is `version (1 byte) || flags (1 byte) || payload`, with flag `0x01` for an 8-byte big-endian quote id (`0x0101000000000000abcd` is id `0xabcd`); off, it is empty.
 
 `BINANCE_WS` already defaults to the mainnet value. Updates go to the config's `target`, the
 PropAMM itself: a `REGISTRY` left in the environment from an earlier release is refused at

@@ -712,7 +712,7 @@ contract PropAMMOracleTest is Quotes {
     }
 
     //------------------------------
-    // The design's test vectors (docs/in-contract-oracle.md)
+    // Test vectors shared with quote-updater (update.rs)
     //------------------------------
 
     uint256 constant VECTOR_BLOCK = 24_000_000;

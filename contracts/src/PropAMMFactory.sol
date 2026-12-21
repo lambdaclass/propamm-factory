@@ -22,8 +22,8 @@ error CreationIsDisabled();
 /// `disableCreation`). It has no say over the instances: each belongs to the owner its creator
 /// names.
 ///
-/// Instances store their own quotes (see `PropAMM.update`), so creation names no registry, only
-/// the updaters allowed to push them.
+/// Instances store their own quotes (see `PropAMM.update`); creation names the updaters allowed
+/// to push them.
 contract PropAMMFactory is Ownable2Step {
     /// `owner` is indexed so an owner can find every instance created for it, whoever created it.
     event PropAMMCreated(address indexed propAmm, address indexed creator, address indexed owner);
