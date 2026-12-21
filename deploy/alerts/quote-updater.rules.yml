@@ -789,12 +789,17 @@ groups:
           description: "Backoff caps at 60s, so a deterministic failure shows as a steady restart loop."
 
       - alert: PusherBuilderRejecting
-        expr: rate(quote_updater_builder_rejections_total[5m]) > 0
+        expr: >-
+          rate(quote_updater_builder_rejections_total[5m])
+            / (rate(quote_updater_builder_rejections_total[5m])
+               + (rate(quote_updater_builder_acks_total[5m])
+                  or rate(quote_updater_builder_rejections_total[5m]) * 0))
+          > 0.2
         for: 10m
         labels: { severity: ticket }
         annotations:
-          summary: "{{ $labels.builder }} is rejecting {{ $labels.pair }}'s quotes"
-          description: "Usually a pool or asset_pairs the builder does not recognise."
+          summary: "{{ $labels.builder }} is rejecting {{ $value | humanizePercentage }} of {{ $labels.pair }}'s quote updates"
+          description: "For ten minutes this builder has rejected more than a fifth of the pair's updates. A pool or asset_pairs it does not recognise gets nearly all of them rejected; the pusher log's per-block builder line carries its error. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
 
       - alert: PusherBuilderDown
         expr: quote_updater_builder_up == 0
