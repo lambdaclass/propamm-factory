@@ -2089,6 +2089,19 @@ mod tests {
                 [format!("uint256 constant {name} = {flag:#04x};")]
             );
         }
+        // The mask the contract takes is these three and nothing more, as the updater's is.
+        assert_eq!(
+            declarations(source, "constant SUPPORTED_FLAGS"),
+            [
+                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;"
+            ]
+        );
+        assert_eq!(
+            crate::update::SUPPORTED_FLAGS,
+            crate::update::FLAG_WIDE_MID
+                | crate::update::FLAG_SIZE_TABLE
+                | crate::update::FLAG_ASYM_TABLE
+        );
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.

@@ -491,8 +491,8 @@ contract PropAMM is
         PairQuote storage q = pairQuotes[pairKey];
         header = q.header;
         // Side 1's table is the last of a quote's `ext`, whether it is the only table or the second.
-        (uint256 at, uint256 words,) = _tableSpan(q, header, 1);
-        ext = new uint256[](at + words);
+        (uint256 offset, uint256 words,) = _tableSpan(q, header, 1);
+        ext = new uint256[](offset + words);
         for (uint256 i = 0; i < ext.length; i++) {
             ext[i] = _ext(q, i);
         }
@@ -542,10 +542,10 @@ contract PropAMM is
         return cursor;
     }
 
-    /// @notice Checks the size table at `ext[cursor]` and stores it from word `at` of the quote's
+    /// @notice Checks the size table at `ext[cursor]` and stores it from word `offset` of the quote's
     /// own `ext`.
     /// @return The cursor past the table.
-    function _storeTable(PairQuote storage q, uint256[] calldata ext, uint256 cursor, uint256 at, uint256 delta)
+    function _storeTable(PairQuote storage q, uint256[] calldata ext, uint256 cursor, uint256 offset, uint256 delta)
         internal
         returns (uint256)
     {
@@ -555,7 +555,7 @@ contract PropAMM is
         uint256 topCharge = SizeTable.check(ext[cursor:cursor + words], n);
         require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));
         for (uint256 k = 0; k < words; k++) {
-            _setExt(q, at + k, ext[cursor + k]);
+            _setExt(q, offset + k, ext[cursor + k]);
         }
         return cursor + words;
     }
@@ -568,31 +568,31 @@ contract PropAMM is
         returns (uint256[] memory table)
     {
         if (uint8(header >> 192) & FLAG_SIZE_TABLE == 0) return table;
-        (uint256 at, uint256 words, uint256 first) = _tableSpan(q, header, side);
+        (uint256 offset, uint256 words, uint256 first) = _tableSpan(q, header, side);
         table = new uint256[](words);
         table[0] = first;
         for (uint256 k = 1; k < words; k++) {
-            table[k] = _ext(q, at + k);
+            table[k] = _ext(q, offset + k);
         }
     }
 
     /// @notice Where the table that prices `side` starts in a stored quote's `ext`, the words it
     /// takes and its first word: the first table, or under `FLAG_ASYM_TABLE` for side 1 the
     /// second, which follows the first's words. No words when the header carries no table, and
-    /// then `at` is where `ext` ends.
+    /// then `offset` is where `ext` ends.
     function _tableSpan(PairQuote storage q, uint256 header, uint256 side)
         internal
         view
-        returns (uint256 at, uint256 words, uint256 first)
+        returns (uint256 offset, uint256 words, uint256 first)
     {
         uint256 flags = uint8(header >> 192);
-        at = flags & FLAG_WIDE_MID;
-        if (flags & FLAG_SIZE_TABLE == 0) return (at, 0, 0);
-        first = _ext(q, at);
+        offset = flags & FLAG_WIDE_MID;
+        if (flags & FLAG_SIZE_TABLE == 0) return (offset, 0, 0);
+        first = _ext(q, offset);
         (, words) = SizeTable.size(first);
         if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {
-            at += words;
-            first = _ext(q, at);
+            offset += words;
+            first = _ext(q, offset);
             (, words) = SizeTable.size(first);
         }
     }

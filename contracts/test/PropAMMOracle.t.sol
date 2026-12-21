@@ -344,9 +344,9 @@ contract PropAMMOracleTest is Quotes {
         }
     }
 
-    /// Every flag but the wide `mid` and the size table belongs to a feature this implementation
+    /// Every flag but the wide `mid` and the size tables belongs to a feature this implementation
     /// cannot price, so a quote using one is refused before it is stored, whatever `ext` it
-    /// carries.
+    /// carries. `test_asym_takesExactlyTheFlagsItCanPrice` walks every flags byte.
     function test_update_refusesAnUnknownFlag() public {
         uint256[4] memory flagSets = [uint256(0x04), 0x05, 0x06, 0x80];
         for (uint256 i = 0; i < flagSets.length; i++) {

@@ -423,7 +423,7 @@ MUTANTS = [
     (
         "update: any flags",
         PROPAMM,
-        drop(f"{I8}require(flags & ~SUPPORTED_FLAGS == 0, UnsupportedUpdateFlags(flags));\n"),
+        ("flags & ~SUPPORTED_FLAGS == 0 && (", "("),
     ),
     (
         "update: stores a delta of one or more",
@@ -501,11 +501,11 @@ MUTANTS = [
         PROPAMM,
         ("for (uint256 i = 0; i < ext.length; i++) {\n            ext[i] = _ext(q, i);", "for (uint256 i = 1; i < ext.length; i++) {\n            ext[i] = _ext(q, i);"),
     ),
-    ("latestQuote: omits the size table", PROPAMM, ("ext = new uint256[](at + words);", "ext = new uint256[](at);")),
+    ("latestQuote: omits the size table", PROPAMM, ("ext = new uint256[](offset + words);", "ext = new uint256[](offset);")),
     (
         "latestQuote: omits the second table",
         PROPAMM,
-        ("(uint256 at, uint256 words,) = _tableSpan(q, header, 1);", "(uint256 at, uint256 words,) = _tableSpan(q, header, 0);"),
+        ("(uint256 offset, uint256 words,) = _tableSpan(q, header, 1);", "(uint256 offset, uint256 words,) = _tableSpan(q, header, 0);"),
     ),
     # Size tables: what `update` stores, and how a stored table prices.
     (
@@ -538,7 +538,7 @@ MUTANTS = [
     (
         "size table: read from under a wide mid",
         PROPAMM,
-        ("at = flags & FLAG_WIDE_MID;", "at = 0;"),
+        ("offset = flags & FLAG_WIDE_MID;", "offset = 0;"),
     ),
     (
         "size table: words past the fourth read as zero",
@@ -735,6 +735,14 @@ MUTANTS = [
         ("flags & ~SUPPORTED_FLAGS == 0 && (flags & FLAG_ASYM_TABLE == 0 || flags & FLAG_SIZE_TABLE != 0)", "flags & ~SUPPORTED_FLAGS == 0"),
     ),
     (
+        "asym table: side 1 reads every word of the first table",
+        PROPAMM,
+        (
+            f"{I12}offset += words;\n",
+            f"{I12}for (uint256 k = 1; k < words; k++) require(_ext(q, offset + k) != type(uint256).max);\n{I12}offset += words;\n",
+        ),
+    ),
+    (
         "asym table: the reserved retail flag is taken",
         PROPAMM,
         ("SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;", "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE | 0x04;"),
@@ -754,9 +762,9 @@ MUTANTS = [
     ),
     ("asym table: side 1 reads the first table", PROPAMM, ("if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {", "if (false) {")),
     ("asym table: the sides read each other's table", PROPAMM, ("if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {", "if (side == 0 && flags & FLAG_ASYM_TABLE != 0) {")),
-    ("asym table: the second table starts where the first does", PROPAMM, drop(f"{I12}at += words;\n")),
-    ("asym table: the second table's first word is the first's", PROPAMM, drop(f"{I12}first = _ext(q, at);\n")),
-    ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, p.side);", "_quoteOf(p.pairKey, 0);")),
+    ("asym table: the second table starts where the first does", PROPAMM, drop(f"{I12}offset += words;\n")),
+    ("asym table: the second table's first word is the first's", PROPAMM, drop(f"{I12}first = _ext(q, offset);\n")),
+    ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, tokenIn < tokenOut ? 0 : 1);", "_quoteOf(p.pairKey, 0);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (

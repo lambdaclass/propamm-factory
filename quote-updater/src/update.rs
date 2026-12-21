@@ -29,13 +29,14 @@ const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 
 /// The quote header's layout and the bounds `PropAMM._store` checks before storing a quote:
 /// `blockNumber (48) | version (8) | flags (8) | delta (64) | mid (128)`. Mirrors
-/// `UPDATE_VERSION`, `FLAG_WIDE_MID`, `FLAG_SIZE_TABLE`, `FLAG_ASYM_TABLE` and `SPREAD_SCALE` in
+/// `UPDATE_VERSION`, the flags, `SUPPORTED_FLAGS` and `SPREAD_SCALE` in
 /// `contracts/src/PropAMM.sol`; the test vectors shared with `PropAMMOracle.t.sol` and
 /// `PropAMMSizeTable.t.sol` pin both sides to the same bytes.
 pub const UPDATE_VERSION: u8 = 1;
 pub const FLAG_WIDE_MID: u8 = 0x01;
 pub const FLAG_SIZE_TABLE: u8 = 0x02;
 pub const FLAG_ASYM_TABLE: u8 = 0x08;
+pub const SUPPORTED_FLAGS: u8 = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;
 pub(crate) const BLOCK_SHIFT: usize = 208;
 const VERSION_SHIFT: usize = 200;
 const FLAGS_SHIFT: usize = 192;
@@ -267,9 +268,7 @@ pub fn decode_quote(header: U256, ext: &[U256]) -> Option<StoredQuote> {
     let flags = (header >> FLAGS_SHIFT).low_u64() & 0xff;
     let delta = (header >> DELTA_SHIFT) & U256::from(u64::MAX);
     let inline = header & U256::from(u128::MAX);
-    if version != u64::from(UPDATE_VERSION)
-        || flags & !u64::from(FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE) != 0
-    {
+    if version != u64::from(UPDATE_VERSION) || flags & !u64::from(SUPPORTED_FLAGS) != 0 {
         return None;
     }
     let (mid, rest) = if flags & u64::from(FLAG_WIDE_MID) != 0 {
@@ -1818,6 +1817,12 @@ mod tests {
             let tokens = 4 * calldata.len() as u64;
             let needed = 21_000 + (4 * tokens + measured).max(10 * tokens);
             let limit = update_gas_limit(table.as_deref());
+            let words = (rows.div_ceil(6) + second.div_ceil(6)) as u64;
+            assert_eq!(
+                limit,
+                UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS * words,
+                "{name}"
+            );
             assert!(
                 needed <= limit,
                 "{name}: {needed} gas needed, {limit} the limit"

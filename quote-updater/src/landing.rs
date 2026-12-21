@@ -445,8 +445,9 @@ mod tests {
         whole.ext[0] ^= (U256::from(500u64) ^ U256::from(1_000_000u64)) << 40;
         assert_eq!(held(whole), Held::Unsignable);
 
-        // A table per side lands only as both: the first alone, or the two the other way
-        // round, is a shape it signs under other settings.
+        // A table per side reads as this pair's own only as both, in order: the first alone,
+        // or the two the other way round, is a shape it signs under other settings, which the
+        // nonce then attributes as it does any other.
         let table = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
         let sides = |side0: &str, side1: &str| {
             crate::size_table::SizeCharges::by_side(table(side0), table(side1)).unwrap()

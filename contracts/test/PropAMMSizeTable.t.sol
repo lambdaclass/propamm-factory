@@ -822,6 +822,54 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
     }
 
+    /// Of every flags byte, the update takes exactly the wide `mid`, one table, and a table per
+    /// side beside one, in any mix with each other, and refuses the rest before reading `ext`.
+    function test_asym_takesExactlyTheFlagsItCanPrice() public {
+        uint256 wideMid = uint256(type(uint128).max) + 1;
+        uint256 table = _tableWords(_steps())[0];
+        for (uint256 flags = 0; flags < 256; flags++) {
+            bool priced =
+                flags == 0x00 || flags == 0x01 || flags == 0x02 || flags == 0x03 || flags == 0x0a || flags == 0x0b;
+            uint256 n = (flags & 1) + (flags >> 1 & 1) + (flags >> 3 & 1);
+            uint256[] memory ext = new uint256[](n);
+            uint256 k = 0;
+            if (flags & FLAG_WIDE_MID != 0) ext[k++] = wideMid;
+            if (flags & FLAG_SIZE_TABLE != 0) ext[k++] = table;
+            if (flags & FLAG_ASYM_TABLE != 0) ext[k++] = table;
+            uint256 header =
+                _header(vm.getBlockNumber(), UPDATE_VERSION, flags, DELTA, flags & FLAG_WIDE_MID != 0 ? 0 : MID);
+            vm.prank(updater);
+            if (!priced) vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, flags));
+            amm.update(wethUsdt, header, _now(), ext, "");
+            if (priced) {
+                (uint256 stored, uint256[] memory storedExt) = amm.latestQuote(wethUsdt);
+                assertEq(stored, header);
+                assertEq(storedExt, ext);
+            }
+        }
+    }
+
+    /// A quote with one table after a quote with two reads one: the flag is each header's own.
+    function test_asym_updateManyReadsOneTableAfterTwo() public {
+        uint256[] memory keys = new uint256[](2);
+        keys[0] = wethUsdc;
+        keys[1] = wethUsdt;
+        uint256[] memory headers = new uint256[](2);
+        uint256[] memory first;
+        uint256[] memory second;
+        (headers[0], first) = _quoteWithTables(DELTA, MID, _flat(100), _flat(300));
+        (headers[1], second) = _quoteWithTable(DELTA, MID, _steps());
+        vm.prank(updater);
+        amm.updateMany(keys, headers, _now(), _concat(first, second), "");
+
+        (, uint256[] memory usdcExt) = amm.latestQuote(wethUsdc);
+        assertEq(usdcExt, first);
+        (uint256 usdtHeader, uint256[] memory usdtExt) = amm.latestQuote(wethUsdt);
+        assertEq(usdtHeader, headers[1]);
+        assertEq(usdtExt, second);
+        assertEq(amm.quote(USDT, WETH, 3_200_000e6), _weth(2_000, DELTA));
+    }
+
     /// Fills on one side leave the other side's table where it started.
     function test_asym_eachSideCountsOnItsOwnTable() public {
         _publishBySide(DELTA, _steps(), _steps());
