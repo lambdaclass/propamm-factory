@@ -1,11 +1,15 @@
 {
-  "isActive": "29549",
-  "quote": "41689",
-  "quoteFillable": "46922",
-  "quoteFillable_capped": "47127",
-  "quote_afterIsActive": "18189",
-  "quote_warm": "9689",
-  "supportsInterface": "5058",
-  "swap": "69074",
-  "swap_throughTheFacilitator": "128679"
+  "isActive": "18528",
+  "quote": "30659",
+  "quoteFillable": "35914",
+  "quoteFillable_capped": "36119",
+  "quote_afterIsActive": "15659",
+  "quote_warm": "7159",
+  "supportsInterface": "5080",
+  "swap": "66545",
+  "swap_throughTheFacilitator": "128155",
+  "update": "13819",
+  "updateMany_4": "30728",
+  "update_retailDelta": "19256",
+  "update_wideMid": "18894"
 }

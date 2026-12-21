@@ -149,7 +149,7 @@ mod tests {
     use ethrex_l2_sdk::calldata::encode_calldata;
 
     #[test]
-    fn decode_return_data_round_trips_get_state_tuple() {
+    fn decode_return_data_round_trips_a_word_and_an_array() {
         let values = vec![
             Value::Uint(U256::from(1_755_000_000u64)),
             Value::Array(vec![Value::Uint(U256::from(42))]),

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.35;
 
-import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {PropAMM} from "../src/PropAMM.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
 /// What a PropAMM listing a tokenized stock against USDC must do, whoever issues the token:
 /// fill at the quote both ways, and revert whole when the token refuses the transfer (paused,
@@ -24,9 +23,8 @@ import {MockToken} from "./mocks/MockToken.sol";
 /// pair's own orientation, USDC per token when the stock is token0 and token per USDC when
 /// USDC is. Amounts are in whole tokens of whatever decimals the design's token has.
 /// `PropAMMStockTokenShapes.t.sol` runs the suite on both sides and at 4 decimals.
-abstract contract PropAMMStockTokenTest is Test {
+abstract contract PropAMMStockTokenTest is Quotes {
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
 
     uint256 constant SPREAD_SCALE = 1e18;
     /// $250 a token, at PRICE_SCALE.
@@ -37,6 +35,7 @@ abstract contract PropAMMStockTokenTest is Test {
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
     address trader = makeAddr("trader");
+    address updater = makeAddr("updater");
 
     PropAMM propAmm;
     address stock;
@@ -67,23 +66,22 @@ abstract contract PropAMMStockTokenTest is Test {
     function setUp() public virtual {
         stock = _deployStock();
         one = 10 ** IERC20Metadata(stock).decimals();
-        vm.etch(ORACLE, address(new MockPUR()).code);
         vm.etch(USDC, address(new MockToken()).code);
         MockToken(USDC).setDecimals(6);
 
         PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](1);
         (address token0, address token1) = stock < USDC ? (stock, USDC) : (USDC, stock);
-        pairs[0] = PropAMM.PairConfig({token0: token0, token1: token1, vault: vault});
+        pairs[0] = _pair(token0, token1, vault);
         propAmm = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, pairs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
                 )
             )
         );
 
         // The mid prices one token0 in token1: $250 a token, or 1/250 of a token per USDC.
-        MockPUR(ORACLE).setState(DELTA, stock < USDC ? MID : 1e36 / MID);
+        _pushQuote(propAmm, updater, stock, USDC, DELTA, stock < USDC ? MID : 1e36 / MID);
         _mintStock(vault, 1_000 * one);
         MockToken(USDC).mint(vault, 250_000e6);
         vm.startPrank(vault);

@@ -10,17 +10,16 @@ import "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/utils/introspection/ERC165Upgradeable.sol";
-import {IPrioUpdateRegistry} from "./interfaces/IPrioUpdateRegistry.sol";
 import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
 import {IPropAMMPullPayment} from "./interfaces/IPropAMMPullPayment.sol";
+import {IPropAMMOracle} from "./interfaces/IPropAMMOracle.sol";
 import {IFacilitator} from "./interfaces/IFacilitator.sol";
 
 error Expired();
 error InsufficientOutput(uint256 expectedOutput, uint256 receivedAmount);
 error UnsupportedPair(address tokenIn, address tokenOut);
 error PairAlreadyExists(address tokenA, address tokenB);
-error InsufficientOracleData(uint256 pairKey, uint256 slots);
 error InvalidMid(uint256 pairKey);
 error EmptyVault(address token);
 error SpreadTooWide(uint256 spread);
@@ -31,26 +30,15 @@ error NoVault(address token0, address token1);
 /// The same token passed as both sides of a pair to `addPair` or `initialize`: `getPairs` lists
 /// every pair with `token0 < token1`, which a pair of one token cannot satisfy.
 error IdenticalTokens(address token);
-/// An oracle address with no code, given to `initialize` or `setOracle`.
-error InvalidOracle(address oracle);
 /// A pair token with no code, given to `addPair` or `initialize`.
 error NotAToken(address token);
 /// A pair token whose `decimals()` is above `MAX_TOKEN_DECIMALS`.
 error UnsupportedDecimals(address token, uint8 decimals);
-/// `addUpdater` (or `initialize`) for a key `oracle` already authorizes for this instance: the
-/// registry would ignore it, and the event would record a change that did not happen.
-error UpdaterAlreadyAuthorized(address oracle, address updater);
-/// `removeUpdater` (or `removeUpdaterFrom`) for a key `oracle` does not authorize for this
-/// instance: the registry would ignore it, and the event would record a revocation that did not
-/// happen.
-error UpdaterNotAuthorized(address oracle, address updater);
 /// `setPairVault` naming the vault the pair already fills from: nothing would change, and the
 /// event would report a move that did not happen.
 error VaultUnchanged(address token0, address token1, address vault);
-/// The registry answered with an update that is not stamped with this block's timestamp. The
-/// production registry never does, since it is asked for exactly that timestamp; one that serves
-/// an older update anyway is refused here.
-error StaleOracleData(uint256 pairKey, uint32 updatedAt);
+/// No quote for this block: the pair's last stored quote is for `quotedBlock` (0 for none).
+error StaleQuote(uint256 pairKey, uint256 quotedBlock);
 /// A swap of nothing: it would move no token and still log a `Swapped`.
 error ZeroAmountIn();
 /// A swap whose input is worth less than one wei of `tokenOut`: the taker would pay for nothing.
@@ -59,15 +47,38 @@ error ZeroAmountOut();
 /// pair's own vault, where the output leg is a transfer from the vault to itself and delivers
 /// nothing.
 error InvalidRecipient(address recipient);
-/// `setOracle` naming the registry the instance already reads: nothing would change, and the
-/// event would report a move that did not happen.
-error OracleUnchanged(address oracle);
 /// `pause` called by an account that is neither the owner nor a pauser.
 error UnauthorizedPauser(address account);
 /// `addPauser` for an account that is already a pauser.
 error PauserAlreadyAuthorized(address pauser);
 /// `removePauser` for an account that is not a pauser.
 error PauserNotAuthorized(address pauser);
+/// `update` or `updateMany` from an account that is not one of the instance's updaters.
+error UnauthorizedUpdater(address account);
+/// A quote header naming another block than the one it lands in.
+error WrongBlock(uint256 quotedBlock, uint256 currentBlock);
+/// An update landing after its `maxTs`: on a missed slot the next block keeps the number the
+/// quote was signed for, twelve seconds later.
+error QuoteExpired(uint256 maxTs, uint256 timestamp);
+/// A quote header `version` other than `UPDATE_VERSION`.
+error UnsupportedUpdateVersion(uint256 version);
+/// A quote header with a `flags` bit outside `SUPPORTED_FLAGS`.
+error UnsupportedUpdateFlags(uint256 flags);
+/// A quote header whose fields contradict its flags: an inline `mid` next to `FLAG_WIDE_MID`.
+error InvalidHeader(uint256 header);
+/// `ext` holding other than the words the headers' flags call for: `expected` is how many the
+/// headers read up to the point of failure.
+error InvalidExtLength(uint256 expected, uint256 actual);
+/// `updateMany` with no quotes, or with a different number of keys and headers.
+error InvalidBatch(uint256 pairKeys, uint256 headers);
+/// The zero address passed as an updater to `addUpdater` or `initialize`.
+error NoUpdater();
+/// `addUpdater` (or `initialize`) for an updater the instance already has: the event would record
+/// a change that did not happen.
+error UpdaterAlreadyAuthorized(address updater);
+/// `removeUpdater` for an account that is not an updater: the event would record a revocation
+/// that did not happen.
+error UpdaterNotAuthorized(address updater);
 /// `addRetailSigner` for the zero address, which no signature recovers to.
 error InvalidRetailSigner();
 /// `addRetailSigner` for a signer the instance already has: the event would record a change that
@@ -89,11 +100,13 @@ error RetailDeltaAboveDelta(uint256 retailDelta, uint256 delta);
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
 /// recovers them only if the owner gets there first.
 /// @dev `ERC165Upgradeable` holds no state, so adding it moved no storage slot. Neither did
-/// `ReentrancyGuardTransient`, whose flag lives in transient storage.
+/// `ReentrancyGuardTransient`, whose flag lives in transient storage. The updaters and the quotes
+/// were appended after the slots an upgraded instance already uses (see `isUpdater`).
 contract PropAMM is
     IPropAMM,
     IPropAMMFillable,
     IPropAMMPullPayment,
+    IPropAMMOracle,
     ERC165Upgradeable,
     PausableUpgradeable,
     Ownable2StepUpgradeable,
@@ -112,6 +125,18 @@ contract PropAMM is
         address vault;
     }
 
+    /// @notice One pair's last stored quote.
+    /// @dev `inlineExt` holds the first four `ext` words at fixed slots (no length slot, no
+    /// hash), since the header's `flags` say how many there are; `overflowExt` holds any past
+    /// four, for features that need them. Words a feature stops sending are left in place: they
+    /// are never read without the flag that wrote them, and leaving them nonzero makes turning
+    /// the feature back on cheaper.
+    struct PairQuote {
+        uint256 header;
+        uint256[4] inlineExt;
+        mapping(uint256 => uint256) overflowExt;
+    }
+
     /// @notice What `_pricing` reads for one pair in one direction, for `_amountOut` to price with.
     /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`.
     struct Pricing {
@@ -128,14 +153,8 @@ contract PropAMM is
     event PairAdded(address indexed token0, address indexed token1, address indexed vault);
     event PairRemoved(address indexed token0, address indexed token1);
     event PairVaultChanged(address indexed token0, address indexed token1, address indexed vault);
-    event OracleChanged(address indexed newOracle);
-    /// @dev Both name the registry the change was made on: authorizations live per registry, and
-    /// a key revoked on one stays live on any other this instance has used. Not `UpdaterAdded` /
-    /// `UpdaterRemoved`: with two addresses those would share topic0 with the registry's own
-    /// `UpdaterAdded(target, updater)` / `UpdaterRemoved(target, updater)`, logged in the same
-    /// transaction with the fields in other positions.
-    event UpdaterAuthorized(address indexed updater, address indexed oracle);
-    event UpdaterRevoked(address indexed updater, address indexed oracle);
+    event UpdaterAuthorized(address indexed updater);
+    event UpdaterRevoked(address indexed updater);
     event ERC20Withdrawn(address indexed token, address indexed to, uint256 amount);
     event PauserAdded(address indexed pauser);
     event PauserRemoved(address indexed pauser);
@@ -165,13 +184,19 @@ contract PropAMM is
     /// by `10**decimals`; 36 keeps both products well inside a word for any realistic `mid`,
     /// where 60 already overflows `PRICE_SCALE * 10**decimals` on every quote.
     uint256 constant MAX_TOKEN_DECIMALS = 36;
-    /// @dev `delta` keeps the low 64 bits of slot 0, which hold any fraction below one.
-    uint256 constant DELTA_MASK = (1 << 64) - 1;
-    /// @dev Where an update carries the retail delta: 32 bits of slot 0. The top bit says there is
-    /// one, so a retail delta of zero can be told from none; the 31 below it are the delta in 1e-6.
-    uint256 constant RETAIL_SHIFT = 64;
-    uint256 constant RETAIL_SET = 1 << 31;
-    uint256 constant RETAIL_SCALE = 1e6;
+
+    /// @dev The quote header `version` this implementation reads. It never moves within the
+    /// header; a breaking change to the fields below it would bump it.
+    uint8 constant UPDATE_VERSION = 1;
+    /// @dev Header flag: `mid` is too wide for the header's 128 bits, so the header carries zero
+    /// there and the quote's first `ext` word is the full `mid`.
+    uint256 constant FLAG_WIDE_MID = 0x01;
+    /// @dev Header flag: the quote carries a retail delta, at 1e18 like `delta`, in its next `ext`
+    /// word. Retail flow fills at it in place of `delta`; without it, retail flow fills at `delta`.
+    uint256 constant FLAG_RETAIL_DELTA = 0x04;
+    /// @dev Every flag this implementation understands. An update with any other bit reverts,
+    /// so a feature this implementation cannot price is never stored.
+    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_RETAIL_DELTA;
 
     TokenPair[] public tokenPairs;
 
@@ -179,13 +204,19 @@ contract PropAMM is
     /// is registered exactly when its vault is nonzero. `_addPair` sets it, `removePair` clears
     /// it, and `setPairVault` never writes zero.
     mapping(uint256 pairKey => address) public pairVaults;
-    /// @dev The registry this instance reads prices from and registers its updaters with. Set at
-    /// creation rather than hardcoded, so an instance can be pointed at another registry (see
-    /// `setOracle`) without a new implementation.
-    IPrioUpdateRegistry public oracle;
+    /// @dev Where an instance created before the in-contract oracle kept the registry it read
+    /// prices from. Nothing reads or writes it any more; it stays declared so the slot is not
+    /// reused: an upgraded instance still holds that registry's address here.
+    address private __DEPRECATED_oracle;
     /// @dev Accounts besides the owner that can `pause`, and nothing else. Not enumerable: the
     /// `PauserAdded` / `PauserRemoved` logs are the list.
     mapping(address account => bool) public isPauser;
+    /// @inheritdoc IPropAMMOracle
+    /// @dev The accounts allowed to push quotes, for every pair the instance lists. Declared after
+    /// `isPauser` so an upgraded instance's pausers keep their slot and never read as updaters.
+    mapping(address account => bool) public override isUpdater;
+    /// @dev Each pair's last stored quote, by pair key.
+    mapping(uint256 pairKey => PairQuote) internal pairQuotes;
 
     /// @dev Retail flow's state, namespaced (ERC-7201) so it does not depend on the order of the
     /// variables above. Read through `retailSigners`, `retailNonces` and `facilitators`.
@@ -213,28 +244,16 @@ contract PropAMM is
     /// @notice Sets up a proxy's instance of PropAMM.
     /// @dev `pairs` is here rather than left to `addPair` because the deployer is not the owner:
     /// `PropAMMFactory` creates an instance owned by its caller, so this is its only chance to
-    /// list pairs. The registry scopes updater authorization to `msg.sender`, which under a
-    /// proxy is the proxy itself, so the updaters registered here are the instance's own.
-    /// Logs what `setOracle` and `addUpdater` would have: one `OracleChanged` and an
-    /// `UpdaterAuthorized` per updater, so an instance logs the oracle and updaters it starts with,
-    /// as it does its pairs. An instance upgraded to this implementation from one that did not
-    /// log them has no such record.
+    /// list updaters and pairs. Logs an `UpdaterAuthorized` per updater and a `PairAdded` per
+    /// pair, as `addUpdater` and `addPair` would.
     /// @param owner The account that will own the instance.
-    /// @param updaters The addresses allowed to push price updates for the instance's lanes.
-    /// @param oracle_ The oracle registry the instance will use for price updates. Reverts with
-    /// `InvalidOracle` for an address with no code: with no updaters nothing here would call it,
-    /// and the mistake would only show later, as an instance that never quotes.
+    /// @param updaters The accounts allowed to push quotes, for every pair. May be empty, for
+    /// updaters added later with `addUpdater`.
     /// @param pairs The token pairs the instance starts out supporting, each with its vault.
-    function initialize(address owner, address[] calldata updaters, address oracle_, PairConfig[] calldata pairs)
-        external
-        initializer
-    {
+    function initialize(address owner, address[] calldata updaters, PairConfig[] calldata pairs) external initializer {
         __Ownable2Step_init();
         __Ownable_init(owner);
         __Pausable_init();
-        require(oracle_.code.length > 0, InvalidOracle(oracle_));
-        oracle = IPrioUpdateRegistry(oracle_);
-        emit OracleChanged(oracle_);
         for (uint256 i = 0; i < updaters.length; i++) {
             _addUpdater(updaters[i]);
         }
@@ -245,57 +264,34 @@ contract PropAMM is
 
     /// @inheritdoc IPropAMM
     /// @dev True when `quote` has what it needs to price the pair: the instance is not paused, the
-    /// pair is listed, the registry holds an update for its lane stamped with this block's
-    /// timestamp whose `delta` and `mid` pass `_pricing`'s checks, and the vault holds some
-    /// `tokenOut`. So it is per direction: a vault holding one side only is active one way.
+    /// pair is listed, it has a quote for this block, and the vault holds some `tokenOut`. So it is
+    /// per direction: a vault holding one side only is active one way. The quote needs no checks
+    /// here: `update` refuses one `_quoteOf` could not price from before storing it.
     ///
     /// Never reverts. `IPropAMM` offers this as the probe a router can make before
     /// it pays for a quote, and an off-chain caller may ask it of several instances in one
-    /// batch; a revert would take the probe down, and the batch with it. So the registry and the
-    /// token are asked with low-level calls and their answers read only once they are long
-    /// enough: a registry without code, one that reverts and one whose answer is malformed all
-    /// read as inactive. A registry or token answering megabytes can still exhaust the gas.
+    /// batch; a revert would take the probe down, and the batch with it. So the token is asked
+    /// with a low-level call and its answer read only once it is long enough: a token without
+    /// code, one that reverts and one whose answer is malformed all read as an empty vault. A
+    /// token answering megabytes can still exhaust the gas.
     ///
     /// It is not told the swap's size and sizes nothing: a vault holding a wei reads as active,
     /// and the allowance is not read. `quote` and `quoteFillable` answer for an amount. Two
     /// things `quote` reverts on are left to it as well: a token whose `decimals()` has stopped
-    /// answering since it was listed, and a `mid` too large to scale by a token's decimals.
+    /// answering since it was listed, and a wide `mid` too large to scale by a token's decimals
+    /// (`update` makes no external call, so it cannot read them).
     function isActive(address tokenIn, address tokenOut) external view override returns (bool active) {
         if (paused()) return false;
         uint256 pairKey = _pairKey(tokenIn, tokenOut);
         address vault = pairVaults[pairKey];
-        // A removed pair's lane can still hold a fresh update, and the zero address
-        // holds a balance of most tokens, so the checks below would not turn it away.
+        // The zero address holds a balance of most tokens, so the balance check below would not
+        // turn an unlisted pair away.
         if (vault == address(0)) return false;
-
-        bytes memory getState =
-            abi.encodeCall(IPrioUpdateRegistry.getState, (pairKey, uint32(block.timestamp), uint32(block.timestamp)));
-        (bool ok, bytes memory ret) = address(oracle).staticcall(getState);
-        if (!ok || !_canPriceFrom(ret)) return false;
+        if (pairQuotes[pairKey].header >> 200 != _thisBlock()) return false;
 
         // An empty vault fills nothing. Any balance will do: sizing is `quoteFillable`'s job.
-        (ok, ret) = tokenOut.staticcall(abi.encodeCall(IERC20.balanceOf, (vault)));
+        (bool ok, bytes memory ret) = tokenOut.staticcall(abi.encodeCall(IERC20.balanceOf, (vault)));
         return ok && ret.length >= 32 && abi.decode(ret, (uint256)) != 0;
-    }
-
-    /// @notice Whether a registry's answer to `getState` is one `_pricing` would price from:
-    /// stamped with this block's timestamp, with a `delta` below one and a `mid` that is not zero.
-    /// @dev For `isActive`, so it must not revert, which the ABI decoder does on an answer it
-    /// cannot follow. `(uint32, uint256[])` carrying the two slots `_pricing` needs is five words
-    /// or more: the stamp, the array's offset, its length, `delta`, `mid`. Decoding five words
-    /// out of 160 bytes or more cannot revert.
-    ///
-    /// The offset has to be 64, where every Solidity registry puts the array. The decoder would
-    /// follow any offset; an answer laid out another way reads as not priceable here, which errs
-    /// toward the router skipping the pair.
-    function _canPriceFrom(bytes memory answer) internal view returns (bool) {
-        if (answer.length < 160) return false;
-        (uint256 stamp, uint256 offset, uint256 count, uint256 delta, uint256 mid) =
-            abi.decode(answer, (uint256, uint256, uint256, uint256, uint256));
-        // The decoder wants every slot the length announces to be present, not only the two read.
-        bool wellFormed = offset == 64 && count >= 2 && count <= (answer.length - 96) / 32;
-        delta &= DELTA_MASK;
-        return wellFormed && stamp == uint32(block.timestamp) && delta < SPREAD_SCALE && mid != 0;
     }
 
     /// @inheritdoc IPropAMM
@@ -340,7 +336,7 @@ contract PropAMM is
     /// swap ahead of the one that contains it. Two swaps one after the other are not nested.
     ///
     /// A swap a Facilitator makes with a retail signer's unspent attestation behind it is
-    /// retail flow: it fills at the update's retail delta in place of `delta` (see `_pricing`),
+    /// retail flow: it fills at the quote's retail delta in place of `delta` (see `_quoteOf`),
     /// spends the attestation's nonce and logs a `RetailFill`. Everything else about it is the
     /// same swap: the same push payment, the same checks and the same `Swapped`. An attestation
     /// that does not make the swap retail is no error: the swap fills at `delta`, and
@@ -507,7 +503,7 @@ contract PropAMM is
     /// reverts sends its input to the Uniswap remainder, which has no minimum output of its own.
     ///
     /// Reverts wherever `quote` does for any reason but size (paused, unlisted pair, stale or
-    /// malformed oracle data, empty vault), and for a `delta` so close to one that even the
+    /// no quote for this block, empty vault), and for a `delta` so close to one that even the
     /// best-paying fill spreads past it. The router reads a revert as no candidate.
     ///
     /// Answers `(0, 0)` when the fill would pay nothing: a capacity of a wei or so can be worth
@@ -549,10 +545,115 @@ contract PropAMM is
 
     /// @notice ERC-165. `PropAMMRouter` checks for `IPropAMMFillable` here before pricing this
     /// instance through `quoteFillable`. `IPropAMMPullPayment` is reported for callers that pay
-    /// through `swapPull`, and `IPropAMM` for off-chain discovery.
+    /// through `swapPull`, and `IPropAMM` for off-chain discovery. `IPropAMMOracle` is not: every
+    /// PropAMM stores its own quotes, so there is nothing to detect.
     function supportsInterface(bytes4 interfaceId) public view override returns (bool) {
         return interfaceId == type(IPropAMMFillable).interfaceId || interfaceId == type(IPropAMM).interfaceId
             || interfaceId == type(IPropAMMPullPayment).interfaceId || super.supportsInterface(interfaceId);
+    }
+
+    //------------------------------
+    // Quotes
+    //------------------------------
+
+    /// @inheritdoc IPropAMMOracle
+    /// @dev Reverts unless `msg.sender` is an updater, `header` names this block and
+    /// `block.timestamp <= maxTs`, and the quote is one `_quoteOf` can price from (see `_store`).
+    /// Checking both the block and the time: on a missed slot the next block keeps the number
+    /// the quote was signed for, twelve seconds later, and on chains where several blocks share
+    /// a timestamp only the number tells them apart. Makes no external call and logs nothing.
+    ///
+    /// A quote for a pair the instance does not list is stored and never priced: `quote` and
+    /// `isActive` turn an unlisted pair away before reading its quote, and listing the pair
+    /// clears it. Checking the listing here would cost a storage read per quote to protect
+    /// against the updater, which is trusted with every pair's price anyway.
+    function update(uint256 pairKey, uint256 header, uint64 maxTs, uint256[] calldata ext, bytes calldata)
+        external
+        override
+    {
+        require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender));
+        require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));
+        uint256 used = _store(pairKey, header, ext, 0);
+        require(used == ext.length, InvalidExtLength(used, ext.length));
+    }
+
+    /// @inheritdoc IPropAMMOracle
+    /// @dev `update` for several pairs in one transaction, checked as `update` checks each, and
+    /// atomic: one quote it would refuse reverts the batch, so storage never holds part of one.
+    /// The caller is checked once for the whole batch. A pair listed twice keeps its last quote.
+    function updateMany(
+        uint256[] calldata pairKeys,
+        uint256[] calldata headers,
+        uint64 maxTs,
+        uint256[] calldata ext,
+        bytes calldata
+    ) external override {
+        require(isUpdater[msg.sender], UnauthorizedUpdater(msg.sender));
+        require(block.timestamp <= maxTs, QuoteExpired(maxTs, block.timestamp));
+        uint256 count = pairKeys.length;
+        require(count != 0 && headers.length == count, InvalidBatch(count, headers.length));
+        uint256 used = 0;
+        for (uint256 i = 0; i < count; i++) {
+            used = _store(pairKeys[i], headers[i], ext, used);
+        }
+        require(used == ext.length, InvalidExtLength(used, ext.length));
+    }
+
+    /// @inheritdoc IPropAMMOracle
+    function latestQuote(uint256 pairKey) external view override returns (uint256 header, uint256[] memory ext) {
+        PairQuote storage q = pairQuotes[pairKey];
+        header = q.header;
+        uint256 flags = uint8(header >> 192);
+        uint256 words = (flags & FLAG_WIDE_MID != 0 ? 1 : 0) + (flags & FLAG_RETAIL_DELTA != 0 ? 1 : 0);
+        ext = new uint256[](words);
+        for (uint256 i = 0; i < words; i++) {
+            ext[i] = q.inlineExt[i];
+        }
+    }
+
+    /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
+    /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
+    /// is always one it can price from: the version, no flag this implementation cannot price, a
+    /// `delta` below one, a nonzero `mid` and a retail delta no greater than `delta`. A wide `mid`
+    /// so large that `_pricing` overflows scaling it by a token's decimals is the exception:
+    /// telling would take the tokens' `decimals()`, an external call. The header is stored as
+    /// given, block number and version included, which is how `_quoteOf` tells this block's quote
+    /// from an older one.
+    /// @return The cursor past this quote's `ext` words.
+    function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256 cursor)
+        internal
+        returns (uint256)
+    {
+        uint256 quotedBlock = header >> 208;
+        require(quotedBlock == block.number, WrongBlock(quotedBlock, block.number));
+        uint256 version = uint8(header >> 200);
+        require(version == UPDATE_VERSION, UnsupportedUpdateVersion(version));
+        uint256 flags = uint8(header >> 192);
+        require(flags & ~SUPPORTED_FLAGS == 0, UnsupportedUpdateFlags(flags));
+        uint256 delta = uint64(header >> 128);
+        require(delta < SPREAD_SCALE, SpreadTooWide(delta));
+
+        PairQuote storage q = pairQuotes[pairKey];
+        if (flags & FLAG_WIDE_MID != 0) {
+            require(uint128(header) == 0, InvalidHeader(header));
+            require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+            uint256 wideMid = ext[cursor];
+            require(wideMid != 0, InvalidMid(pairKey));
+            q.inlineExt[0] = wideMid;
+            cursor++;
+        } else {
+            require(uint128(header) != 0, InvalidMid(pairKey));
+        }
+        if (flags & FLAG_RETAIL_DELTA != 0) {
+            require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+            uint256 retailDelta = ext[cursor];
+            require(retailDelta <= delta, RetailDeltaAboveDelta(retailDelta, delta));
+            // After the wide mid when there is one: `inlineExt` keeps a quote's words in order.
+            q.inlineExt[flags & FLAG_WIDE_MID] = retailDelta;
+            cursor++;
+        }
+        q.header = header;
+        return cursor;
     }
 
     /// @notice The vault a pair fills from.
@@ -569,7 +670,7 @@ contract PropAMM is
         return uint160(tokenX) < uint160(tokenY) ? (tokenX, tokenY) : (tokenY, tokenX);
     }
 
-    /// @notice The key of an already-sorted pair: the registry lane, and the key of `pairVaults`.
+    /// @notice The key of an already-sorted pair: the key of `pairVaults` and of the pair's quote.
     function _keyOf(address token0, address token1) internal pure returns (uint256) {
         return uint256(keccak256(abi.encodePacked(token0, token1)));
     }
@@ -620,24 +721,10 @@ contract PropAMM is
         return _amountOut(_pricing(tokenIn, tokenOut, retail), tokenOut, amountIn);
     }
 
-    /// @notice Reads what pricing a fill on a pair, in one direction, needs from outside this
-    /// contract: the pair's vault and its tokenOut balance, the oracle's `delta`, and `mid`
-    /// folded together with both tokens' decimals into one tokenIn-to-tokenOut conversion.
+    /// @notice Reads what pricing a fill on a pair, in one direction, needs: the pair's vault and
+    /// its tokenOut balance, the quote's `delta`, and `mid` folded together with both tokens'
+    /// decimals into one tokenIn-to-tokenOut conversion.
     /// @dev Kept apart from `_amountOut` so `quoteFillable` can price two sizes off one read.
-    ///
-    /// An update may carry a retail delta in slot 0, above `delta`. A `retail` read prices with
-    /// it in place of `delta`; an update that carries none prices retail at `delta`. One above
-    /// `delta` is refused, for retail reads only: the rest are not priced from it.
-    ///
-    /// A price is good for one block: the registry is asked for the update stamped with this
-    /// block's timestamp and no other, and the stamp it answers with is checked as well, so a
-    /// registry that hands back an older update is not priced from. That holds for a registry
-    /// that stamps its answers truthfully; one that misreports the stamp is believed. Fresh
-    /// means the same timestamp, which is the same block only where timestamps strictly
-    /// increase, as on mainnet.
-    ///
-    /// The registry keeps timestamps in 32 bits, hence the casts. They wrap on 7 February 2106,
-    /// and this implementation is not meant to quote past that date.
     ///
     /// Both tokens' `decimals()` are read on every call rather than stored at listing, so a
     /// token that changes its decimals and rescales its balances to match is still priced
@@ -647,27 +734,8 @@ contract PropAMM is
     function _pricing(address tokenIn, address tokenOut, bool retail) internal view returns (Pricing memory p) {
         uint256 pairKey;
         (p.vault, pairKey) = _vaultFor(tokenIn, tokenOut);
-
-        (uint32 updatedAt, uint256[] memory slots) =
-            oracle.getState(pairKey, uint32(block.timestamp), uint32(block.timestamp));
-        require(updatedAt == uint32(block.timestamp), StaleOracleData(pairKey, updatedAt));
-        require(slots.length >= 2, InsufficientOracleData(pairKey, slots.length));
-
-        // Checked here, once, so `quote`, `swap` and `quoteFillable` refuse an out-of-range
-        // `delta` for the same reason. `delta` keeps the low 64 bits of its slot, with the retail
-        // delta above them.
-        p.delta = slots[0] & DELTA_MASK;
-        require(p.delta < SPREAD_SCALE, SpreadTooWide(p.delta));
-        if (retail) {
-            uint256 retailField = (slots[0] >> RETAIL_SHIFT) & type(uint32).max;
-            if (retailField & RETAIL_SET != 0) {
-                uint256 retailDelta = (retailField ^ RETAIL_SET) * (SPREAD_SCALE / RETAIL_SCALE);
-                require(retailDelta <= p.delta, RetailDeltaAboveDelta(retailDelta, p.delta));
-                p.delta = retailDelta;
-            }
-        }
-        uint256 mid = slots[1];
-        require(mid != 0, InvalidMid(pairKey));
+        uint256 mid;
+        (p.delta, mid) = _quoteOf(pairKey, retail);
 
         uint256 decimalsMultiplierIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 decimalsMultiplierOut = 10 ** IERC20Metadata(tokenOut).decimals();
@@ -680,6 +748,29 @@ contract PropAMM is
         (p.midNum, p.midDen) = tokenIn < tokenOut
             ? (mid * decimalsMultiplierOut, PRICE_SCALE * decimalsMultiplierIn)
             : (PRICE_SCALE * decimalsMultiplierOut, mid * decimalsMultiplierIn);
+    }
+
+    /// @notice The pair's `delta` and `mid` for this block, from its quote. For `retail` flow,
+    /// the quote's retail delta in place of `delta` when it carries one.
+    /// @dev A price is good for one block: the quote is fresh when its header names this block.
+    /// `update` checked the rest before storing it, so it is read with no further checks, at one
+    /// storage read, plus one for a wide `mid` and one for a retail read of a retail delta.
+    /// Reverts `StaleQuote` otherwise, naming the block the last quote was for.
+    function _quoteOf(uint256 pairKey, bool retail) internal view returns (uint256 delta, uint256 mid) {
+        PairQuote storage q = pairQuotes[pairKey];
+        uint256 header = q.header;
+        require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));
+        delta = uint64(header >> 128);
+        mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));
+        uint256 flags = uint8(header >> 192);
+        if (retail && flags & FLAG_RETAIL_DELTA != 0) delta = q.inlineExt[flags & FLAG_WIDE_MID];
+    }
+
+    /// @notice The top 56 bits of a header `update` stored in this block: its block number and
+    /// version. Compared whole, so an unwritten header (all zero) is never fresh, not even at
+    /// block zero.
+    function _thisBlock() internal view returns (uint256) {
+        return (block.number << 8) | UPDATE_VERSION;
     }
 
     /// @notice Prices `amountIn` against what `_pricing` read.
@@ -807,8 +898,11 @@ contract PropAMM is
 
     /// @notice Registers a pair, canonically ordered. Shared by `addPair` and `initialize`, so
     /// a pair listed at creation is stored exactly like one added later.
-    function _addPair(address tokenX, address tokenY, address vault) internal {
-        (address token0, address token1) = _sortTokens(tokenX, tokenY);
+    function _addPair(address tokenX, address tokenY, address vault)
+        internal
+        returns (address token0, address token1, uint256 pairKey)
+    {
+        (token0, token1) = _sortTokens(tokenX, tokenY);
         require(token0 != token1, IdenticalTokens(token0));
         require(vault != address(0), NoVault(token0, token1));
         require(token0.code.length > 0, NotAToken(token0));
@@ -818,9 +912,12 @@ contract PropAMM is
         uint8 decimals1 = IERC20Metadata(token1).decimals();
         require(decimals1 <= MAX_TOKEN_DECIMALS, UnsupportedDecimals(token1, decimals1));
 
-        uint256 pairKey = _keyOf(token0, token1);
+        pairKey = _keyOf(token0, token1);
         require(pairVaults[pairKey] == address(0), PairAlreadyExists(token0, token1));
 
+        // A quote stored while the pair was not listed, earlier in this block, must not price
+        // the pair once it is.
+        delete pairQuotes[pairKey].header;
         tokenPairs.push(TokenPair({token0: token0, token1: token1}));
         pairVaults[pairKey] = vault;
         emit PairAdded(token0, token1, vault);
@@ -842,7 +939,9 @@ contract PropAMM is
 
     /// @notice Removes a token pair from the list of supported pairs, and forgets its vault.
     /// @dev Reverts for an unregistered pair rather than no-oping: it emits an event indexers act
-    /// on, and an event for a removal that did not happen would be a lie.
+    /// on, and an event for a removal that did not happen would be a lie. Its quote is never priced
+    /// from while it is unlisted, though `latestQuote` still returns it and an updater can still
+    /// replace it; listing the pair again clears it (see `_addPair`).
     function removePair(address tokenX, address tokenY) external onlyOwner {
         (address token0, address token1, uint256 pairKey) = _registeredPair(tokenX, tokenY);
 
@@ -857,75 +956,31 @@ contract PropAMM is
         emit PairRemoved(token0, token1);
     }
 
-    /// @notice Updates the oracle address used for price updates.
-    /// @dev Moves pricing and updater management to `newOracle`. Authorizations on the old
-    /// registry are not copied and not revoked: they stay live there for this instance, so
-    /// pointing back at it re-enables them. Revoke each old key with
-    /// `removeUpdaterFrom(oldRegistry, key)`; the old registry's own `UpdaterAdded(target,
-    /// updater)` log lists them. Authorize the keys the new registry needs with `addUpdater`
-    /// after this call.
-    /// @param newOracle The new oracle address. Reverts with `InvalidOracle` for an address with
-    /// no code, and with `OracleUnchanged` for the registry the instance already reads.
-    function setOracle(address newOracle) external onlyOwner {
-        require(newOracle.code.length > 0, InvalidOracle(newOracle));
-        require(newOracle != address(oracle), OracleUnchanged(newOracle));
-        oracle = IPrioUpdateRegistry(newOracle);
-        emit OracleChanged(newOracle);
-    }
-
-    /// @notice Adds a new updater to the oracle registry.
-    /// @dev Reverts if the change would be a no-op on the current registry, so every event
-    /// records a real change. The event names the registry.
-    /// @param updater The address of the new updater.
+    /// @notice Authorizes `updater` to push quotes for every pair the instance lists.
+    /// @dev Reverts `NoUpdater` for the zero address and `UpdaterAlreadyAuthorized` for an account
+    /// that already is one, so every `UpdaterAuthorized` records a real change. Rotate a key with
+    /// no gap: add the new one, switch the updater to it, remove the old one.
     function addUpdater(address updater) external onlyOwner {
         _addUpdater(updater);
     }
 
-    /// @notice Removes an updater from the oracle registry.
-    /// @dev Reverts if the change would be a no-op on the current registry, so every event
-    /// records a real change. The event names the registry.
-    /// @param updater The address of the updater to remove.
+    /// @notice Revokes `updater`.
+    /// @dev Reverts `UpdaterNotAuthorized` for an account that is not one. The quotes it landed
+    /// in this block stay: revoking stops its next update, not its last. `pause` stops a bad
+    /// quote from pricing within the block.
     function removeUpdater(address updater) external onlyOwner {
-        _removeUpdater(oracle, updater);
+        require(isUpdater[updater], UpdaterNotAuthorized(updater));
+        isUpdater[updater] = false;
+        emit UpdaterRevoked(updater);
     }
 
-    /// @notice Revokes `updater` on `registry`, which need not be the current oracle.
-    /// @dev The registry scopes authorizations to this instance's address, so keys stay live on a
-    /// registry the instance has moved away from until revoked here, and would price it again if
-    /// it ever pointed back. Reverts like `removeUpdater` for a key `registry` does not hold.
-    /// @param registry The registry to revoke on.
-    /// @param updater The address of the updater to remove.
-    function removeUpdaterFrom(address registry, address updater) external onlyOwner {
-        _removeUpdater(IPrioUpdateRegistry(registry), updater);
-    }
-
-    /// @notice Authorizes `updater` on the current registry. Shared by `addUpdater` and
-    /// `initialize`, so a key listed at creation is checked and logged like one added later.
-    /// @dev The registry is silent about a duplicate add, so its own `isUpdater` is asked first.
-    /// The event comes before the call that makes the change, here and wherever an event does
-    /// not depend on what the callee answers: a callee that calls back in then logs after the
-    /// call it interrupted, in the order things happened.
+    /// @notice Authorizes an updater. Shared by `addUpdater` and `initialize`, so an updater listed
+    /// at creation is checked and logged like one added later.
     function _addUpdater(address updater) internal {
-        IPrioUpdateRegistry registry = oracle;
-        require(!registry.isUpdater(address(this), updater), UpdaterAlreadyAuthorized(address(registry), updater));
-        emit UpdaterAuthorized(updater, address(registry));
-        registry.addUpdater(updater);
-    }
-
-    /// @notice Revokes `updater` on `registry`, which need not be the current oracle.
-    /// @dev The registry is silent about removing a key it does not have, so its own `isUpdater`
-    /// is asked first, and a key it says it does not hold is refused. Revoking must stay possible
-    /// on a registry that cannot answer (an older build without `isUpdater`): when the question
-    /// itself reverts, the removal is forwarded unchecked, since a key that cannot be revoked is
-    /// worse than one event that may record a no-op.
-    function _removeUpdater(IPrioUpdateRegistry registry, address updater) internal {
-        // Without code the `isUpdater` call below would fail in decoding, with no reason given.
-        require(address(registry).code.length > 0, InvalidOracle(address(registry)));
-        try registry.isUpdater(address(this), updater) returns (bool authorized) {
-            require(authorized, UpdaterNotAuthorized(address(registry), updater));
-        } catch {}
-        emit UpdaterRevoked(updater, address(registry));
-        registry.removeUpdater(updater);
+        require(updater != address(0), NoUpdater());
+        require(!isUpdater[updater], UpdaterAlreadyAuthorized(updater));
+        isUpdater[updater] = true;
+        emit UpdaterAuthorized(updater);
     }
 
     /// @notice Adds a retail signer: from here on a swap a Facilitator makes with its attestation

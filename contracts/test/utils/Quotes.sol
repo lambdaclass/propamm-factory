@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.35;
+
+import {Test} from "forge-std/Test.sol";
+import {PropAMM} from "../../src/PropAMM.sol";
+
+/// Writing quotes into an instance's own oracle, the way the updater does, for tests that price.
+/// Block numbers and timestamps go through `vm.getBlockNumber` / `vm.getBlockTimestamp`: under
+/// via-IR, `block.number` read in a test can come back from before a `vm.roll` in the same test.
+abstract contract Quotes is Test {
+    uint256 internal constant UPDATE_VERSION = 1;
+    uint256 internal constant FLAG_WIDE_MID = 0x01;
+    uint256 internal constant FLAG_RETAIL_DELTA = 0x04;
+
+    /// A quote header from its fields, with no range checks, so tests can build bad ones.
+    function _header(uint256 blockNumber, uint256 version, uint256 flags, uint256 delta, uint256 mid)
+        internal
+        pure
+        returns (uint256)
+    {
+        return (blockNumber << 208) | (version << 200) | (flags << 192) | (delta << 128) | mid;
+    }
+
+    /// The header and `ext` the updater sends for `delta` and `mid` in this block: `mid` inline
+    /// when it fits 128 bits, else in `ext[0]` under `FLAG_WIDE_MID`.
+    function _quote(uint256 delta, uint256 mid) internal view returns (uint256 header, uint256[] memory ext) {
+        if (mid > type(uint128).max) {
+            header = _header(vm.getBlockNumber(), UPDATE_VERSION, FLAG_WIDE_MID, delta, 0);
+            ext = new uint256[](1);
+            ext[0] = mid;
+        } else {
+            header = _header(vm.getBlockNumber(), UPDATE_VERSION, 0, delta, mid);
+        }
+    }
+
+    /// `_quote` with a retail delta: its word goes after the wide `mid`, when there is one, under
+    /// `FLAG_RETAIL_DELTA`.
+    function _quoteWithRetail(uint256 delta, uint256 retailDelta, uint256 mid)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        uint256[] memory midExt;
+        (header, midExt) = _quote(delta, mid);
+        header |= FLAG_RETAIL_DELTA << 192;
+        ext = new uint256[](midExt.length + 1);
+        if (midExt.length != 0) ext[0] = midExt[0];
+        ext[midExt.length] = retailDelta;
+    }
+
+    /// One pair's quote for this block with a retail delta, sent by `updater`.
+    function _pushRetailQuote(
+        PropAMM amm,
+        address updater,
+        address tokenX,
+        address tokenY,
+        uint256 delta,
+        uint256 retailDelta,
+        uint256 mid
+    ) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(delta, retailDelta, mid);
+        vm.prank(updater);
+        amm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
+    }
+
+    function _keyOf(address tokenX, address tokenY) internal pure returns (uint256) {
+        (address token0, address token1) = tokenX < tokenY ? (tokenX, tokenY) : (tokenY, tokenX);
+        return uint256(keccak256(abi.encodePacked(token0, token1)));
+    }
+
+    /// One pair's quote for this block, sent by `updater`.
+    function _pushQuote(PropAMM amm, address updater, address tokenX, address tokenY, uint256 delta, uint256 mid)
+        internal
+    {
+        (uint256 header, uint256[] memory ext) = _quote(delta, mid);
+        vm.prank(updater);
+        amm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
+    }
+
+    /// The same quote for every pair in `keys`, in one `updateMany` sent by `updater`.
+    function _pushQuotes(PropAMM amm, address updater, uint256[] memory keys, uint256 delta, uint256 mid) internal {
+        (uint256 header, uint256[] memory one) = _quote(delta, mid);
+        uint256[] memory headers = new uint256[](keys.length);
+        uint256[] memory ext = new uint256[](one.length * keys.length);
+        for (uint256 i = 0; i < keys.length; i++) {
+            headers[i] = header;
+            if (one.length != 0) ext[i] = one[0];
+        }
+        vm.prank(updater);
+        amm.updateMany(keys, headers, uint64(vm.getBlockTimestamp()), ext, "");
+    }
+
+    /// The next block, twelve seconds on: every quote stored so far is stale.
+    function _nextBlock() internal {
+        vm.roll(vm.getBlockNumber() + 1);
+        vm.warp(vm.getBlockTimestamp() + 12);
+    }
+
+    function _pair(address tokenX, address tokenY, address vault_) internal pure returns (PropAMM.PairConfig memory) {
+        return PropAMM.PairConfig({token0: tokenX, token1: tokenY, vault: vault_});
+    }
+
+    /// A list of one updater, for `initialize`.
+    function _only(address updater_) internal pure returns (address[] memory updaters) {
+        updaters = new address[](1);
+        updaters[0] = updater_;
+    }
+}

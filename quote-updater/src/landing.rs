@@ -1,4 +1,4 @@
-//! Did the update land? The per-block `getState` read-back both send paths verify with,
+//! Did the update land? The per-block `latestQuote` read-back both send paths verify with,
 //! the miss counter the `PusherLandingUnverified` alert reads, and the signer-runway check
 //! priced off the same block. The constants the alert rules mirror live at the crate root
 //! (`NOT_LANDING_BLOCKS`, `RUNWAY_CHECK_BLOCKS`) and in `update.rs` (`MAX_PRICE_AGE`,
@@ -20,24 +20,29 @@ use crate::{
     rpc::{bounded, call_view, decode_return_data},
 };
 
-const GET_STATE_SIG: &str = "getState(uint256,uint32,uint32)";
+const LATEST_QUOTE_SIG: &str = "latestQuote(uint256)";
 
-/// `getState(lane, 0, u32::MAX)` calldata — a lane read over the whole timestamp window.
-///
-/// The window is deliberately maximal wherever this is used: a window that excludes the
-/// stored timestamp makes the registry revert `StaleUpdate` (`PrioUpdateRegistry.sol:99`),
-/// and through `eth_call` a revert is indistinguishable from an RPC failure. Over the full
-/// window a never-written lane reads as timestamp 0 instead, which is a miss the caller can
-/// tell apart from an error.
-pub(crate) fn get_state_calldata(lane: U256) -> Result<Vec<u8>> {
-    Ok(encode_calldata(
-        GET_STATE_SIG,
-        &[
-            Value::Uint(lane),
-            Value::Uint(U256::zero()),
-            Value::Uint(u32::MAX.into()),
-        ],
-    )?)
+/// `latestQuote(lane)` calldata: the pair's last stored header and `ext`, whatever block they
+/// are for. It never reverts on a stale or unwritten quote (an unwritten one is a zero
+/// header), so a failed call is the RPC's, not a miss.
+pub(crate) fn latest_quote_calldata(lane: U256) -> Result<Vec<u8>> {
+    Ok(encode_calldata(LATEST_QUOTE_SIG, &[Value::Uint(lane)])?)
+}
+
+/// A `latestQuote` return: the header and its `ext` words, or `None` if it is not one.
+pub(crate) fn decode_latest_quote(ret: &[u8]) -> Option<(U256, Vec<U256>)> {
+    let values = decode_return_data("r(uint256,uint256[])", ret).ok()?;
+    let [Value::Uint(header), Value::Array(ext)] = values.as_slice() else {
+        return None;
+    };
+    let ext = ext
+        .iter()
+        .map(|word| match word {
+            Value::Uint(v) => Some(*v),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((*header, ext))
 }
 
 /// Whether a pair's update for one target block reached the chain.
@@ -47,73 +52,70 @@ pub(crate) enum Landing {
     /// so nothing was expected to land and the block says nothing about the pair's health.
     NotQuoted,
     Landed,
-    /// A transaction was quoted for the block and the lane does not hold it.
+    /// A transaction was quoted for the block and the pair's quote is not for it.
     Missed,
-    /// The lane holds an update stamped for the block, its price is none of the ones this
-    /// process signed for it, and this pair's key landed nothing in the block: another key
-    /// wrote the lane. The registry authorizes an updater for every lane of its target, so
-    /// any other pair's key can.
+    /// The pair holds a quote for the block that is not this process's: a price it did not
+    /// sign while this pair's key landed nothing in the block, or a shape it never signs.
+    /// Another key wrote it: the instance lets every updater quote every pair, so any other
+    /// pair's key can.
     Foreign,
     /// The read-back itself failed, so inclusion is unknown. Never counted as landed: an
     /// unverifiable state must not render as a healthy one.
     Unknown,
 }
 
-/// Reads a lane back at `block` the way the target would, and reports whether this pair's
-/// update for that block is what it holds.
+/// Reads the pair's quote back at `block` (`latestQuote` on the target), and reports whether
+/// this pair's update for that block is what it holds.
 ///
 /// Without this the builder path has no landed-verification at all. `sign_update_tx`
 /// overrides the gas limit, so nothing estimates gas and nothing touches the balance:
 /// signing succeeds, the builders ack, and the per-block line prints normally while the
 /// transaction can never be included. A key that has run dry, a builder dropping the
-/// quote, wrong `asset_pairs` semantics and a missed slot that makes `ts` wrong all
-/// render identically to success until something reads the lane.
+/// quote, wrong `asset_pairs` semantics and a missed slot that makes `maxTs` wrong all
+/// render identically to success until something reads the quote.
 ///
-/// `signed` is every `(slot 0, mid)` this pair signed for the block. Slot 0 holds `delta`,
-/// with the retail delta packed above it when the pair has one. The timestamp alone cannot
-/// say whose update the lane holds: the registry takes a write only in the block whose
-/// timestamp it carries, so every write to a lane in one block is stamped alike, and
-/// another key's write used to be booked here as this pair's update landing.
+/// `signed` is every `(delta, mid, retail delta)` this pair signed for the block. The block
+/// alone cannot say whose update the pair holds: the instance takes a quote only in the block
+/// its header names, so every write to a pair in one block is stamped alike, and the price is
+/// what tells this pair's write from another key's.
 ///
 /// A price that is none of those is not yet another key's. This process is not the only
 /// thing that signs with this pair's key: the loop that ran before a restart or a reload
 /// did, moments ago and for this same block, and so does a second updater left running.
 /// `signer` settles it: the key, and the nonce every update this loop signed for the block
 /// carried. If the key's nonce at the block is past that one, a transaction of the key's
-/// is in the chain by this block, and the lane's update is the pair's own
-/// ([`attribution`]).
+/// is in the chain by this block, and the pair's quote is counted as its own
+/// ([`attribution`]). That is a reading, not a proof: another key writing a price this pair
+/// signed, or a reverted transaction of this key's that spent the nonce, reads as a landing
+/// too. Only a successful receipt for a transaction this pair signed settles a block.
 ///
 /// One `eth_call` per pair per block, next to the process-wide head watcher's polls (~48
 /// per block at the default cadence, or a slow liveness check under a subscription), and a
 /// nonce read on the rare block whose price this process did not sign.
-// Eight: the seven things a read-back is of, and the signer that settles whose it is.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_landed(
     client: &EthClient,
     metrics: &metrics::PairMetrics,
     opts: &SendOpts,
     lane: U256,
-    ts: u32,
     block: u64,
-    signed: &HashSet<(U256, U256)>,
+    signed: &HashSet<crate::update::Published>,
     signer: (Address, u64),
 ) -> Landing {
-    let Ok(calldata) = get_state_calldata(lane) else {
+    let Ok(calldata) = latest_quote_calldata(lane) else {
         return Landing::Unknown;
     };
-    // Pinned to the target block, and read as the target: `getState` is scoped to
-    // msg.sender, and at `latest` a later block's update would answer for this one. Wrapped
-    // in `timed` under `RpcCall::EthCall`: this is the read whose failure produces
-    // `Landing::Unknown`, the outcome `PusherLandingUnverified` pages on, so its error rate
-    // is where an operator paged by it looks first.
+    // Pinned to the target block: at `latest` a later block's update would answer for this
+    // one. Wrapped in `timed` under `RpcCall::EthCall`: this is the read whose failure
+    // produces `Landing::Unknown`, the outcome `PusherLandingUnverified` pages on, so its
+    // error rate is where an operator paged by it looks first.
     let call = metrics::timed(
         metrics,
         RpcCall::EthCall,
         call_view(
             client,
-            opts.registry,
+            opts.target,
             calldata,
-            Some(opts.target),
+            None,
             Some(BlockIdentifier::Number(block)),
         ),
     )
@@ -121,14 +123,14 @@ pub(crate) async fn verify_landed(
     let Ok(ret) = call else {
         return Landing::Unknown;
     };
-    let landing = match decode_return_data("r(uint32,uint256[])", &ret).as_deref() {
-        Ok([Value::Uint(stored), Value::Array(slots)]) => {
-            landing_of(*stored == U256::from(ts), slots, signed)
-        }
-        _ => Landing::Unknown,
+    let Some((header, ext)) = decode_latest_quote(&ret) else {
+        return Landing::Unknown;
     };
-    if landing != Landing::Foreign {
-        return landing;
+    match held_at(block, header, &ext, signed) {
+        Held::Missed => return Landing::Missed,
+        Held::Signed => return Landing::Landed,
+        Held::Unsignable => return Landing::Foreign,
+        Held::Unsigned => {}
     }
     // At the block, like the lane: a nonce read at `latest` or `pending` could come from a
     // node that has not seen the block yet, and would say the key landed nothing.
@@ -146,10 +148,11 @@ pub(crate) async fn verify_landed(
 /// stamped for (`None` when that could not be read) and the nonce this process signed the
 /// block's updates with.
 ///
-/// Past it, the key landed a transaction by this block, so the update in the lane is the
-/// key's own: counted as a landing, which it is. Not past it, the key landed nothing, and
-/// something else wrote the lane. One case this cannot tell apart: this key's update and
-/// another key's both landing in the one block, the other's last. That reads as a landing.
+/// Past it, the key landed a transaction by this block, and the price is counted as the
+/// key's own landing. That is a reading, not a proof: the transaction may have reverted, or
+/// been another of the key's, and another key's update may have landed after this key's in
+/// the same block; each reads as a landing. Not past it, the key landed nothing, and
+/// something else wrote the lane.
 fn attribution(nonce_at_block: Option<u64>, signed_with: u64) -> Landing {
     match nonce_at_block {
         Some(nonce) if nonce > signed_with => Landing::Landed,
@@ -174,33 +177,37 @@ pub(crate) fn unquoted(landing: Landing) -> Landing {
     }
 }
 
-/// What a lane read back at the target block says: `stamped` is whether it carries the
-/// block's timestamp, `slots` what it holds.
-///
-/// A pair re-signs whenever its price moves, so the builder may have included any of the
-/// versions quoted during the block, and every one of them is a correct landing. A price
-/// that is none of them, under this block's stamp, is not this pair's: only the first two
-/// slots are compared, since the third, when there is one, is a signing instant that a
-/// pair does not keep per version.
-/// What `signed` keeps for one signed update: its first two slots, as the lane will hold them.
-pub(crate) fn signed_as(
-    retail_delta: Option<crate::retail::RetailDelta>,
-    priced: crate::update::Priced,
-) -> eyre::Result<(U256, U256)> {
-    let slots = crate::update::update_slots(retail_delta, priced, None)?;
-    Ok((slots[0], slots[1]))
+/// What the pair's quote read back at `block` holds, before the key's nonce is asked.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// A header for another block (an unwritten one is block zero): the ordinary block with
+    /// no swap.
+    Missed,
+    /// A price this pair signed for the block. A pair re-signs whenever its price moves, so
+    /// the builder may have included any of the versions quoted during the block, and every
+    /// one of them is a correct landing.
+    Signed,
+    /// A price for the block this pair did not sign, in a shape it signs: the key's nonce
+    /// says whose it is ([`attribution`]).
+    Unsigned,
+    /// A quote for the block in a shape this updater never signs: another writer's, whatever
+    /// the key's nonce says.
+    Unsignable,
 }
 
-fn landing_of(stamped: bool, slots: &[Value], signed: &HashSet<(U256, U256)>) -> Landing {
-    if !stamped {
-        return Landing::Missed;
+fn held_at(
+    block: u64,
+    header: U256,
+    ext: &[U256],
+    signed: &HashSet<crate::update::Published>,
+) -> Held {
+    if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
+        return Held::Missed;
     }
-    match slots {
-        [Value::Uint(delta), Value::Uint(mid), ..] if signed.contains(&(*delta, *mid)) => {
-            Landing::Landed
-        }
-        // Fewer than two slots included: this pair never writes that either.
-        _ => Landing::Foreign,
+    match crate::update::decode_quote(header, ext) {
+        Some((_, published)) if signed.contains(&published) => Held::Signed,
+        Some(_) => Held::Unsigned,
+        None => Held::Unsignable,
     }
 }
 
@@ -253,8 +260,8 @@ impl LandingTracker {
                 self.misses.is_multiple_of(NOT_LANDING_BLOCKS).then(|| {
                     self.warned = true;
                     format!(
-                        "could not read this lane back for {} consecutive blocks; the RPC is \
-                         not answering getState, so whether updates land is unknown",
+                        "could not read this pair's quote back for {} consecutive blocks; the \
+                         RPC is not answering latestQuote, so whether updates land is unknown",
                         self.misses
                     )
                 })
@@ -285,12 +292,11 @@ impl LandingTracker {
 /// failing — so `PusherSignerNearlyDry` went on answering a question nobody had asked since.
 /// A frozen gauge and a healthy one are indistinguishable to a threshold rule, which is the
 /// same trap `Metrics::for_pair`'s eagerly-registered zeros sit in; `NaN` is the same answer,
-/// for the same reason. `PusherSignerNearlyDry` is a `predict_linear` over
-/// `signer_balance_wei`, and one NaN sample anywhere in its window makes the whole range
-/// return nothing, so the page falls silent and `PusherSignerRunwayUnknown` fires instead —
-/// see `deploy/alerts/quote-updater.rules.yml`. Note the silence now outlasts the
-/// outage: the NaN suppresses until it ages out of the window, not just while the read is
-/// failing, which is the cost of asking a regression rather than a threshold.
+/// for the same reason. `PusherSignerNearlyDry` divides `signer_balance_wei` by a burn
+/// rebuilt from the lane's update count, and NaN divided by anything is NaN, never below a
+/// week, so the page falls silent and `PusherSignerRunwayUnknown` fires instead — see
+/// `deploy/alerts/quote-updater.rules.yml`. The silence lasts exactly as long as the reads
+/// keep failing: the rule reads the current balance, so the first good one puts it back.
 ///
 /// That trade is deliberate: losing the page while the balance is unreadable is the point.
 /// `runway_row`'s own warning for this case says it out loud — "this is not a claim that
@@ -363,76 +369,208 @@ mod tests {
     /// anything else under the block's stamp is someone else's write.
     #[test]
     fn a_price_this_pair_never_signed_is_a_foreign_write_not_a_landing() {
-        let quote = |delta: u64, mid: u64| (U256::from(delta), U256::from(mid));
-        let slots = |values: &[u64]| -> Vec<Value> {
-            values.iter().map(|v| Value::Uint(U256::from(*v))).collect()
+        const BLOCK: u64 = 1_000;
+        let quote = |delta: u64, mid: u64| (U256::from(delta), U256::from(mid), None);
+        let stored = |block: u64, delta: u64, mid: u64| {
+            crate::update::encode_quote(block, U256::from(delta), U256::from(mid), None).unwrap()
+        };
+        let held = |q: crate::update::EncodedQuote, signed: &HashSet<update::Published>| {
+            held_at(BLOCK, q.header, &q.ext, signed)
         };
         // Two versions signed during the block: the price moved once.
-        let signed: HashSet<(U256, U256)> = [quote(5, 4_000), quote(5, 4_001)].into();
+        let signed: HashSet<update::Published> = [quote(5, 4_000), quote(5, 4_001)].into();
 
+        assert_eq!(held(stored(BLOCK, 5, 4_000), &signed), Held::Signed);
+        assert_eq!(held(stored(BLOCK, 5, 4_001), &signed), Held::Signed);
+        // A wide mid is read from `ext`.
+        let wide = U256::from(u128::MAX) + 1;
+        let wide_signed: HashSet<update::Published> = [(U256::from(5), wide, None)].into();
+        let q = crate::update::encode_quote(BLOCK, U256::from(5), wide, None).unwrap();
+        assert_eq!(held_at(BLOCK, q.header, &q.ext, &wide_signed), Held::Signed);
+        // So is a retail delta, and it is part of the price: the same `delta` and `mid` with
+        // another retail delta, or none, is not what this pair signed.
+        let retail = |r: u64| {
+            crate::update::encode_quote(
+                BLOCK,
+                U256::from(5),
+                U256::from(4_000),
+                Some(U256::from(r)),
+            )
+            .unwrap()
+        };
+        let retail_signed: HashSet<update::Published> =
+            [(U256::from(5), U256::from(4_000), Some(U256::from(2)))].into();
+        assert_eq!(held(retail(2), &retail_signed), Held::Signed);
+        assert_eq!(held(retail(3), &retail_signed), Held::Unsigned);
         assert_eq!(
-            landing_of(true, &slots(&[5, 4_000]), &signed),
-            Landing::Landed
+            held(stored(BLOCK, 5, 4_000), &retail_signed),
+            Held::Unsigned
         );
+        assert_eq!(held(retail(2), &signed), Held::Unsigned);
+
+        // Another price for this block: the mid, the spread, or both.
+        assert_eq!(held(stored(BLOCK, 5, 400_000), &signed), Held::Unsigned);
+        assert_eq!(held(stored(BLOCK, 0, 4_000), &signed), Held::Unsigned);
+        // A quote for the block in a shape this pair never signs: a stray `ext` word.
+        let q = stored(BLOCK, 5, 4_000);
         assert_eq!(
-            landing_of(true, &slots(&[5, 4_001]), &signed),
-            Landing::Landed
-        );
-        // With the optional third slot, which is not part of the comparison.
-        assert_eq!(
-            landing_of(true, &slots(&[5, 4_001, 1_700_000_000]), &signed),
-            Landing::Landed
+            held_at(BLOCK, q.header, &[U256::one()], &signed),
+            Held::Unsignable
         );
 
-        // Another key's price under this block's stamp: the mid, the spread, or both.
-        assert_eq!(
-            landing_of(true, &slots(&[5, 400_000]), &signed),
-            Landing::Foreign
-        );
-        assert_eq!(
-            landing_of(true, &slots(&[0, 4_000]), &signed),
-            Landing::Foreign
-        );
-        // A lane this pair would never have written at all.
-        assert_eq!(landing_of(true, &slots(&[5]), &signed), Landing::Foreign);
-        assert_eq!(landing_of(true, &[], &signed), Landing::Foreign);
-
-        // An older stamp is the ordinary block with no swap, whatever the lane holds.
-        assert_eq!(
-            landing_of(false, &slots(&[5, 400_000]), &signed),
-            Landing::Missed
-        );
-        assert_eq!(
-            landing_of(false, &slots(&[5, 4_000]), &signed),
-            Landing::Missed
-        );
+        // A quote for another block is the ordinary block with no swap, whatever it holds,
+        // and so is a pair never quoted at all.
+        assert_eq!(held(stored(BLOCK - 1, 5, 400_000), &signed), Held::Missed);
+        assert_eq!(held(stored(BLOCK - 1, 5, 4_000), &signed), Held::Missed);
+        assert_eq!(held_at(BLOCK, U256::zero(), &[], &signed), Held::Missed);
     }
 
-    /// With a retail delta the lane holds `delta` with it packed above, so that is what
-    /// `signed` keeps for the update to read as landed.
+    /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own
+    /// quote for the block is a landing, an unwritten one a miss, another price for the
+    /// block with the key's nonce unmoved a foreign write, and no answer an unknown.
+    #[tokio::test]
+    async fn the_target_s_latest_quote_settles_the_block() {
+        let rpc = crate::rpc_mock::MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let metrics = crate::metrics::Metrics::new().unwrap().for_pair("TEST");
+        let opts = SendOpts {
+            target: Address::from_slice(&[0x77; 20]),
+            chain_id: 1,
+            no_pin: false,
+            mine: false,
+            once: true,
+            requote_ms: 50,
+            disable_cross_region: false,
+            price_decimals: 18,
+            recorder: None,
+            quote_id: false,
+        };
+        let (delta, mid) = (U256::from(5), U256::exp10(18));
+        let signed: HashSet<update::Published> = [(delta, mid, None)].into();
+        // The mock's nonce is zero: this key landed nothing, so another price is not its own.
+        let signer = (Address::from_slice(&[0x55; 20]), 0);
+        let read = || {
+            verify_landed(
+                &client,
+                &metrics,
+                &opts,
+                U256::from(7),
+                101,
+                &signed,
+                signer,
+            )
+        };
+
+        let own = update::encode_quote(101, delta, mid, None).unwrap();
+        rpc.set_latest_quote(own.header, own.ext);
+        assert_eq!(read().await, Landing::Landed);
+
+        rpc.set_latest_quote(U256::zero(), Vec::new());
+        assert_eq!(read().await, Landing::Missed);
+
+        let older = update::encode_quote(100, delta, mid, None).unwrap();
+        rpc.set_latest_quote(older.header, older.ext);
+        assert_eq!(read().await, Landing::Missed);
+
+        let other = update::encode_quote(101, delta, U256::exp10(19), None).unwrap();
+        rpc.set_latest_quote(other.header, other.ext.clone());
+        assert_eq!(read().await, Landing::Foreign);
+
+        // Read at the block itself, never at `latest`, where a later block's update answers.
+        assert!(
+            rpc.latest_quote_blocks()
+                .iter()
+                .all(|block| *block == serde_json::json!("0x65")),
+            "{:?}",
+            rpc.latest_quote_blocks()
+        );
+
+        // The key landed a transaction by the block: a price in a shape it signs is credited
+        // to it, but one in a shape this updater never signs is another writer's whatever
+        // the nonce says.
+        rpc.set_nonce(1);
+        assert_eq!(read().await, Landing::Landed);
+        let unsignable = U256::from(3) << 200 ^ other.header;
+        assert_eq!(update::decode_quote(unsignable, &other.ext), None);
+        rpc.set_latest_quote(unsignable, other.ext.clone());
+        assert_eq!(read().await, Landing::Foreign);
+        // The same for the one such shape PropAMM stores: the wide flag on a mid that fits
+        // inline.
+        let narrow_wide = (U256::from(101) << 208)
+            | (U256::from(1) << 200)
+            | (U256::from(1) << 192)
+            | (delta << 128);
+        rpc.set_latest_quote(narrow_wide, vec![U256::exp10(19)]);
+        assert_eq!(read().await, Landing::Foreign);
+        rpc.set_nonce(0);
+        // The key's nonce is read at the block too, never at `latest` or `pending`.
+        assert!(!rpc.nonce_blocks().is_empty());
+        assert!(
+            rpc.nonce_blocks()
+                .iter()
+                .all(|block| *block == serde_json::json!("0x65")),
+            "{:?}",
+            rpc.nonce_blocks()
+        );
+
+        rpc.set_failing("eth_call", true);
+        assert_eq!(read().await, Landing::Unknown);
+    }
+
+    /// `latestQuote(uint256)`'s selector, as `cast sig 'latestQuote(uint256)'` prints it, and
+    /// the lane as its one argument.
+    #[test]
+    fn the_read_back_calls_latest_quote_with_the_lane() {
+        let calldata = latest_quote_calldata(U256::from(7)).unwrap();
+        assert_eq!(hex::encode(&calldata[..4]), "0b7e0b05");
+        assert_eq!(calldata[4..], U256::from(7).to_big_endian());
+    }
+
+    /// `latestQuote`'s return decodes to its header and `ext`, and anything else is no answer.
+    #[test]
+    fn a_latest_quote_return_decodes_to_its_header_and_ext() {
+        let word = |v: u64| {
+            let mut w = [0u8; 32];
+            w[24..].copy_from_slice(&v.to_be_bytes());
+            w
+        };
+        let ret: Vec<u8> = [word(7), word(0x40), word(1), word(9)].concat();
+        assert_eq!(
+            decode_latest_quote(&ret),
+            Some((U256::from(7), vec![U256::from(9)]))
+        );
+        let empty: Vec<u8> = [word(7), word(0x40), word(0)].concat();
+        assert_eq!(decode_latest_quote(&empty), Some((U256::from(7), vec![])));
+        assert_eq!(decode_latest_quote(&[]), None);
+        assert_eq!(decode_latest_quote(&word(7)), None);
+    }
+
+    /// What the send path signs for a pair with a retail delta is what `signed` keeps, so its
+    /// quote reads back as this pair's own, retail delta included.
     #[test]
     fn an_update_with_a_retail_delta_reads_as_landed() {
+        const BLOCK: u64 = 1_000;
         let retail = Some(crate::retail::RetailDelta::parse("0.0002").unwrap());
         let mid = U256::from(4_000u64) * U256::exp10(18);
-        let priced = crate::update::Priced {
+        let priced = update::Priced {
             delta: U256::from(500_000_000_000_000u64),
             mid,
             feed_mid: mid,
         };
-        let lane: Vec<Value> = crate::update::update_slots(retail, priced, None)
-            .unwrap()
-            .into_iter()
-            .map(Value::Uint)
-            .collect();
+        let published = update::published(retail, priced).unwrap();
+        let (delta, mid, retail_delta) = published;
+        assert!(retail_delta.is_some());
+        let stored = update::encode_quote(BLOCK, delta, mid, retail_delta).unwrap();
 
-        let signed: HashSet<(U256, U256)> = [signed_as(retail, priced).unwrap()].into();
-        assert_eq!(landing_of(true, &lane, &signed), Landing::Landed);
-
-        let plain: HashSet<(U256, U256)> = [(priced.delta, priced.mid)].into();
+        let signed: HashSet<update::Published> = [published].into();
         assert_eq!(
-            landing_of(true, &lane, &plain),
-            Landing::Foreign,
-            "the bare delta is not what the lane holds"
+            held_at(BLOCK, stored.header, &stored.ext, &signed),
+            Held::Signed
+        );
+        let plain: HashSet<update::Published> = [(delta, mid, None)].into();
+        assert_eq!(
+            held_at(BLOCK, stored.header, &stored.ext, &plain),
+            Held::Unsigned
         );
     }
 
@@ -608,12 +746,12 @@ mod tests {
         );
         // Stated as the rule sees it, not just as IEEE — though what the rule does changed,
         // so this is no longer a comparison against `preflight::LOW_RUNWAY` and should not be
-        // put back as one. PusherSignerNearlyDry is a `predict_linear` over
-        // `signer_balance_wei`, and a regression does not compare, it fits. The property it
-        // depends on is that an unread balance is not a number at all: one NaN poisons the
-        // whole range and the rule returns nothing, where a future `0.0` here would be fitted
-        // as the key hitting empty — paging hardest at the exact moment nothing has managed
-        // to look at it.
+        // put back as one. PusherSignerNearlyDry divides `signer_balance_wei` by the lane's
+        // burn and asks whether that is under a week. The property it depends on is that an
+        // unread balance is not a number at all: NaN over any burn is NaN and never pages,
+        // where a future `0.0` here would read as a key with no time left at all — paging,
+        // twice over with PusherSignerDry, at the exact moment nothing has managed to look at
+        // it.
         assert!(
             !unread.balance_wei.is_finite(),
             "a balance nothing could read must not be fittable as a real reading"
@@ -655,30 +793,51 @@ mod tests {
         assert_eq!(RUNWAY_CHECK_BLOCKS, 50);
         assert_eq!(BLOCK_TIME_SECS, 12);
 
-        // PusherSignerNearlyDry hangs off the same cadence, for a sharper reason. It is a
-        // `predict_linear` over a 2h window of `signer_balance_wei`, and that gauge is only
-        // rewritten once per runway check — so the cadence decides how many points the
-        // regression actually has. Twelve today. `predict_linear` over a range holding fewer
-        // than two returns no sample at all, so raising RUNWAY_CHECK_BLOCKS would not make
-        // the page more tolerant, it would switch the page off: at 500 blocks the cadence is
-        // 100 minutes and a 2h window holds one reading. Silently, and on a page-severity
-        // rule about a key running out of money, which is why the arithmetic is done here
-        // rather than left to whoever next edits the constant.
-        const RUNWAY_WINDOW_SECS: u64 = 2 * 60 * 60;
-        assert_eq!(
-            RUNWAY_WINDOW_SECS / (RUNWAY_CHECK_BLOCKS * BLOCK_TIME_SECS),
-            12,
-            "the 2h predict_linear window no longer holds 12 balance readings"
+        // PusherSignerNearlyDry prices the lane's updates rather than its wei drain, so a
+        // base-fee spike cannot page it: updates/s × UPDATE_GAS_LIMIT × a fixed reference fee,
+        // against the balance. Both factors are literals in the rule, so both are pinned.
+        // The reference is the one number here an operator may want to move — raise it if
+        // ordinary mainnet fees settle higher, since a reference below what the key really
+        // pays is a page that arrives with less than a week left — and it lives here, beside
+        // the rule it mirrors, the way RUNWAY_WINDOW_SECS did, because nothing else reads it.
+        const REFERENCE_BASE_FEE_WEI: u64 = 1_000_000_000;
+        assert_eq!(UPDATE_GAS_LIMIT, 120_000);
+        assert_eq!(REFERENCE_BASE_FEE_WEI, 1_000_000_000);
+        // The label values are built from the enums that write them, not typed: a fixture
+        // in the promtool tests invents its own labels, so a renamed `result` would pass
+        // every one of those and leave the page dead in production. Through `for:` so the
+        // window, the horizon and the `for` are all in the one match.
+        use crate::metrics::NodePush;
+        let landed = LandingResult::Landed.as_str();
+        let spent = [NodePush::Landed, NodePush::Reverted, NodePush::Mismatch]
+            .map(NodePush::as_str)
+            .join("|");
+        let expr = format!(
+            "        expr: >-
+          quote_updater_signer_balance_wei
+            / (
+                (
+                    sum without (result) (rate(quote_updater_landings_total{{result=\"{landed}\"}}[2h]))
+                  + sum without (result) (rate(quote_updater_node_pushes_total{{result=~\"{spent}\"}}[2h]))
+                )
+                * {UPDATE_GAS_LIMIT} * 1e{exp}
+              )
+            < 7 * 24 * 3600
+        for: 30m
+",
+            exp = REFERENCE_BASE_FEE_WEI.ilog10(),
         );
-        // The window, the horizon and the `for` in one match, through the end of the line.
-        // The `for` is here because it is the part that looks like a debounce and is not:
-        // the balance moves every 10 minutes, so anything under that holds back nothing, and
-        // 30m is what spans three fresh readings.
         assert!(
-            rules.contains(
-                "expr: predict_linear(quote_updater_signer_balance_wei[2h], 7 * 24 * 3600) < 0\n        for: 30m\n"
-            ),
-            "PusherSignerNearlyDry's window, horizon or `for` drifted"
+            rules.contains(&expr),
+            "PusherSignerNearlyDry's counters, gas, reference fee, window, horizon or `for` \
+             drifted; expected:\n{expr}"
+        );
+        // `failed` is the one push outcome left out: it never got a receipt, so nothing says
+        // it paid. If a variant is added, decide which side it is on here.
+        assert_eq!(
+            NodePush::ALL.len(),
+            4,
+            "a new push outcome: does it spend gas?"
         );
         // Matched through the end of the line, so `>= 30` cannot satisfy a check for
         // `>= 3` the way the three prefix matches above would.

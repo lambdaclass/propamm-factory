@@ -1,7 +1,7 @@
-//! Mints the id a signed quote carries in its third slot: the signing instant in UNIX
+//! Mints the id a signed quote carries in its `meta`: the signing instant in UNIX
 //! nanoseconds. An update found on chain then says by itself when its price was computed,
 //! with no local series to join against. Only used when the `quote_id` setting is on; the
-//! contract reads the first two slots and ignores this one. The timing is public: anyone
+//! contract neither reads nor stores `meta`. The timing is public: anyone
 //! reading the calldata sees it.
 
 use std::{

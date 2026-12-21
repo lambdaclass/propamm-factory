@@ -9,18 +9,15 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {
     PropAMM,
     EmptyVault,
-    InsufficientOracleData,
     InsufficientVaultBalance,
-    InvalidMid,
-    SpreadTooWide,
+    StaleQuote,
     UnsupportedPair,
     ZeroAmountOut
 } from "../src/PropAMM.sol";
-import {IPrioUpdateRegistry} from "../src/interfaces/IPrioUpdateRegistry.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
 /// Exercises `IPropAMMFillable`, the extension `PropAMMRouter.swapSplitV1` prices a venue through
 /// in one call instead of its blind two-point probe. What the router relies on is narrower than
@@ -32,28 +29,28 @@ import {MockToken} from "./mocks/MockToken.sol";
 /// both orientations of `mid`:
 ///     GUSD (0x05, 2) < WBTC (0x22, 8) < NEAR (0x85, 24) < USDC (0xA0, 6) < WETH (0xC0, 18)
 ///     < USDT (0xdA, 6)
-contract PropAMMFillableTest is Test {
+contract PropAMMFillableTest is Quotes {
     address constant GUSD = 0x056Fd409E1d7A124BD7017459dFEa2F387b6d5Cd;
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant NEAR = 0x85F17Cf997934a597031b2E18a9aB6ebD4B9f6a4;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
 
     uint256 constant SPREAD_SCALE = 1e18;
 
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
     address trader = makeAddr("trader");
+    address updater = makeAddr("updater");
 
     PropAMM propAmm;
     /// The listed pairs, one fuzz seed each. Every pair fills from `vault`.
     address[2][] pairs;
+    /// Their keys, for `_setPrice` to quote them all at once.
+    uint256[] keys;
 
     function setUp() public {
-        vm.etch(ORACLE, address(new MockPUR()).code);
-
         _deployToken(GUSD, 2);
         _deployToken(WBTC, 8);
         _deployToken(NEAR, 24);
@@ -70,13 +67,13 @@ contract PropAMMFillableTest is Test {
 
         PropAMM.PairConfig[] memory configs = new PropAMM.PairConfig[](pairs.length);
         for (uint256 i = 0; i < pairs.length; i++) {
-            configs[i] = PropAMM.PairConfig({token0: pairs[i][0], token1: pairs[i][1], vault: vault});
+            configs[i] = _pair(pairs[i][0], pairs[i][1], vault);
+            keys.push(_keyOf(pairs[i][0], pairs[i][1]));
         }
         propAmm = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()),
-                    abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, configs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), configs))
                 )
             )
         );
@@ -462,37 +459,14 @@ contract PropAMMFillableTest is Test {
         propAmm.quoteFillable(WBTC, USDT, 1e8);
     }
 
-    /// Outside the block its price was stamped for, the registry reverts and so does the quote.
+    /// Outside the block its quote names, the quote reverts.
     function test_quoteFillable_revertsWithoutAFreshPrice() public {
-        _fundVault(USDT, 1_600_000e6, type(uint256).max);
-        vm.mockCallRevert(
-            ORACLE,
-            abi.encodeWithSelector(IPrioUpdateRegistry.getState.selector),
-            abi.encodeWithSelector(MockPUR.StaleUpdate.selector)
-        );
-
-        vm.expectRevert(MockPUR.StaleUpdate.selector);
-        propAmm.quoteFillable(WETH, USDT, 1e18);
-    }
-
-    function test_quoteFillable_revertsWhenTheOracleIsShortOfSlots() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6, type(uint256).max);
-        MockPUR(ORACLE).setSlotCount(1);
+        uint256 quotedBlock = vm.getBlockNumber();
+        _nextBlock();
 
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                InsufficientOracleData.selector, uint256(keccak256(abi.encodePacked(WETH, USDT))), uint256(1)
-            )
-        );
-        propAmm.quoteFillable(WETH, USDT, 1e18);
-    }
-
-    function test_quoteFillable_revertsOnZeroMid() public {
-        _setPrice(0, 5e14);
-        _fundVault(USDT, 1_600_000e6, type(uint256).max);
-
-        vm.expectRevert(abi.encodeWithSelector(InvalidMid.selector, uint256(keccak256(abi.encodePacked(WETH, USDT)))));
+        vm.expectRevert(abi.encodeWithSelector(StaleQuote.selector, _keyOf(WETH, USDT), quotedBlock));
         propAmm.quoteFillable(WETH, USDT, 1e18);
     }
 
@@ -501,33 +475,6 @@ contract PropAMMFillableTest is Test {
 
         vm.expectRevert(abi.encodeWithSelector(EmptyVault.selector, USDT));
         propAmm.quoteFillable(WETH, USDT, 1e18);
-    }
-
-    /// A delta of one would take the whole fill as spread; there is no price to size a fill at.
-    function test_quoteFillable_revertsWhenDeltaReachesOne() public {
-        _setPrice(1600e18, SPREAD_SCALE);
-        _fundVault(USDT, 1_600_000e6, type(uint256).max);
-
-        vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, SPREAD_SCALE));
-        propAmm.quoteFillable(WETH, USDT, 1e18);
-    }
-
-    /// Any `delta` from one up is refused for the same reason on both quote paths, the largest
-    /// word included: there `quote` used to overflow adding the impact to it, and panicked.
-    function test_quoteFillable_andQuoteRefuseAnOutOfRangeDeltaAlike() public {
-        _fundVault(USDT, 1_600_000e6, type(uint256).max);
-
-        uint256[3] memory deltas = [SPREAD_SCALE, 2 * SPREAD_SCALE, type(uint256).max];
-        for (uint256 i = 0; i < deltas.length; i++) {
-            _setPrice(1600e18, deltas[i]);
-            // `delta` is the slot's low 64 bits, and the revert names it.
-            uint256 delta = deltas[i] & type(uint64).max;
-
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
-            propAmm.quoteFillable(WETH, USDT, 1e18);
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
-            propAmm.quote(WETH, USDT, 1e18);
-        }
     }
 
     //------------------------------
@@ -539,8 +486,9 @@ contract PropAMMFillableTest is Test {
         MockToken(where).setDecimals(decimals);
     }
 
+    /// The same quote for every listed pair, in this block.
     function _setPrice(uint256 mid, uint256 delta) internal {
-        MockPUR(ORACLE).setState(delta, mid);
+        _pushQuotes(propAmm, updater, keys, delta, mid);
     }
 
     function _fundVault(address token, uint256 balance, uint256 allowance) internal {

@@ -1,6 +1,6 @@
 ## Builder mode (default)
 
-Instead of submitting `updateState` transactions to an RPC node, the updater can act as a
+Instead of submitting `update` transactions to an RPC node, the updater can act as a
 maker to one or more block builders: it signs each block's update locally and streams it
 to every configured builder as a Protocol Buffers quote update over its own authenticated
 WebSocket. [Titan defined this quote-update protocol](https://docs.titanbuilder.xyz/propamms/makers)
@@ -10,11 +10,11 @@ block it builds; an update no taker trades against never lands on-chain, and quo
 through this endpoint pay no priority fees. Access is gated per builder: each one's
 `Authorization` API key comes from its own onboarding — a business step, not a code one.
 The RPC node is still used for reads (the latest block, for the base fee and timestamp the
-update is stamped with, and the updater's nonce). An update is stamped one block time after
-the latest block, and the registry accepts it only in a block carrying exactly that
-timestamp; when that slot passes with no block in it (a missed slot), the updater re-stamps
-and re-signs the same update for the following slot, so the builders are not left holding a
-quote no block can carry.
+update is stamped with, and the updater's nonce). An update names the block after the latest
+one, and PropAMM accepts it only in that block and only while its timestamp is at most the
+update's `maxTs`, one block time after the latest block's; when that slot passes with no block
+in it (a missed slot), the updater re-stamps and re-signs the same update for the following
+slot, so the builders are not left holding a quote no block can carry.
 
 How the updater learns of a new block is up to you. By default it polls the head over
 `--rpc-url` every `--requote-ms` (at least 250ms) and fetches each new block once, which works
@@ -45,14 +45,14 @@ chance of inclusion, never the chance of a double-send.
 
 **The builders you list are a trust boundary.** What a builder holds is a transaction it
 can include, not an instruction it has to follow. Every requote inside a slot is a complete
-signed `updateState` with the same nonce and the same slot timestamp, so each of them stays
-valid for that whole slot. The protocol asks a builder to keep only the latest and to drop
+signed `update` for the same block, with the same nonce and the same `maxTs`, so each of them
+stays valid for that whole slot. The protocol asks a builder to keep only the latest and to drop
 a quote the updater withdraws, and nothing enforces either: a withdraw is a request. A
 builder, or any region of one the stream reaches, can include any version it was sent during
 the slot, including an earlier price or one the updater has withdrawn since (a tripped
-breaker, a stale feed). What the registry does bound is the slot: it takes an update only in
-the block carrying its timestamp, so a quote never lands later than the slot it was signed
-for. List the builders you would trust with that choice and no others.
+breaker, a stale feed). What PropAMM does bound is the slot: it takes an update only in the
+block its header names and not past its `maxTs`, so a quote never lands later than the slot it
+was signed for. List the builders you would trust with that choice and no others.
 `disable_cross_region` keeps a quote in the region it was sent to; left off, a builder's
 other regions hold it too. Every entry, and every region it reaches, is one more party that
 can pick which of a slot's prices lands.
@@ -84,7 +84,7 @@ nothing connects is almost always a typo or a revoked key, and refusing loudly b
 silently quoting to no one. Each pair's startup table shows which builders connected and
 prints `quoting with N/M builders live`; if none did, the pair exits with `no builder
 connected (N configured); check the endpoints and API keys in the config file, or pass
---mode node to send updateState transactions to --rpc-url instead` (and its supervisor
+--mode node to send update transactions to --rpc-url instead` (and its supervisor
 retries on a backoff). Once running, nothing is fatal: a builder that drops is redialed
 every 2 seconds while the others keep quoting, and the per-block summary line shows each
 builder's ack (or `down: <reason>`) in its own column.
@@ -452,10 +452,10 @@ by a key the PropAMM does not list, or has already been used.
 signatures: called by anyone but a listed Facilitator, they answer at `delta`, for one storage
 read. `swapPull` is never retail flow, whoever calls it.
 
-The retail delta rides in the update the pair already sends, in its first slot, and adds no
-storage write. The PropAMM has to be one that prices retail flow: `--check` and startup ask
-the target, and fail the pair when it does not answer. An update without a retail delta prices
-retail at `delta`.
+The retail delta rides in the update the pair already sends, as one more `ext` word under the
+header's `0x04` flag, and costs one more storage write per update. The PropAMM has to be one
+that prices retail flow: `--check` and startup ask the target, and fail the pair when it does
+not answer. An update without a retail delta prices retail at `delta`.
 
 [Retail flow](retail-flow.md) explains the design: who checks what, and why.
 
@@ -580,8 +580,8 @@ single-band charge above.
 With two deltas we would send `[δ_ask, δ_bid, mid]`, three numbers, and the contract would
 need new code to pick δ_ask or δ_bid depending on trade direction. With the shift we send
 `[delta, mid']` where `delta = spread/2` and `mid' = mid − skew`: the same two numbers, in the
-same slots, the updater sends today, so the contract code that reads `slots[0]` as the spread
-and `slots[1]` as the mid and charges `mid ± delta` works unchanged. Stable pairs send
+same header fields every update carries, so the contract code that reads the header's
+`delta` as the spread and its `mid` as the mid and charges `mid ± delta` works unchanged. Stable pairs send
 `[delta, mid]` exactly as now (σ = 0 means skew = 0, so `mid' = mid`), volatile pairs send
 `[spread/2, mid − skew]`, and the contract cannot tell the difference and does not need to.
 
@@ -762,8 +762,7 @@ and for a pair that is not tripped answers that nothing was restarted.
 Some things need a restart, because nothing changes them while the updater runs:
 
 - **`target`** — every lane's identity is derived from it.
-- **Command-line and environment settings** — `--mode`, `--rpc-url`, `--registry`,
-  `--requote-ms`.
+- **Command-line and environment settings** — `--mode`, `--rpc-url`, `--requote-ms`.
 - **A newly added `UPDATER_KEY_*`** — systemd reads `EnvironmentFile` once, at exec, so a key
   written into `.env` after the process started is not in its environment, and a pair naming
   it is refused. Adding a pair whose key was already there works.
@@ -783,14 +782,24 @@ pair is sent and read back as its `[[pairs]]` stanza, so a guard or pricing kind
 does not register is kept as written. `GET /api/kinds` and `GET /api/guards` list each
 registered kind's fields and their types, for a front end that draws a form for them. A
 field that holds a key, Ondo's API key say, holds the name of the environment variable
-holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It serves
-no pages
-(`GET /` answers 404 with an `{"error": ...}`), so whatever front end an operator uses, or
-`curl`, talks to it. Every change goes through the shared config described in
-[Reloading the config](#reloading-the-config): written to `config.toml`, then converged onto.
-[`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project that
-builds to static files, served beside the API by a reverse proxy or from an origin listed
-with `--backoffice-cors-origin` (below).
+holding it (`{ env = "NAME" }`), never the value, so the key never crosses the API. It has
+no pages of its own (`GET /` answers 404 with an `{"error": ...}`), so whatever front end an
+operator uses, or `curl`, talks to it. Every change goes through the shared config described
+in [Reloading the config](#reloading-the-config): written to `config.toml`, then converged
+onto. [`backoffice-ui/`](../backoffice-ui/README.md) is a front end for it: a pnpm project
+that builds to static files, served beside the API by a reverse proxy, from an origin listed
+with `--backoffice-cors-origin` (below), or by the backoffice itself.
+
+**Serving the front end from the backoffice.** `--backoffice-ui <dir>` (`BACKOFFICE_UI`)
+serves the directory `pnpm build` writes (`backoffice-ui/dist/`) at `/`, beside the API:
+page and API on one address, with the API's own HTTPS, and nothing to list for CORS. Every
+file is read once, at start, and served from memory, `/` as `index.html`, each with
+`Content-Security-Policy: frame-ancestors 'none'`; a new build needs a restart. Its files
+need no sign-in, since the page loads before it can sign in; everything under `/api` still
+does, and the page, like the API, answers only to the names the backoffice answers to. The
+page then comes from the updater itself and not from a proxy in front of it, which matters
+where that proxy's host is not trusted with an operator's sign-in: inside an enclave
+([docs/enclave.md](enclave.md)), it is the only way to serve one.
 
 ```toml
 [settings]
@@ -984,8 +993,10 @@ call the API over HTTPS too, whatever CORS says (a browser blocks mixed content)
 backoffice with a certificate (above), and list the front end's `https://` origin.
 
 **Google sign-in (optional).** Off unless `--backoffice-google-client-id` is given
-(`BACKOFFICE_GOOGLE_CLIENT_ID`). With it, every request needs the Google ID token of an
-allowed account as `Authorization: Bearer <token>`, reads included. Without one the API
+(`BACKOFFICE_GOOGLE_CLIENT_ID`). With it, every API request (everything under `/api` but
+`GET /api/auth`) needs the Google ID token of an allowed account as
+`Authorization: Bearer <token>`, reads included; the page `--backoffice-ui` serves needs
+none. Without one the API
 answers 401; with a token that does not check out, 401 saying why (expired, issued to
 another application, not signed by Google); with a good sign-in by an account that is not let
 in, 403. Who is let in:
@@ -1070,7 +1081,8 @@ again.
 **Halting keeps the pair.** The updater treats a halted pair as absent: its quote is
 withdrawn at every builder, as a removal would, but the stanza and every setting stay in the
 file. It stays halted across changes and
-restarts until someone resumes it, with its own `POST /api/pairs/{key_env}/resume` or with
+restarts until someone resumes it (inside an enclave, only the restarts the host does not
+choose the config for: see [enclave.md](enclave.md), "What the host can still do"), with its own `POST /api/pairs/{key_env}/resume` or with
 `POST /api/reload`, which clears the `halted` flag of every pair halted through the API. It
 re-arms nothing: a pair stopped on its circuit breaker is left halted, and the answer names
 it, for its own `POST /api/pairs/{key_env}/rearm`. A halt with a `halt_reason` beside it
@@ -1093,7 +1105,7 @@ answers it with `"status": "partial"`, saying the change was kept, and the next 
 retries the pair that failed.
 
 **Builder mode only.** The reload it drives belongs to the per-lane service that builder
-mode runs; node mode pushes `updateState` on a timer and has no convergence to trigger. A
+mode runs; node mode pushes `update` on a timer and has no convergence to trigger. A
 backoffice (`backoffice_addr`, `--backoffice-ip` or `--backoffice-port`) under `--mode node`
 is refused at startup rather than bound and left inert, so trying it locally means the mock-builder recipe below, not the anvil `make`
 targets.
@@ -1184,13 +1196,13 @@ What goes in it:
 - `UPDATER_KEY_*` — one private key per pair, under whatever name that pair's `key_env`
   gives. Each key's address must be authorized by the target via `addUpdater`, and must hold
   ETH for base fee; `--check` reports both and prints the exact `addUpdater` calls that are
-  missing. Keys pay no priority fee in builder mode, but still need base-fee ETH for the
+  missing. The target's code is read once at startup: a target with no code, or one that does not answer `isUpdater(address)` (a PropAMM still on the registry-era implementation), fails the check and stops the run before it quotes. Keys pay no priority fee in builder mode, but still need base-fee ETH for the
   updates that land.
 Everything below is a `[settings]` key first and an environment variable second: the
 variable exists so a flag-driven run stays possible, and setting one overrides the file.
 
 - `MODE` — where updates go: `builder` (the default) signs each pair's per-block update
-  and streams it to every `[[builder]]` in the config file; `node` submits `updateState`
+  and streams it to every `[[builder]]` in the config file; `node` submits `update`
   transactions to `RPC_URL` instead — an anvil for local testing, a fork, or a real
   network. Builder mode rules out `MINE` and `NO_PIN`, which are anvil-only.
 - `RPC_URL` — reads only, but on the hot loop (latest block, pending nonce): each requote
@@ -1203,13 +1215,15 @@ variable exists so a flag-driven run stays possible, and setting one overrides t
   ignored entirely.
 - `REQUOTE_MS` — the requote cadence; keep it well under the builder's ~400ms eviction
   (Titan's protocol, and its own guidance is a ~50ms cadence).
-- `QUOTE_ID` — publish each update with a third slot holding its signing instant in UNIX
-  nanoseconds, so an update found on chain says by itself when its price was computed.
+- `QUOTE_ID` — publish each update with its signing instant in UNIX nanoseconds in the
+  update's `meta`, so an update found on chain says by itself when its price was computed.
   Public: anyone reading the calldata sees it. Shown as `quote_id 0x…` in the block summary.
-  PropAMM reads only the first two slots; the third costs one more storage write per landed
-  update. Off by default.
+  PropAMM neither reads nor stores `meta`, so it costs only its calldata, about 200 gas per
+  landed update. Off by default. On, `meta` is `version (1 byte) || flags (1 byte) || payload`, with flag `0x01` for an 8-byte big-endian quote id (`0x0101000000000000abcd` is id `0xabcd`); off, it is empty.
 
-`REGISTRY` and `BINANCE_WS` already default to the mainnet values. `PRICE_DECIMALS` is 18
+`BINANCE_WS` already defaults to the mainnet value. Updates go to the config's `target`, the
+PropAMM itself: a `REGISTRY` left in the environment from an earlier release is refused at
+startup. `PRICE_DECIMALS` is 18
 and takes no other value: PropAMM reads the mid and the spread at 1e18, so at any other scale
 every price is off by a power of ten, and the updater refuses to start.
 `INTERVAL` paces node mode only and has no effect in builder mode, and `MINE`/`NO_PIN` are
@@ -1242,6 +1256,13 @@ doing the wrong thing.
 
 `.env` is gitignored, and should stay that way: it holds live private keys.
 
+To keep the keys, the config and the backoffice out of reach of whoever gets root on the
+host, run the updater inside an enclave with `--enclave` (AWS Nitro is the platform
+shipped): the secrets arrive encrypted and only the enclave can have them decrypted, the
+host stores the config sealed, and the backoffice, with a `[backoffice]` in the enclave
+file, serves its own HTTPS and its page from inside, behind a Google sign-in (without one, a
+`backoffice_addr` is refused there). See [`enclave.md`](enclave.md).
+
 A `.env` (or shell) still exporting `TITAN_WS` or `TITAN_API_KEY` — the variables that used
 to configure the single-builder mode — is refused rather than silently ignored: startup
 names whichever one is set and points at the config file's `[[builder]]` entries as where
@@ -1255,7 +1276,7 @@ What builder mode does on the wire:
   per builder connection with a strictly increasing sequence number, re-signing whenever
   the feed price moves.
 - Each pair signs with its own key, so their nonces are independent and no pair's update can
-  be blocked behind another's. A per-block read-back through `getState` reports whether the
+  be blocked behind another's. A per-block read-back through `latestQuote` reports whether the
   update actually landed, and a lane that has landed nothing for 50 consecutive blocks says
   so loudly — a builder ack is not inclusion.
 - A stale or unusable price cancels the live quote (an empty-tx update) at every builder
@@ -1428,7 +1449,7 @@ the worst failure mode is an operator who believes a pair is guarded when it is 
 
 - `max_deviation` on a pair with a fixed `mid` — a static price cannot deviate. Give the
   pair a `symbol`, or drop the setting.
-- any armed pair under `--mode node` — node mode sends `updateState` straight to the RPC and
+- any armed pair under `--mode node` — node mode sends `update` straight to the RPC and
   has no live quote to withdraw, so an update that landed cannot be recalled. The startup
   error names the pairs that arm one.
 - a threshold of `1` or more — it is a fraction, not a percentage, so `"2"` means 200% and
@@ -1495,22 +1516,26 @@ These series are worth watching ahead of everything else the registry exposes:
   and re-armed the pair (`quote_updater_breaker_rearms_total` counts those). It is the one
   series that says a lane needs a person, not just time.
 - `quote_updater_consecutive_landing_misses` — after every block the updater reads the lane
-  back from the registry to see whether its update got in. Most blocks it did not, and that
+  back from the PropAMM (`latestQuote`) to see whether its update got in. Most blocks it did not, and that
   is normal: a builder includes the update only when a swap hits the lane in that block.
   What this counts is blocks where the read-back itself failed, so the updater cannot tell;
   the `PusherLandingUnverified` alert in `deploy/alerts/` pages on it.
-- `quote_updater_landings_total{result="foreign"}` — the same read-back found a price
-  stamped for the block that this updater did not sign, in a block where the pair's own key
-  landed nothing. The registry authorizes an updater key for every lane of its PropAMM, not
-  for one pair, so another pair's key can write this lane, and a write to a lane carries
-  nothing but the block's timestamp to say whose it is. The read-back therefore compares
+- `quote_updater_landings_total{result="foreign"}` — the same read-back found a quote
+  for the block that this updater did not sign, in a block where the pair's own key landed
+  nothing, or in a shape this updater never signs. PropAMM authorizes an updater key for every one of its pairs, not for one,
+  so another pair's key can write this pair's quote, and a stored quote carries nothing but
+  its block number to say whose it is. The read-back therefore compares
   the price itself against every version the updater signed for the block, and for a price
   that is none of them asks whether the pair's key landed a transaction in that block: if it
-  did, the update is the pair's own (signed before a restart or a reload, or by a second
-  updater running with the same key) and counts as `landed`. The lane is read back on blocks
-  the pair was not quoting for as well. Any count above zero means another key priced this
-  lane: `PusherForeignLaneWrite` pages on the first one, and the log names the block. One
-  case it cannot see: this pair's update and another key's both landing in the same block.
+  did, the update is counted as the pair's own (signed before a restart or a reload, or by a
+  second updater running with the same key) and as `landed`. That is a reading, not a proof:
+  a reverted transaction of the key's, or another of its transactions, moves the nonce too;
+  another key writing a price this updater signed reads as this pair's; and this pair's
+  update landing before another key's in the same block reads as a landing. A successful
+  receipt for a transaction the updater signed for the block settles it. The lane is read
+  back on blocks the pair was not quoting for as well. Any count above zero means another key
+  priced this lane: `PusherForeignLaneWrite` pages on the first one, and the log names the
+  block.
 - the gap between `quote_updater_feed_mid` and `quote_updater_published_mid` — that gap *is*
   withdrawn time. A stale price, an out-of-band print or a tripped breaker withdraws the
   published quote while the feed keeps moving underneath it, and watching the two series
@@ -1633,6 +1658,12 @@ the updater compiles in and runs on every connect; nothing else writes that sche
 redeploying the updater is how a change to it reaches the database. Expect about a million
 mid rows a month per pair; a few hundred balance rows.
 
+The connection is plain TCP, for a database on the same host. For one on another host, end
+the URL in `sslmode=require`: the connection is then TLS, checked against the system's
+certificates and the URL's host name, and never falls back to plain if the server declines
+it. Inside an enclave that is the only kind accepted (see `docs/enclave.md`): every
+database is on another host there, reached through one the run does not trust.
+
 Nothing deletes those rows unless you say how long to keep them. `RECORD_RETENTION_DAYS`
 (or `--record-retention-days`) is a number of days: at startup and every hour after, the
 updater deletes the rows older than that from the three tables that grow with time
@@ -1659,7 +1690,7 @@ own registered on the library) against Python mocks of everything it talks to: a
 two builders speaking the maker protocol, and a Binance feed. A fixed script quotes two pairs
 (one at a fixed price, one from the Binance mock) through seven blocks, moves the price,
 kills one builder and ends with Ctrl-C. It then decodes every update the builders received
-and checks it field by field (signer, registry, lane, timestamp, `[delta, mid]`), checks
+and checks it field by field (signer, target, lane, block, `maxTs`, delta and mid), checks
 that each block included both pairs at the right nonce and that the updater logged each one
 as landed, that the surviving builder kept quoting, that shutdown sent the cancels, and that
 `/metrics` answered. About 30 seconds, and nothing leaves 127.0.0.1: the binary gets none
@@ -1723,7 +1754,7 @@ key_env = "UPDATER_KEY_WETH_USDC"
 pricing = { kind = "feed" }
 ```
 
-The mock registry accepts any updater, so any key works; the e2e uses anvil's public dev
+The mock PropAMM accepts any updater, so any key works; the e2e uses anvil's public dev
 keys (`e2e/common.py`, `KEYS`), for example
 `UPDATER_KEY_WETH_USDC=0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a`.
 Unlike `make e2e`, this binary runs with your shell's environment, and its env vars beat
@@ -1739,13 +1770,13 @@ could not answer).
 
 The bundled mock endpoint (`builder_mock_server`, an `#[ignore]`d test) acks every update
 and prints what it receives, so the wiring can be exercised without a builder account and
-— run against a plain anvil with a stubbed registry — without any network access either:
+— run against a plain anvil with a stubbed PropAMM — without any network access either:
 
 ```bash
 anvil --order fifo &
-# Stub the registry: 10 bytes of EVM that return 32 bytes of 0x..01 for any call, so the
-# get_code check and preflight's isUpdater both pass without deploying the real registry.
-cast rpc anvil_setCode 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81 \
+# Stub the target: 10 bytes of EVM that return 32 bytes of 0x..01 for any call, so it has
+# code and preflight's isUpdater passes without deploying a PropAMM.
+cast rpc anvil_setCode 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
   0x600160005260206000F3 --rpc-url http://localhost:8545
 
 (cd quote-updater && BUILDER_MOCK_PORT=8560 cargo test builder_mock_server -- --ignored --nocapture) &

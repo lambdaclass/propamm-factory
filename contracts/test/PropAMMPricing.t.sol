@@ -12,13 +12,11 @@ import {
     PropAMM,
     EmptyVault,
     Expired,
-    InsufficientOracleData,
     InsufficientOutput,
     InsufficientVaultBalance,
-    InvalidMid,
     InvalidRecipient,
     SpreadTooWide,
-    StaleOracleData,
+    StaleQuote,
     UnauthorizedPauser,
     UnsupportedPair,
     ZeroAmountIn,
@@ -26,101 +24,34 @@ import {
 } from "../src/PropAMM.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
 import {IPropAMMPullPayment} from "../src/interfaces/IPropAMMPullPayment.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {FeeOnTransferToken} from "./mocks/FeeOnTransferToken.sol";
 import {ReentrantToken} from "./mocks/ReentrantToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
-// Oracle shapes etched over `ORACLE` by the `isActive` tests.
+// Token shapes etched over a pair token by the `isActive` tests.
 
 /// Every call returns no data.
-contract EmptyReturnOracle {
+contract EmptyReturnToken {
     fallback() external payable {}
 }
 
-/// Every call returns one word: this block's timestamp, a fresh stamp with no slots behind it.
-contract OneWordOracle {
-    fallback() external payable {
-        assembly {
-            mstore(0, timestamp())
-            return(0, 32)
-        }
-    }
-}
-
 /// Every call reverts.
-contract RevertingOracle {
+contract RevertingToken {
     fallback() external payable {
         revert("nope");
     }
 }
 
-/// First word does not fit a uint32, so `abi.decode` reverts on it.
-contract HighBitsOracle {
-    fallback() external payable {
-        assembly {
-            mstore(0, not(0))
-            mstore(0x20, 0x40)
-            mstore(0x40, 0)
-            return(0, 0x60)
-        }
-    }
-}
-
-/// Claims two slots under this block's timestamp, but returns only the head.
-contract TruncatedArrayOracle {
-    fallback() external payable {
-        assembly {
-            mstore(0, timestamp())
-            mstore(0x20, 0x40)
-            mstore(0x40, 2)
-            return(0, 0x60)
-        }
-    }
-}
-
-/// Every call reverts, and the revert data is a whole answer: this block's timestamp, then two
-/// slots holding a usable `delta` and `mid`, laid out as a registry would return them.
-contract RevertsWithAnAnswerOracle {
-    fallback() external payable {
-        assembly {
-            mstore(0, timestamp())
-            mstore(0x20, 0x40)
-            mstore(0x40, 2)
-            mstore(0x60, 500000000000000)
-            mstore(0x80, 1600000000000000000000)
-            revert(0, 0xa0)
-        }
-    }
-}
-
-/// Answers every call it has no function for with the bytes it was last given: answers no
-/// registry built with Solidity would encode.
-contract RawAnswerOracle {
-    bytes public answer;
-
-    function setAnswer(bytes calldata answer_) external {
-        answer = answer_;
-    }
-
-    fallback() external payable {
-        bytes memory a = answer;
-        assembly {
-            return(add(a, 0x20), mload(a))
-        }
-    }
-}
-
 /// Exercises `quote`/`swap` across pairs that differ in decimals, price and which token sorts
-/// first. Tokens sit at their mainnet addresses so the token0/token1 ordering the lane key and
+/// first. Tokens sit at their mainnet addresses so the token0/token1 ordering the pair key and
 /// the quote direction depend on is the real one:
 ///     WBTC (0x22) < USDC (0xA0) < WETH (0xC0) < USDT (0xdA)
-contract PropAMMPricingTest is Test {
+contract PropAMMPricingTest is Quotes {
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
 
     /// Mirrors the contract's own constants, so a change to either shows up as a failure here.
     uint256 constant PRICE_SCALE = 1e18;
@@ -131,12 +62,13 @@ contract PropAMMPricingTest is Test {
     address vault = makeAddr("vault");
     address trader = makeAddr("trader");
     address pauser = makeAddr("pauser");
+    address updater = makeAddr("updater");
 
     PropAMM propAmm;
+    /// Every listed pair's key, for `_setPrice` to quote them all at once.
+    uint256[] keys;
 
     function setUp() public {
-        vm.etch(ORACLE, address(new MockPUR()).code);
-
         _deployToken(WBTC, 8);
         _deployToken(USDC, 6);
         _deployToken(WETH, 18);
@@ -146,16 +78,17 @@ contract PropAMMPricingTest is Test {
             address(
                 new ERC1967Proxy(
                     address(new PropAMM()),
-                    abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, new PropAMM.PairConfig[](0)))
+                    abi.encodeCall(PropAMM.initialize, (owner, _only(updater), new PropAMM.PairConfig[](0)))
                 )
             )
         );
 
+        address[2][4] memory listed = [[USDC, USDT], [WETH, USDT], [WETH, USDC], [WBTC, USDC]];
         vm.startPrank(owner);
-        propAmm.addPair(USDC, USDT, vault);
-        propAmm.addPair(WETH, USDT, vault);
-        propAmm.addPair(WETH, USDC, vault);
-        propAmm.addPair(WBTC, USDC, vault);
+        for (uint256 i = 0; i < listed.length; i++) {
+            propAmm.addPair(listed[i][0], listed[i][1], vault);
+            keys.push(_keyOf(listed[i][0], listed[i][1]));
+        }
         vm.stopPrank();
     }
 
@@ -324,27 +257,6 @@ contract PropAMMPricingTest is Test {
         propAmm.quote(WETH, USDC, 1e18);
     }
 
-    function test_quote_revertsWhenTheOracleIsShortOfSlots() public {
-        _setPrice(1600e18, 0);
-        _fundVault(USDT, 1_000_000e6);
-        MockPUR(ORACLE).setSlotCount(1);
-
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                InsufficientOracleData.selector, uint256(keccak256(abi.encodePacked(WETH, USDT))), uint256(1)
-            )
-        );
-        propAmm.quote(WETH, USDT, 1e18);
-    }
-
-    function test_quote_revertsOnZeroMid() public {
-        _setPrice(0, 0);
-        _fundVault(USDT, 1_000_000e6);
-
-        vm.expectRevert(abi.encodeWithSelector(InvalidMid.selector, uint256(keccak256(abi.encodePacked(WETH, USDT)))));
-        propAmm.quote(WETH, USDT, 1e18);
-    }
-
     function test_quote_revertsWhenTheVaultIsEmpty() public {
         _setPrice(1600e18, 0);
 
@@ -372,80 +284,31 @@ contract PropAMMPricingTest is Test {
         propAmm.quote(WETH, USDT, 1000e18);
     }
 
-    /// A `delta` of one or more is refused as it is read, with the `delta` itself: before, the
-    /// largest word overflowed the sum with the impact and `quote` panicked where `quoteFillable`
-    /// named the reason. `swap` prices through the same read.
-    function test_quote_andSwapRefuseADeltaOfOneOrMore() public {
-        _fundVault(USDT, 1_600_000e6);
-        MockToken(WETH).mint(address(propAmm), 1e18);
-
-        uint256[3] memory deltas = [SPREAD_SCALE, SPREAD_SCALE + 1, type(uint256).max];
-        for (uint256 i = 0; i < deltas.length; i++) {
-            _setPrice(1600e18, deltas[i]);
-            // `delta` is the slot's low 64 bits, and the revert names it.
-            uint256 delta = deltas[i] & type(uint64).max;
-
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
-            propAmm.quote(WETH, USDT, 1e18);
-            vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, delta));
-            propAmm.swap(WETH, USDT, 1e18, 0, trader, block.timestamp);
-        }
-    }
-
     //------------------------------
     // Freshness
     //------------------------------
 
-    /// A price is good for the block it was stamped for. A block later the registry has no
-    /// update for the window it is asked about, so quotes revert and `isActive` says so.
+    /// A quote is good for the block it names. A block later it is stale, so quotes revert,
+    /// naming the block the last one was for, and `isActive` says so.
     function test_quote_revertsOnceThePriceIsABlockOld() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6);
         assertGt(propAmm.quote(WETH, USDT, 1e18), 0);
         assertTrue(propAmm.isActive(WETH, USDT));
+        uint256 quotedBlock = vm.getBlockNumber();
 
-        skip(12);
+        _nextBlock();
 
-        vm.expectRevert(MockPUR.StaleUpdate.selector);
+        bytes memory stale = abi.encodeWithSelector(StaleQuote.selector, _keyOf(WETH, USDT), quotedBlock);
+        vm.expectRevert(stale);
         propAmm.quote(WETH, USDT, 1e18);
-        vm.expectRevert(MockPUR.StaleUpdate.selector);
+        vm.expectRevert(stale);
         propAmm.quoteFillable(WETH, USDT, 1e18);
         assertFalse(propAmm.isActive(WETH, USDT));
 
-        // A new update for the new block, and the pair quotes again.
+        // A new quote for the new block, and the pair quotes again.
         _setPrice(1600e18, 5e14);
         assertGt(propAmm.quote(WETH, USDT, 1e18), 0);
-        assertTrue(propAmm.isActive(WETH, USDT));
-    }
-
-    /// Freshness is not only the registry's promise. One that keeps no window hands back its
-    /// last update however old; the instance reads the stamp on the answer and refuses any that
-    /// is not this block's, on every path that prices.
-    function test_quote_refusesAnOldUpdateFromARegistryThatKeepsNoWindow() public {
-        _setPrice(1600e18, 5e14);
-        _fundVault(USDT, 1_600_000e6);
-        vm.prank(vault);
-        MockToken(USDT).approve(address(propAmm), type(uint256).max);
-        MockPUR(ORACLE).setLenient(true);
-        uint32 stamped = uint32(vm.getBlockTimestamp());
-        uint256 fresh = propAmm.quote(WETH, USDT, 1e18);
-
-        skip(12);
-
-        bytes memory stale =
-            abi.encodeWithSelector(StaleOracleData.selector, uint256(keccak256(abi.encodePacked(WETH, USDT))), stamped);
-        vm.expectRevert(stale);
-        propAmm.quote(WETH, USDT, 1e18);
-        vm.expectRevert(stale);
-        propAmm.quoteFillable(WETH, USDT, 1e18);
-        MockToken(WETH).mint(address(propAmm), 1e18);
-        vm.expectRevert(stale);
-        propAmm.swap(WETH, USDT, 1e18, 0, trader, vm.getBlockTimestamp());
-        assertFalse(propAmm.isActive(WETH, USDT));
-
-        // The same registry with an update for this block is priced from as before.
-        _setPrice(1600e18, 5e14);
-        assertEq(propAmm.quote(WETH, USDT, 1e18), fresh);
         assertTrue(propAmm.isActive(WETH, USDT));
     }
 
@@ -830,29 +693,6 @@ contract PropAMMPricingTest is Test {
     }
 
     //------------------------------
-    // Oracle
-    //------------------------------
-
-    /// The registry is per-instance state, not a constant, so `setOracle` moves the whole price
-    /// feed: same pair, same vault, priced by a different registry from that call on.
-    function test_setOracle_repointsWhereQuotesRead() public {
-        _setPrice(1600e18, 0);
-        _fundVault(USDT, 100_000_000e6);
-        assertApproxEqRel(propAmm.quote(WETH, USDT, 1e18), 1600e6, 1e12);
-
-        // A second registry carrying its own price, so the switch is observable in the quote.
-        address otherOracle = address(0xE2);
-        vm.etch(otherOracle, address(new MockPUR()).code);
-        MockPUR(otherOracle).setState(0, 3200e18);
-
-        vm.prank(owner);
-        propAmm.setOracle(otherOracle);
-
-        assertEq(address(propAmm.oracle()), otherOracle);
-        assertApproxEqRel(propAmm.quote(WETH, USDT, 1e18), 3200e6, 1e12);
-    }
-
-    //------------------------------
     // Pause
     //------------------------------
 
@@ -931,144 +771,37 @@ contract PropAMMPricingTest is Test {
         assertTrue(propAmm.isActive(WETH, USDT));
     }
 
-    /// Replaces the code at `ORACLE`: whatever sits there, `isActive` answers instead of
-    /// reverting.
-    function _etchOracle(address shape) internal {
-        vm.etch(ORACLE, shape.code);
-    }
-
-    function test_isActive_falseForAnOracleWithoutCode() public {
-        vm.etch(ORACLE, "");
-        assertFalse(propAmm.isActive(WETH, USDT));
-    }
-
-    function test_isActive_falseForAnEmptyReturnOracle() public {
-        _etchOracle(address(new EmptyReturnOracle()));
-        assertFalse(propAmm.isActive(WETH, USDT));
-    }
-
-    function test_isActive_falseForARevertingOracle() public {
-        _etchOracle(address(new RevertingOracle()));
-        assertFalse(propAmm.isActive(WETH, USDT));
-    }
-
-    /// A malformed answer used to revert `isActive` in its decoder. It reads as inactive, like
-    /// anything else `quote` cannot price from: a fresh stamp with nothing behind it, a stamp
-    /// that does not fit a uint32, a slot array cut short.
-    function test_isActive_falseForAMalformedAnswer() public {
-        _fundVault(USDT, 1_600_000e6);
-        address[3] memory shapes =
-            [address(new OneWordOracle()), address(new HighBitsOracle()), address(new TruncatedArrayOracle())];
-        string[3] memory names = ["one word", "timestamp above uint32", "truncated array"];
-        for (uint256 i = 0; i < shapes.length; i++) {
-            _etchOracle(shapes[i]);
-            assertFalse(propAmm.isActive(WETH, USDT), names[i]);
-            vm.expectRevert();
-            propAmm.quote(WETH, USDT, 1e18);
-        }
-    }
-
-    /// `isActive` reads five words of the registry's answer by hand where `quote` uses the ABI
-    /// decoder. Each answer here carries a fresh stamp and a usable `delta` and `mid` in the
-    /// places `isActive` looks, and is one the decoder refuses or `quote` cannot price from.
-    function test_isActive_falseForAnAnswerQuoteWouldRefuse() public {
-        _fundVault(USDT, 1_600_000e6);
-        _etchOracle(address(new RawAnswerOracle()));
-        RawAnswerOracle raw = RawAnswerOracle(payable(ORACLE));
-
-        // Stamp, the array's offset, its length, then the two slots: what a registry encodes.
-        raw.setAnswer(_answer(64, 2));
-        assertTrue(propAmm.isActive(WETH, USDT), "the well-formed answer");
-        propAmm.quote(WETH, USDT, 1e18);
-
-        uint256[2][3] memory malformed = [[uint256(64), 3], [uint256(64), 1], [uint256(96), 2]];
-        string[3] memory names = ["three slots announced, two there", "one slot announced", "array at another offset"];
-        for (uint256 i = 0; i < malformed.length; i++) {
-            raw.setAnswer(_answer(malformed[i][0], malformed[i][1]));
-            assertFalse(propAmm.isActive(WETH, USDT), names[i]);
-            vm.expectRevert();
-            propAmm.quote(WETH, USDT, 1e18);
-        }
-    }
-
-    /// A registry that reverts has not answered, whatever its revert data holds. Here the data is
-    /// the well-formed answer of the test above, byte for byte, which `isActive` would price
-    /// from had the call succeeded; `quote` reverts on the call itself.
-    function test_isActive_falseForARegistryThatRevertsWithAnAnswer() public {
-        _fundVault(USDT, 1_600_000e6);
-        _etchOracle(address(new RevertsWithAnAnswerOracle()));
-
-        assertFalse(propAmm.isActive(WETH, USDT));
-        vm.expectRevert();
-        propAmm.quote(WETH, USDT, 1e18);
-    }
-
-    /// The stamp is compared whole, not by its low 32 bits. This one is this block's timestamp
-    /// with a bit set above them, in an answer that is otherwise well formed: the decoder
-    /// refuses it as no uint32, so `quote` reverts, and `isActive` must not read it as fresh.
-    /// (`HighBitsOracle` is turned away for its length, before its stamp is looked at.)
-    function test_isActive_falseForAStampThatMatchesOnlyInItsLow32Bits() public {
-        _fundVault(USDT, 1_600_000e6);
-        _etchOracle(address(new RawAnswerOracle()));
-        uint256 stamp = vm.getBlockTimestamp() | (1 << 32);
-        RawAnswerOracle(payable(ORACLE))
-            .setAnswer(abi.encode(stamp, uint256(64), uint256(2), uint256(5e14), uint256(1600e18)));
-
-        assertFalse(propAmm.isActive(WETH, USDT));
-        vm.expectRevert();
-        propAmm.quote(WETH, USDT, 1e18);
-    }
-
-    /// The one place the two readings differ, and it errs toward skipping the pair: an answer
-    /// with its array somewhere other than straight after the head is valid ABI, so `quote`
-    /// prices from it, while `isActive` expects the layout every Solidity registry produces.
-    function test_isActive_expectsTheCanonicalLayout() public {
-        _fundVault(USDT, 1_600_000e6);
-        _etchOracle(address(new RawAnswerOracle()));
-        // The array's offset is 96, and a spare word sits between the head and the array.
-        RawAnswerOracle(payable(ORACLE))
-            .setAnswer(abi.encode(vm.getBlockTimestamp(), uint256(96), uint256(0), uint256(2), 5e14, 1600e18));
-
-        assertGt(propAmm.quote(WETH, USDT, 1e18), 0);
-        assertFalse(propAmm.isActive(WETH, USDT));
-    }
-
-    /// The vault's balance is asked for with a low-level call, like the registry: a token that
-    /// reverts, answers with nothing or has no code reads as an empty vault, not as a revert.
-    /// (The shapes are the registry ones; all a shape does is answer every call the same way.)
+    /// The vault's balance is asked for with a low-level call: a token that reverts, answers
+    /// with nothing or has no code reads as an empty vault, not as a revert.
     function test_isActive_falseForATokenThatDoesNotAnswer() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6);
         assertTrue(propAmm.isActive(WETH, USDT));
 
-        vm.etch(USDT, address(new RevertingOracle()).code);
+        vm.etch(USDT, address(new RevertingToken()).code);
         assertFalse(propAmm.isActive(WETH, USDT), "a token that reverts");
-        vm.etch(USDT, address(new EmptyReturnOracle()).code);
+        vm.etch(USDT, address(new EmptyReturnToken()).code);
         assertFalse(propAmm.isActive(WETH, USDT), "a token that answers with nothing");
         vm.etch(USDT, "");
         assertFalse(propAmm.isActive(WETH, USDT), "a token without code");
     }
 
     /// `isActive` makes `_pricing`'s checks by hand, so the two could drift apart. Whatever the
-    /// lane holds, however old, and whatever the instance and its vault are doing, it answers
+    /// pair's quote, however old, and whatever the instance and its vault are doing, it answers
     /// true exactly when `quote` answers for the pair. `fault` picks what, if anything, is wrong.
-    function testFuzz_isActive_agreesWithQuote(uint256 fault, uint256 mid, uint256 delta, uint256 slots) public {
-        fault = bound(fault, 0, 8);
+    function testFuzz_isActive_agreesWithQuote(uint256 fault, uint256 mid, uint256 delta) public {
+        fault = bound(fault, 0, 6);
         // Up to 1e36: past about 1e41, scaling `mid` by a token's decimals overflows, which
-        // `isActive` leaves to `quote`.
-        mid = fault == 1 ? 0 : bound(mid, 1, 1e36);
-        // `delta` keeps the low 64 bits of its slot, so that is the range it can be out of: what
-        // sits above them is the retail delta.
-        delta = fault == 2 ? bound(delta, SPREAD_SCALE, type(uint64).max) : bound(delta, 0, SPREAD_SCALE - 1);
-        MockPUR(ORACLE).setState(delta, mid);
-        // Two slots, or more: the mock pads with zeros, and extra slots are not `_pricing`'s concern.
-        MockPUR(ORACLE).setSlotCount(fault == 3 ? 1 : uint64(bound(slots, 2, 4)));
-        if (fault == 4 || fault == 5) skip(12); // an old update, which the registry refuses...
-        if (fault == 5) MockPUR(ORACLE).setLenient(true); // ...or hands back under its true stamp
-        if (fault != 6) _fundVault(USDT, 1_600_000e6);
+        // `isActive` leaves to `quote`. Past 2^128 it travels as a wide `mid`.
+        mid = bound(mid, 1, 1e36);
+        delta = bound(delta, 0, SPREAD_SCALE - 1);
+        if (fault == 1) _pushQuote(propAmm, updater, WETH, USDC, delta, mid); // another pair's quote only
+        else if (fault != 2) _setPrice(mid, delta); // 2: no quote at all
+        if (fault == 3) _nextBlock(); // a quote, but last block's
+        if (fault != 4) _fundVault(USDT, 1_600_000e6);
         vm.startPrank(owner);
-        if (fault == 7) propAmm.pause();
-        if (fault == 8) propAmm.removePair(WETH, USDT);
+        if (fault == 5) propAmm.pause();
+        if (fault == 6) propAmm.removePair(WETH, USDT);
         vm.stopPrank();
 
         bool quotes;
@@ -1079,34 +812,9 @@ contract PropAMMPricingTest is Test {
         assertEq(propAmm.isActive(WETH, USDT), quotes);
     }
 
-    /// A fresh lane is not enough: `isActive` answers what `quote` would, so slots `quote`
-    /// rejects read as inactive, each for the reason `quote` names.
-    function test_isActive_falseWhenTheSlotsCannotBePricedFrom() public {
-        uint256 pairKey = uint256(keccak256(abi.encodePacked(WETH, USDT)));
-        _fundVault(USDT, 1_600_000e6);
-        _setPrice(1600e18, 5e14);
-        assertTrue(propAmm.isActive(WETH, USDT), "a price quote accepts");
-
-        _setPrice(0, 5e14);
-        assertFalse(propAmm.isActive(WETH, USDT), "mid == 0");
-        vm.expectRevert(abi.encodeWithSelector(InvalidMid.selector, pairKey));
-        propAmm.quote(WETH, USDT, 1e18);
-
-        _setPrice(1600e18, SPREAD_SCALE);
-        assertFalse(propAmm.isActive(WETH, USDT), "delta of one");
-        vm.expectRevert(abi.encodeWithSelector(SpreadTooWide.selector, SPREAD_SCALE));
-        propAmm.quote(WETH, USDT, 1e18);
-
-        _setPrice(1600e18, 5e14);
-        MockPUR(ORACLE).setSlotCount(1);
-        assertFalse(propAmm.isActive(WETH, USDT), "one slot");
-        vm.expectRevert(abi.encodeWithSelector(InsufficientOracleData.selector, pairKey, uint256(1)));
-        propAmm.quote(WETH, USDT, 1e18);
-    }
-
-    /// Removing a pair leaves its lane in the registry, still holding a fresh update: only the
-    /// listing turns `isActive` false. The balance check would not: an unlisted pair's vault
-    /// reads as the zero address, where most real tokens have a balance, burnt.
+    /// Removing a pair turns `isActive` false in the same block, its quote and listing gone. The
+    /// balance check alone would not: an unlisted pair's vault reads as the zero address, where
+    /// most real tokens have a balance, burnt.
     function test_isActive_falseForARemovedPair() public {
         _setPrice(1600e18, 5e14);
         _fundVault(USDT, 1_600_000e6);
@@ -1114,7 +822,7 @@ contract PropAMMPricingTest is Test {
         assertTrue(propAmm.isActive(WETH, USDT));
         vm.prank(owner);
         propAmm.removePair(WETH, USDT);
-        assertFalse(propAmm.isActive(WETH, USDT), "the lane still has a fresh price");
+        assertFalse(propAmm.isActive(WETH, USDT));
     }
 
     /// A vault holding none of `tokenOut` cannot fill anything, and `quote` says so. `isActive`
@@ -1233,14 +941,9 @@ contract PropAMMPricingTest is Test {
         MockToken(where).setDecimals(decimals);
     }
 
-    /// A `getState` answer stamped now, with `delta` and `mid` as its fourth and fifth words, and
-    /// the array's offset and length as given.
-    function _answer(uint256 offset, uint256 count) internal view returns (bytes memory) {
-        return abi.encode(vm.getBlockTimestamp(), offset, count, uint256(5e14), uint256(1600e18));
-    }
-
+    /// The same quote for every listed pair, in this block.
     function _setPrice(uint256 mid, uint256 delta) internal {
-        MockPUR(ORACLE).setState(delta, mid);
+        _pushQuotes(propAmm, updater, keys, delta, mid);
     }
 
     /// A fee-on-transfer tokenOut (USDT with its fee switch on): the recipient gets less than
@@ -1330,18 +1033,18 @@ contract PropAMMPricingTest is Test {
     function _feeOnTransferInputPair() internal returns (PropAMM amm, FeeOnTransferToken fot) {
         fot = new FeeOnTransferToken(18);
         PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](1);
-        pairs[0] = PropAMM.PairConfig({token0: address(fot), token1: WETH, vault: vault});
+        pairs[0] = _pair(address(fot), WETH, vault);
         amm = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, pairs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
                 )
             )
         );
         MockToken(WETH).mint(vault, 1_000e18);
         vm.prank(vault);
         MockToken(WETH).approve(address(amm), type(uint256).max);
-        MockPUR(ORACLE).setState(0, 1e18);
+        _pushQuote(amm, updater, address(fot), WETH, 0, 1e18);
     }
 
     /// An instance of its own listing WETH against a token that charges 1% per transfer, its vault
@@ -1349,18 +1052,18 @@ contract PropAMMPricingTest is Test {
     function _feeOnTransferOutputPair() internal returns (PropAMM amm, FeeOnTransferToken fot) {
         fot = new FeeOnTransferToken(18);
         PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](1);
-        pairs[0] = PropAMM.PairConfig({token0: WETH, token1: address(fot), vault: vault});
+        pairs[0] = _pair(WETH, address(fot), vault);
         amm = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, pairs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
                 )
             )
         );
         fot.mint(vault, 1_000_000e18);
         vm.prank(vault);
         fot.approve(address(amm), type(uint256).max);
-        MockPUR(ORACLE).setState(0, 1e18);
+        _pushQuote(amm, updater, WETH, address(fot), 0, 1e18);
     }
 
     /// Pays `amount` of WETH to the instance, as the router's push does before calling `swap`.

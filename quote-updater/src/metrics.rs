@@ -220,7 +220,7 @@ impl Reload {
     }
 }
 
-/// How one `--mode node` push ended. Node mode sends `updateState` straight to the RPC, so
+/// How one `--mode node` push ended. Node mode sends `update` straight to the RPC, so
 /// unlike builder mode there is a receipt to classify: `landed` is a mined, non-reverted
 /// transaction whose read-back matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1222,7 +1222,7 @@ impl Metrics {
     /// Creates and registers the head watcher's three series, handing back the handles it
     /// records into.
     ///
-    /// Called once, and only where a watcher exists: `--mode node` pushes `updateState`
+    /// Called once, and only where a watcher exists: `--mode node` pushes `update`
     /// straight to the RPC and never starts one, so there these three series are *absent*
     /// rather than sitting at a zero nothing will ever move — the same reason
     /// `register_health`'s counts below are builder-mode only. Absent is the one answer a
@@ -1349,10 +1349,11 @@ impl PairMetrics {
     /// - NaN fails every comparison the rules make (`== 1`, `>= 50`, `== 0`,
     ///   `time() - NaN > 30`), which is the same trick `build_live` already uses to say
     ///   "this pair has no feed task" — so this is the existing idiom for "no answer here",
-    ///   not a new one. It also defeats the one rule that does not compare:
-    ///   `PusherSignerNearlyDry` is a `predict_linear` over `signer_balance_wei`, and a
-    ///   single NaN sample makes the whole range return nothing, so that gauge has to be in
-    ///   the list below for a removed pair not to latch a page.
+    ///   not a new one. That includes `PusherSignerNearlyDry`, which divides
+    ///   `signer_balance_wei` by the lane's burn before it compares: a removed pair's
+    ///   counters stop climbing, its burn decays to nothing, and a frozen balance over a
+    ///   dwindling burn would still be a number — NaN over anything is NaN, so that gauge
+    ///   has to be in the list below for a removed pair not to latch a page.
     /// - Removing the children would be tidier on the wire but is a footgun: a handle
     ///   already bound by `for_pair` keeps working after its child is removed, writing into
     ///   an object nothing collects. Any code holding one — including a feed task still

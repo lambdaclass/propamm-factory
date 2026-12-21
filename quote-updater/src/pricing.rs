@@ -846,7 +846,7 @@ impl Diagnostics {
 }
 
 /// The core's own bounds on any pricer's output: a spread below one whole unit that fits
-/// the 216 bits its storage slot leaves it, and a nonzero mid. Every kind goes through it;
+/// the quote header's 64 bits, and a nonzero mid. Every kind goes through it;
 /// the pair's band (`min_mid`/`max_mid`) is the operator's bound
 /// on the mid and is checked after it. Severity only goes up: this can withdraw a quote,
 /// never publish one.
@@ -870,7 +870,7 @@ pub(crate) fn backstop(
             ),
         ));
     }
-    crate::ensure_fits_216_bits(out.delta)
+    crate::ensure_fits_header(out.delta)
         .map_err(|err| Unusable::new(UnusableKind::DeltaOverflow, format!("{err:#}")))?;
     if out.mid.is_zero() {
         return Err(Unusable::new(
@@ -1033,19 +1033,22 @@ impl<'de> serde::Deserialize<'de> for EnvSecret {
 }
 
 impl EnvSecret {
-    /// The variable this secret is read from.
+    /// The name this secret is read under: an environment variable, or inside an enclave
+    /// one of the secrets the host handed in.
     pub fn name(&self) -> &str {
         &self.env
     }
 
     /// The secret's value, or why there is none. Under systemd the variable comes from the
-    /// unit's `EnvironmentFile`, which a reload does not re-read: a new secret needs a
-    /// restart, as a new updater key does.
+    /// unit's `EnvironmentFile`, and inside an enclave from the secrets handed in at boot;
+    /// neither is re-read by a reload, so a new secret needs a restart, as a new updater key
+    /// does.
     pub fn resolve(&self) -> eyre::Result<String> {
-        std::env::var(&self.env).map_err(|_| {
+        crate::secrets::lookup(&self.env).ok_or_else(|| {
             eyre::eyre!(
                 "{} is not set: a [pairs.pricing] secret is read from the environment when the \
-                 lane is built (under systemd, from the unit's EnvironmentFile)",
+                 lane is built (under systemd, from the unit's EnvironmentFile), or from the \
+                 secrets an enclave was handed",
                 self.env
             )
         })

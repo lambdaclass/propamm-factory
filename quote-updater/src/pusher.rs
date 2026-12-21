@@ -5,19 +5,17 @@
 
 use std::{sync::Arc, time::Duration};
 
-use ethrex_rpc::{
-    clients::eth::EthClient,
-    types::block_identifier::{BlockIdentifier, BlockTag},
-};
+use ethrex_rpc::clients::eth::EthClient;
 use eyre::{Result, WrapErr, ensure, eyre};
 use url::Url;
 
 use crate::{
     RUNWAY_CHECK_BLOCKS, backoffice,
     cli::{
-        Args, Mode, apply_file_settings, refuse_backoffice_in_node_mode,
-        refuse_breakers_in_node_mode, removed_vars_error, removed_vars_present,
-        should_serve_metrics, validate_mode,
+        Args, Mode, apply_file_settings, refuse_backoffice_flags_in_enclave,
+        refuse_backoffice_in_node_mode, refuse_breakers_in_node_mode,
+        refuse_open_backoffice_in_enclave, refuse_removed_vars, should_serve_metrics,
+        validate_mode,
     },
     config, exporter, head, metrics,
     node::push_update,
@@ -116,7 +114,7 @@ pub(crate) async fn run(args: Args, parts: Parts) -> Result<Outcome> {
     let (stop, cancel) = supervisor::shutdown_channel();
     let mut asked = cancel.clone();
     let quoting = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    tokio::select! {
+    let outcome = tokio::select! {
         // The run first, so a step that finished in the same poll as the shutdown is seen
         // to have raised `quoting` before the arm below reads it.
         biased;
@@ -132,7 +130,16 @@ pub(crate) async fn run(args: Args, parts: Parts) -> Result<Outcome> {
             Some(what) => Err(eyre!("shut down during startup, before {what} finished")),
             None => Ok(Outcome::Success),
         },
+    };
+    // Inside an enclave nothing reads the process's stderr: the error that ends the run, by
+    // either arm, goes to the host before the process exits, or nobody sees it.
+    if let Some(host) = crate::enclave::host() {
+        if let Err(err) = &outcome {
+            host.log("stderr", &format!("Error: {err:#}"));
+        }
+        host.flush().await;
     }
+    outcome
 }
 
 /// [`run`], minus the startup race: `shutdown_channel` is the one the race watches, and
@@ -164,8 +171,63 @@ async fn run_inner(
     let mut tasks = Tasks::default();
     // Refused before anything connects: a leftover key is a live credential, and the run
     // it would have authenticated must not start.
-    let removed = removed_vars_present();
-    ensure!(removed.is_empty(), "{}", removed_vars_error(&removed));
+    refuse_removed_vars(|name| std::env::var_os(name))?;
+
+    // One ctrl-c listener for the whole process, raised into a value every pair observes
+    // whenever it next looks — including a pair between restarts, which has no future of
+    // its own registered anywhere. See supervisor::Shutdown for what that fixes. Up here,
+    // before the first step that waits on anything, the enclave's boot included (which
+    // waits on the host's boot helper for as long as it takes to come): a shutdown asked for
+    // during startup ends the run there (see `run`), so it has to be heard from the start.
+    // The host's own request to stop is listened for from here too, and heard once the
+    // boot has raised `enclave::active`.
+    let (stop, mut cancel) = shutdown_channel;
+    tasks.spawn(async move {
+        // A binary's own trigger, if it set one, takes the same path as ctrl-c. So does the
+        // host's request to stop, inside an enclave, whichever the binary chose, and still
+        // when ctrl-c cannot be listened for.
+        let trigger = async {
+            match shutdown {
+                Some(signal) => signal.await,
+                None => {
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        // Said out loud rather than left to be discovered by pressing
+                        // ctrl-c: with no handler installed the default kill-on-SIGINT
+                        // disposition still applies, so ctrl-c terminates the process
+                        // abruptly instead of withdrawing each pair's live quote first.
+                        tracing::warn!(
+                            "could not listen for ctrl-c ({err}); a SIGINT will kill the \
+                             process without cancelling live quotes"
+                        );
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = trigger => {}
+            () = crate::enclave::shutdown_requested() => {}
+        }
+        tracing::info!("shutting down");
+        stop.send_replace(true);
+    });
+
+    // Inside an enclave the config and every secret come from the host before anything
+    // else: the config is opened onto `--config`, and the secrets become what every key,
+    // pricer secret and venue key is looked up in. See enclave/.
+    let enclave = match args.flags.enclave.clone() {
+        Some(path) => {
+            let settings = crate::enclave::Settings::load(&path)?;
+            let booted = crate::enclave::boot(&settings, &args.flags.config).await?;
+            tracing::info!(
+                "enclave: booted with {} secret(s): {}",
+                booted.secrets.len(),
+                booted.secrets.join(", ")
+            );
+            Some((settings, booted))
+        }
+        None => None,
+    };
 
     // The one time the config is read from the file. From here on the run's configuration is
     // the shared config built from it, which the backoffice API and an `UpdaterHandle`
@@ -235,6 +297,30 @@ async fn run_inner(
     if let Some(addr) = backoffice_addr {
         backoffice::refuse_unspecified_bind(addr)?;
     }
+    // Inside an enclave the host carries the backoffice's connections, so it is served only
+    // with the HTTPS and sign-in the enclave file's [backoffice] sets up, and those, with
+    // the names it answers to, come from there alone: the file is part of the image, which
+    // the host cannot change. See `enclave::BackofficeSettings`.
+    let enclave_backoffice = match &enclave {
+        Some((settings, booted)) => {
+            refuse_open_backoffice_in_enclave(backoffice_addr, settings.backoffice.is_some())?;
+            if settings.backoffice.is_some() {
+                refuse_backoffice_flags_in_enclave(&args.flags)?;
+                if backoffice_addr.is_none() {
+                    tracing::warn!(
+                        "the enclave file has a [backoffice], but this run serves no \
+                         backoffice; it is ignored"
+                    );
+                }
+            }
+            settings
+                .backoffice
+                .as_ref()
+                .filter(|_| backoffice_addr.is_some())
+                .map(|backoffice| (backoffice, booted.backoffice_certificate.as_deref()))
+        }
+        None => None,
+    };
     let cors_origins = backoffice::parse_origins(&args.flags.backoffice_cors_origins)
         .wrap_err("--backoffice-cors-origin")?;
     if !cors_origins.is_empty() && backoffice_addr.is_none() {
@@ -243,36 +329,67 @@ async fn run_inner(
              answer for; it is ignored"
         );
     }
-    let backoffice_hosts = backoffice::parse_hosts(&args.flags.backoffice_hosts)
-        .wrap_err("--backoffice-host or [settings] backoffice_hosts")?;
+    let backoffice_hosts = match enclave_backoffice {
+        Some((backoffice, _)) => backoffice.hosts()?,
+        None => backoffice::parse_hosts(&args.flags.backoffice_hosts)
+            .wrap_err("--backoffice-host or [settings] backoffice_hosts")?,
+    };
     // The certificate is read here too, so a bad path or a key that is not the
     // certificate's is refused, by `--check` as well, before anything connects.
-    let backoffice_tls = match (args.flags.backoffice_tls()?, backoffice_addr) {
-        (Some((cert, key)), Some(_)) => Some(crate::tls::Tls::load(cert, key)?),
-        (Some(_), None) => {
-            tracing::warn!(
-                "--backoffice-tls-cert is set, but this run serves no backoffice to serve it \
-                 on; it is ignored"
-            );
-            None
+    let backoffice_tls = match enclave_backoffice {
+        Some((backoffice, certificate)) => {
+            // Beside the config: the one directory the run already writes to.
+            let dir = args
+                .flags
+                .config
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            Some(backoffice.tls(certificate, dir)?)
         }
-        (None, _) => None,
+        None => match (args.flags.backoffice_tls()?, backoffice_addr) {
+            (Some((cert, key)), Some(_)) => Some(crate::tls::Tls::load(cert, key)?),
+            (Some(_), None) => {
+                tracing::warn!(
+                    "--backoffice-tls-cert is set, but this run serves no backoffice to serve \
+                     it on; it is ignored"
+                );
+                None
+            }
+            (None, _) => None,
+        },
     };
     // Checked here too, so a half setup (a client ID with no one allowed in, say) is refused,
     // by `--check` as well, before anything connects.
-    let backoffice_google = match (
-        crate::auth::GoogleSignIn::from_flags(
-            args.flags.backoffice_google_client_id.as_deref(),
-            &args.flags.backoffice_allow_domains,
-            &args.flags.backoffice_allow_emails,
-        )?,
-        backoffice_addr,
-    ) {
-        (Some(google), Some(_)) => Some(google),
+    let backoffice_google = match enclave_backoffice {
+        Some((backoffice, _)) => Some(backoffice.google()?),
+        None => match (
+            crate::auth::GoogleSignIn::from_flags(
+                args.flags.backoffice_google_client_id.as_deref(),
+                &args.flags.backoffice_allow_domains,
+                &args.flags.backoffice_allow_emails,
+            )?,
+            backoffice_addr,
+        ) {
+            (Some(google), Some(_)) => Some(google),
+            (Some(_), None) => {
+                tracing::warn!(
+                    "--backoffice-google-client-id is set, but this run serves no backoffice \
+                     to sign in to; it is ignored"
+                );
+                None
+            }
+            (None, _) => None,
+        },
+    };
+    // Read here too, so a directory that is not a front end's build is refused, by `--check`
+    // as well, before anything connects.
+    let backoffice_ui = match (&args.flags.backoffice_ui, backoffice_addr) {
+        (Some(dir), Some(_)) => Some(crate::backoffice_ui::Ui::load(dir)?),
         (Some(_), None) => {
             tracing::warn!(
-                "--backoffice-google-client-id is set, but this run serves no backoffice to \
-                 sign in to; it is ignored"
+                "--backoffice-ui is set, but this run serves no backoffice to serve it beside; \
+                 it is ignored"
             );
             None
         }
@@ -295,7 +412,7 @@ async fn run_inner(
     // local, cheap and deterministic, while the RPC calls below are slow and can fail
     // transiently. Behind them this error would be unreachable by the only person it is
     // written for — whoever has no builders configured would first have to get an RPC up,
-    // the registry deployed and the updaters authorized to be told so.
+    // the PropAMM deployed and the updaters authorized to be told so.
     // With a backoffice an empty config is a fresh server about to be configured through
     // its API. Without one it is the mistake it has always been.
     let backoffice_bound = backoffice_addr.is_some();
@@ -333,7 +450,7 @@ async fn run_inner(
                 !list.is_empty() || backoffice_bound,
                 "no builders configured in {source}; builder mode has nothing to quote to \
                  without at least one [[builder]] entry (see config.example.toml), or pass \
-                 --mode node to submit updateState transactions to --rpc-url instead"
+                 --mode node to submit update transactions to --rpc-url instead"
             );
             Some((source, Arc::new(config::BuildersConfig { builders: list })))
         }
@@ -343,36 +460,20 @@ async fn run_inner(
     refuse_breakers_in_node_mode(args.flags.mode, &config)?;
     let target = config.target;
 
-    // One ctrl-c listener for the whole process, raised into a value every pair observes
-    // whenever it next looks — including a pair between restarts, which has no future of
-    // its own registered anywhere. See supervisor::Shutdown for what that fixes. Up here,
-    // before the first step that waits on anything: a shutdown asked for during startup
-    // ends the run there (see `run`), so it has to be heard from the start.
-    let (stop, mut cancel) = shutdown_channel;
-    tasks.spawn(async move {
-        // A binary's own trigger, if it set one, takes the same path as ctrl-c.
-        let signal = match shutdown {
-            Some(signal) => {
-                signal.await;
-                Ok(())
-            }
-            None => tokio::signal::ctrl_c().await,
-        };
-        match signal {
-            Ok(()) => {
-                tracing::info!("shutting down");
-                stop.send_replace(true);
-            }
-            // Said out loud rather than left to be discovered by pressing ctrl-c: with no
-            // handler installed the default kill-on-SIGINT disposition still applies, so
-            // ctrl-c terminates the process abruptly instead of withdrawing each pair's
-            // live quote first.
-            Err(err) => tracing::warn!(
-                "could not listen for ctrl-c ({err}); a SIGINT will kill the process without \
-                 cancelling live quotes"
-            ),
-        }
-    });
+    // Inside an enclave every connection is carried by the host, which reads and changes
+    // whatever is not under TLS opened from in here. The backoffice, a reload and the Ondo
+    // issuer's `api` hold to the same rule (see `enclave::active`).
+    if enclave.is_some() {
+        crate::enclave::require_tls(&crate::enclave::named_endpoints(
+            &args.flags.rpc_url,
+            args.flags.rpc_ws_url.as_deref(),
+            binance_ws,
+            &file_settings.endpoints,
+            builders
+                .as_ref()
+                .map_or(&[][..], |(_, list)| &list.builders[..]),
+        ))?;
+    }
 
     // Built whether or not it is exported: the handles are threaded into every pair, so a run
     // with no listener records into a registry nobody scrapes rather than carrying an Option
@@ -407,31 +508,24 @@ async fn run_inner(
         );
     }
     let client = EthClient::new(url).wrap_err("failed to create RPC client")?;
-    let code = client
-        .get_code(args.flags.registry, BlockIdentifier::Tag(BlockTag::Latest))
-        .await
-        .wrap_err("failed to connect to RPC")?;
-    ensure!(
-        !code.is_empty(),
-        "no code at registry {:#x}",
-        args.flags.registry
-    );
-    // Once per process, for both send paths: see SendOpts::chain_id.
+    // Once per process, for both send paths: see SendOpts::chain_id. The first RPC call, so
+    // also the one that says the endpoint is unreachable.
     let chain_id: u64 = client
         .get_chain_id()
         .await
-        .wrap_err("failed to read the chain id")?
+        .wrap_err("failed to connect to RPC: could not read the chain id")?
         .try_into()
         .map_err(|_| eyre!("chain id does not fit a u64"))?;
 
     // Printed on every run, not just --check: the operator sees exactly which lanes, which
     // orientations and which keys are about to publish, before anything is sent.
+    let target_kind = preflight::read_target_kind(&client, config.target).await;
     let report = preflight::build_report(
         &client,
         &config,
-        args.flags.registry,
         |name: &str| key_lookup(name),
         &kinds,
+        target_kind,
     )
     .await?;
     // The report ends in a newline and the output layer adds one per event.
@@ -515,6 +609,19 @@ async fn run_inner(
     // Postgres is spawned below, once the shutdown signal it flushes on exists. A pusher
     // that is not a long-running service (--once) records nothing, like it serves no
     // metrics. The configuration this run starts from is its first row.
+    // The database URL carries a password; inside an enclave it is one of the secrets the
+    // host hands in rather than a variable of an environment there is none of.
+    if args.flags.record_db_url.is_none() && crate::secrets::installed() {
+        args.flags.record_db_url =
+            crate::secrets::lookup("RECORD_DB_URL").filter(|url| !url.is_empty());
+    }
+    // The host carries the recorder's connection too, so inside an enclave it holds to the
+    // TLS-only rule the endpoints did above: refused here, at startup, before anything runs.
+    if enclave.is_some()
+        && let Some(url) = &args.flags.record_db_url
+    {
+        record::require_tls(url)?;
+    }
     let recorder = args
         .flags
         .record_db_url
@@ -524,7 +631,6 @@ async fn run_inner(
     record_config(recorder.as_ref(), &shared.snapshot(), "startup");
 
     let opts = SendOpts {
-        registry: args.flags.registry,
         target,
         chain_id,
         no_pin: args.flags.no_pin,
@@ -644,6 +750,20 @@ async fn run_inner(
 
     // Above the mode branch, and held for the whole run. See `ignore_hangup`.
     ignore_hangup(&mut tasks, &args.flags.config);
+    // Inside an enclave the host asks for a reload over the link (its `systemctl reload`):
+    // like SIGHUP, there is nothing to re-read, so it is answered the same way.
+    if enclave.is_some() {
+        let config = args.flags.config.display().to_string();
+        tasks.spawn(async move {
+            loop {
+                crate::enclave::reload_requested().await;
+                tracing::warn!(
+                    "reload asked for by the host, ignored: {config} is read once, at start; \
+                     change the pairs and builders through the backoffice"
+                );
+            }
+        });
+    }
 
     // Builder mode: one supervised task per pair, each fanning its signed update out to
     // every configured builder (see quoting.rs).
@@ -715,6 +835,7 @@ async fn run_inner(
             tasks.adopt(handle);
         }
         let mut service = Service {
+            target_kind,
             client: client.clone(),
             opts: opts.clone(),
             builders,
@@ -727,7 +848,6 @@ async fn run_inner(
             reload_metrics: metrics.register_reload()?,
             endpoints: endpoints.clone(),
             price_decimals: args.flags.price_decimals,
-            registry: args.flags.registry,
             histories,
             readers,
             recorder: recorder.clone(),
@@ -766,6 +886,9 @@ async fn run_inner(
                 if let Some(google) = &backoffice_google {
                     answering.push(google.describe());
                 }
+                if let Some(ui) = &backoffice_ui {
+                    answering.push(ui.describe());
+                }
                 let (local, task) = backoffice::bind(
                     addr,
                     Arc::clone(&shared),
@@ -777,6 +900,7 @@ async fn run_inner(
                         origins: cors_origins,
                         tls: backoffice_tls,
                         google: backoffice_google,
+                        ui: backoffice_ui,
                     },
                 )
                 .await?;
@@ -1251,6 +1375,34 @@ api_key = "k"
         assert_eq!(outcome, Outcome::Success);
     }
 
+    /// The same, inside an enclave whose boot helper never comes: the boot waits on the
+    /// link with no bound of its own, and a shutdown asked for meanwhile ends the run there.
+    /// The test link never connects (`kind = "silent"`), so this process never boots and
+    /// never raises `enclave::active` for the tests beside it.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_during_the_enclave_boot_ends_the_run_where_it_is() {
+        use std::time::Duration;
+        let fx = Fixture::spawn("enclave-boot-stop").await;
+        let enclave = fx.config.with_file_name("enclave.toml");
+        std::fs::write(
+            &enclave,
+            "[link]\nkind = \"silent\"\n\n[release]\nkind = \"plain\"\n",
+        )
+        .unwrap();
+        let handle = fx
+            .updater()
+            .start(fx.args(&["--enclave", enclave.to_str().unwrap()]));
+        // Long enough for the run to be waiting on the link.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        handle.shutdown();
+        let outcome = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+            .await
+            .expect("a shutdown during the enclave's boot is not held up by the host")
+            .expect("a run asked to stop before it booted stops cleanly");
+        assert_eq!(outcome, Outcome::Success);
+        assert!(!crate::enclave::active());
+    }
+
     /// A batch run stopped before it finished did not do what it was asked: `--check`
     /// stopped during startup is an error, not a passed check a script would act on.
     #[tokio::test(start_paused = true)]
@@ -1289,6 +1441,8 @@ api_key = "k"
         let handle = fx.updater().start(fx.args(&[]));
         fx.builder.wait_for(1, Duration::from_secs(10)).await;
 
+        let code_reads = fx.rpc.calls("eth_getCode").len();
+        assert_eq!(code_reads, 1, "the boot reads the target's code once");
         let line = tokio::time::timeout(Duration::from_secs(10), handle.reload())
             .await
             .expect("the run answers a reload")
@@ -1296,6 +1450,12 @@ api_key = "k"
         assert!(
             line.contains("matches what is running; nothing to do"),
             "{line}"
+        );
+        // The target is fixed at boot, and so is what its code said.
+        assert_eq!(
+            fx.rpc.calls("eth_getCode").len(),
+            code_reads,
+            "a reload read the target's code again"
         );
 
         handle.shutdown();
@@ -1305,6 +1465,39 @@ api_key = "k"
             .expect("stops within 20s")
             .expect("runs and stops cleanly");
         assert_eq!(outcome, Outcome::Success);
+    }
+
+    /// The target's code is read at startup, and only a contract runs: a codeless target, or
+    /// one whose code could not be read, fails `--check` and stops the run before it quotes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_refuses_a_target_that_is_not_a_contract() {
+        use std::time::Duration;
+        let fx = Fixture::spawn("target-code").await;
+        for unreadable in [false, true] {
+            if unreadable {
+                fx.rpc.set_failing("eth_getCode", true);
+            } else {
+                fx.rpc.set_code("0x");
+            }
+            let checked = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&["--check"])).wait(),
+            )
+            .await
+            .expect("--check ends")
+            .expect("--check reports, it does not error");
+            assert_eq!(checked, Outcome::CheckFailed, "unreadable: {unreadable}");
+
+            let run = tokio::time::timeout(
+                Duration::from_secs(20),
+                fx.updater().start(fx.args(&[])).wait(),
+            )
+            .await
+            .expect("refused, not left running");
+            let err = format!("{:#}", run.expect_err("the run refuses it"));
+            assert!(err.contains("preflight failed"), "{err}");
+            assert_eq!(fx.builder.count(), 0, "nothing was quoted");
+        }
     }
 
     /// The handle is shared, never consumed: a caller races `wait()` against a stop trigger
@@ -2113,15 +2306,17 @@ api_key = "k"
         let ten = Duration::from_secs(10);
         assert!(fx.builder.wait_for(1, ten).await, "the lane quotes first");
 
-        // Preflight's read of the target's code: answered only past its 3s bound.
-        fx.rpc.set_delay("eth_getCode", Duration::from_secs(30));
-        let asked = fx.rpc.calls("eth_getCode").len();
+        // Preflight's read of the key's balance: answered only past its 3s bound.
+        fx.rpc.set_delay("eth_getBalance", Duration::from_secs(30));
+        let asked = fx.rpc.calls("eth_getBalance").len();
         let reloading = tokio::spawn({
             let handle = std::sync::Arc::clone(&handle);
             async move { handle.reload().await }
         });
         assert!(
-            fx.rpc.wait_for_calls("eth_getCode", asked + 1, ten).await,
+            fx.rpc
+                .wait_for_calls("eth_getBalance", asked + 1, ten)
+                .await,
             "the reload is waiting on the chain"
         );
 

@@ -1,12 +1,12 @@
 """Everything the quote updater talks to, mocked in one process so the pieces share state.
 
 - A JSON-RPC chain over HTTP. Blocks advance only when the scenario mines one, so two runs
-  see the same chain. eth_call answers the registry, the PropAMM target and the ERC-20 views
-  the updater reads.
+  see the same chain. eth_call answers the PropAMM target and the ERC-20 views the updater
+  reads.
 - Builders speaking the maker protocol (protobuf over WebSocket, see builder.rs). They
   record and ack every update, and hand the latest one for block N to the chain, which
   includes it when N is mined, the way a builder that won the block would. That is what
-  makes the updater's `getState` landing check a real round trip.
+  makes the updater's `latestQuote` landing check a real round trip.
 - Binance's `<symbol>@bookTicker` stream, sending the current book every 200ms: Binance
   sends only on change, but the updater drops a feed that has gone quiet, so the mock keeps
   it fresh.
@@ -33,8 +33,8 @@ import websockets
 from aiohttp import web
 from websockets.asyncio.server import serve
 
-from common import (BASE_FEE, CHAIN_ID, REGISTRY, START_BLOCK, TARGET, TOKENS, USDC, USDT, VAULT,
-                    WETH, block_ts, cast)
+from common import (BASE_FEE, CHAIN_ID, START_BLOCK, TARGET, TOKENS, UPDATE, USDC, USDT, VAULT,
+                    WETH, block_ts, cast, decode_update_call)
 
 # A post-Prague block as anvil serves it: the updater's RPC client deserializes every
 # header field, so the shape has to be complete. number, timestamp, the hashes and the base
@@ -55,9 +55,9 @@ BLOCK = {
     "withdrawalsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
 }
 
-SIGS = ["isUpdater(address,address)", "getState(uint256,uint32,uint32)", "pairVaults(uint256)",
+SIGS = ["isUpdater(address)", "latestQuote(uint256)", "pairVaults(uint256)",
         "vaultFor(address,address)", "getPairs()", "symbol()", "decimals()", "balanceOf(address)",
-        "updateState(address,uint256,uint32,uint256[])"]
+        UPDATE]
 
 # What the target serves, as prod's answers getPairs(): the vault exporter watches these
 # vaults whether or not the config quotes them. The same two pairs the scenario configures,
@@ -68,7 +68,7 @@ SERVED_PAIRS = [(USDC, WETH), (USDC, USDT)]
 # without the exporter ever reaching the real API from a test.
 USD_PRICES = {WETH: 2000.0, USDC: 1.0, USDT: 1.0}
 SIG_OF = {cast("sig", s)[2:]: s for s in SIGS}
-UPDATE_STATE = next(k for k, s in SIG_OF.items() if s.startswith("updateState"))
+UPDATE_SELECTOR = next(k for k, s in SIG_OF.items() if s == UPDATE)
 
 # ---- ABI ----
 
@@ -86,18 +86,15 @@ def abi_string(s):
     return u256(32) + u256(len(b)) + b + bytes((32 - len(b) % 32) % 32)
 
 
-def abi_state(ts, values):
-    """getState's return: (uint32 ts, uint256[] slots)."""
-    return u256(ts) + u256(64) + u256(len(values)) + b"".join(u256(v) for v in values)
+def abi_quote(header, ext):
+    """latestQuote's return: (uint256 header, uint256[] ext)."""
+    return u256(header) + u256(64) + u256(len(ext)) + b"".join(u256(v) for v in ext)
 
 
 def abi_pairs(pairs):
     """getPairs's return: a dynamic (address, address)[], offset then length then the words."""
     return u256(32) + u256(len(pairs)) + b"".join(address_word(a) + address_word(b) for a, b in pairs)
 
-
-def words(data):
-    return [data[i:i + 32] for i in range(0, len(data), 32)]
 
 
 # ---- protobuf: the maker protocol's two messages ----
@@ -164,7 +161,7 @@ class World:
     def __init__(self):
         self.head = START_BLOCK
         self.nonces = {}
-        self.state = {}  # (target, lane) -> [(block, ts, values)]
+        self.state = {}  # (target, lane) -> [(block, header, ext)]
         self.pending = {}  # block -> {uuid: latest raw tx}: one update per quote identity
         self.events = []
         self.rpc_calls = {}
@@ -190,20 +187,22 @@ class World:
         for raw in sorted(set(self.pending.pop(n, {}).values())):
             tx = json.loads(cast("decode-tx", raw))
             data = bytes.fromhex(tx["input"][2:])
-            assert data[:4].hex() == UPDATE_STATE, "a builder was sent something other than updateState"
-            w = words(data[4:])
-            target, lane, ts = "0x" + w[0][12:].hex(), int.from_bytes(w[1], "big"), int.from_bytes(w[2], "big")
-            values = [int.from_bytes(x, "big") for x in w[5:5 + int.from_bytes(w[4], "big")]]
+            assert data[:4].hex() == UPDATE_SELECTOR, "a builder was sent something other than update"
+            call = decode_update_call(data[4:])
+            target, lane = tx["to"].lower(), call["lane"]
+            values = [call["delta"], call["mid"]]
             sender = tx["signer"].lower()
             nonce = int(tx["nonce"], 16) if isinstance(tx["nonce"], str) else tx["nonce"]
-            # As the registry and the chain would: only for the block its timestamp names,
-            # and only at the sender's next nonce.
-            accepted = ts == block_ts(n) and nonce == self.nonces.get(sender, 0)
+            # As PropAMM and the chain would: only on the target, for the block its header
+            # names, by `maxTs`, and only at the sender's next nonce.
+            accepted = (target == TARGET and call["block"] == n and call["version"] == 1
+                        and block_ts(n) <= call["max_ts"] and nonce == self.nonces.get(sender, 0))
             if accepted:
                 self.nonces[sender] = nonce + 1
-                self.state.setdefault((target, lane), []).append((n, ts, values))
+                self.state.setdefault((target, lane), []).append((n, call["header"], call["ext"]))
             self.mined.append({"block": n, "sender": sender, "nonce": nonce, "lane": hex(lane),
-                               "ts": ts, "values": values, "accepted": accepted, "raw": raw})
+                               "max_ts": call["max_ts"], "values": values, "accepted": accepted,
+                               "raw": raw})
         self.head = n
         self.event("mined", block=n)
         return n
@@ -218,15 +217,13 @@ def eth_call(call, block_tag):
     to = call["to"].lower()
     data = bytes.fromhex((call.get("data") or call.get("input"))[2:])
     sig, args = SIG_OF.get(data[:4].hex()), data[4:]
-    if to == REGISTRY and sig == "isUpdater(address,address)":
+    if to == TARGET and sig == "isUpdater(address)":
         return u256(1)
-    if to == REGISTRY and sig == "getState(uint256,uint32,uint32)":
-        # Scoped to msg.sender, like the registry: the updater reads it as the target.
-        sender = (call.get("from") or "").lower()
+    if to == TARGET and sig == "latestQuote(uint256)":
         lane = int.from_bytes(args[:32], "big")
         at = W.head if block_tag in (None, "latest", "pending") else int(block_tag, 16)
-        history = [h for h in W.state.get((sender, lane), []) if h[0] <= at]
-        return abi_state(*(history[-1][1:] if history else (0, [])))
+        history = [h for h in W.state.get((to, lane), []) if h[0] <= at]
+        return abi_quote(*(history[-1][1:] if history else (0, [])))
     if to == TARGET and sig in ("pairVaults(uint256)", "vaultFor(address,address)"):
         return address_word(VAULT)
     if to == TARGET and sig == "getPairs()":
@@ -251,7 +248,7 @@ def dispatch(method, params):
         tag = params[0]
         return W.block(W.head if tag in ("latest", "pending", "safe", "finalized") else min(int(tag, 16), W.head))
     if method == "eth_getCode":
-        return "0x6001600052" if params[0].lower() in (REGISTRY, TARGET, *TOKENS) else "0x"
+        return "0x6001600052" if params[0].lower() in (TARGET, *TOKENS) else "0x"
     if method == "eth_getTransactionCount":
         return hex(W.nonces.get(params[0].lower(), 0))
     if method == "eth_getBalance":
@@ -370,8 +367,8 @@ async def auto_mine(every):
 async def mine_on_anvil(url, every):
     """`auto_mine` against a real anvil (`--no-mining`): every `every` seconds, the updates
     the builders hold for anvil's next block are sent to it and a block is mined stamped with
-    the timestamp they were signed for (the parent's plus 12s, as the updater computes it),
-    so the registry's read-side check passes and `isActive` is true in that block. A block
+    the parent's timestamp plus 12s, the `maxTs` the updater signs them with, so PropAMM takes
+    them and `isActive` is true in that block. A block
     with no update is mined the same way, so the chain keeps moving and the updater keeps
     quoting the block after."""
     async def call(session, method, *params):
@@ -394,8 +391,7 @@ async def mine_on_anvil(url, every):
             raws = sorted(set(W.pending.pop(n + 1, {}).values()))
             if raws:
                 tx = json.loads(cast("decode-tx", raws[0]))
-                w = words(bytes.fromhex(tx["input"][2:])[4:])
-                next_ts = int.from_bytes(w[2], "big")
+                next_ts = decode_update_call(bytes.fromhex(tx["input"][2:])[4:])["max_ts"]
             # Whatever else is waiting in anvil's pool (a swap from `make swap`) goes after
             # the updates, as a builder orders its block: the pool is emptied and refilled,
             # updates first, each sender's own transactions in nonce order.

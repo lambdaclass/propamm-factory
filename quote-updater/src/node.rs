@@ -1,11 +1,10 @@
-//! `--mode node`: send `updateState` straight to the RPC and verify it by reading the lane
-//! back, for anvil, a fork, or a real network. The builder path is `quoting.rs`; this one
+//! `--mode node`: send `update` straight to the RPC and verify it by reading the pair's
+//! quote back, for anvil, a fork, or a real network. The builder path is `quoting.rs`; this one
 //! cannot withdraw what it sent, which is why breakers are refused under it (`cli.rs`).
 
 use std::time::SystemTime;
 
 use ethrex_common::{H256, U256, types::TxType};
-use ethrex_l2_common::calldata::Value;
 use ethrex_l2_sdk::{build_generic_tx, send_generic_transaction, wait_for_transaction_receipt};
 use ethrex_rpc::{
     clients::eth::{EthClient, Overrides},
@@ -15,20 +14,20 @@ use eyre::{Result, WrapErr, ensure, eyre};
 
 use crate::{
     UPDATE_GAS_LIMIT, feed,
-    landing::{get_state_calldata, runway_check},
+    landing::{decode_latest_quote, latest_quote_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
     quote_id, record,
-    rpc::{bounded, call_view, decode_return_data, raw_rpc},
+    rpc::{bounded, call_view, raw_rpc},
     update::{self, BLOCK_TIME_SECS, UpdateParams, UpdateStamp, next_block_max_fee},
 };
 
 /// wait_for_transaction_receipt polls every 2s, so this bounds the wait at ~20s per push.
 const RECEIPT_RETRIES: u64 = 10;
 
-/// Stamps, sends, and verifies one update: updateState(target, lane, ts, [delta, mid])
-/// with ts one block time ahead of the latest block, read back through getState as the
-/// target.
+/// Stamps, sends, and verifies one update: `update(lane, header, maxTs, ext, meta)` on the
+/// target, for the block after the latest with `maxTs` one block time ahead of it, read back
+/// through `latestQuote`.
 pub(crate) async fn push_update(
     client: &EthClient,
     live: &Live,
@@ -63,7 +62,6 @@ pub(crate) async fn push_update(
     let (delta, mid) = (priced.delta, priced.mid);
     let signer = &live.pair.signer;
     let params = UpdateParams {
-        registry: opts.registry,
         target: opts.target,
         lane: live.pair.lane,
         chain_id: opts.chain_id,
@@ -77,10 +75,12 @@ pub(crate) async fn push_update(
     // A failed derivation (no base fee, ts overflow) is a chain property that will never
     // heal, but unlike builder mode's loop (which fails hard) this lands in the caller's
     // per-tick catch and retries.
+    let stamp = UpdateStamp::from_parent(&parent.header)?;
     let UpdateStamp {
         ts,
         parent_base_fee,
-    } = UpdateStamp::from_parent(&parent.header)?;
+        ..
+    } = stamp;
 
     // Node mode had no mid-run runway check at all, so `signer_runway_updates` kept the +Inf
     // `build_live` seeds it with for the whole life of the process and the page-severity
@@ -136,8 +136,9 @@ pub(crate) async fn push_update(
         )?;
     }
 
-    let quote_id = opts.quote_id.then(|| U256::from(quote_id::mint()));
-    let calldata = update::update_calldata(&params, ts, priced, quote_id)?;
+    let quote_id = opts.quote_id.then(quote_id::mint);
+    let published = update::published(params.retail_delta, priced)?;
+    let calldata = update::update_calldata(&params, &stamp, published, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -158,7 +159,7 @@ pub(crate) async fn push_update(
     let tx = build_generic_tx(
         client,
         TxType::EIP1559,
-        params.registry,
+        params.target,
         signer.address(),
         calldata.into(),
         Overrides {
@@ -175,7 +176,7 @@ pub(crate) async fn push_update(
     // funds", and the address is what the operator tops up.
     let sent = send_generic_transaction(client, tx, signer)
         .await
-        .wrap_err_with(|| format!("failed to send updateState from {:#x}", signer.address()));
+        .wrap_err_with(|| format!("failed to send update from {:#x}", signer.address()));
     if opts.mine {
         // Mine even when the send failed: a transaction left sitting in the pool by an
         // earlier tick would otherwise wedge every later tick with "transaction already
@@ -197,8 +198,10 @@ pub(crate) async fn push_update(
     // mode's characteristic failure — landed in no bucket. `confirm_and_verify` still uses
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
-    if let Err(err) =
-        confirm_and_verify(client, live, opts, &params, tx_hash, ts, priced, quote_id).await
+    if let Err(err) = confirm_and_verify(
+        client, live, opts, &params, tx_hash, &stamp, published, quote_id,
+    )
+    .await
     {
         let outcome = err
             .downcast_ref::<PostSendFailure>()
@@ -251,7 +254,7 @@ impl std::fmt::Display for PostSendFailure {
 impl std::error::Error for PostSendFailure {}
 
 /// The confirm-and-verify tail of `push_update`: waits for the sent transaction's receipt,
-/// then reads the lane back the way the target would. Split out so `push_update` has one
+/// then reads the pair's quote back from the target. Split out so `push_update` has one
 /// place to classify however this ends — see the comment at its call site.
 #[allow(clippy::too_many_arguments)]
 async fn confirm_and_verify(
@@ -260,22 +263,21 @@ async fn confirm_and_verify(
     opts: &SendOpts,
     params: &UpdateParams,
     tx_hash: H256,
-    ts: u32,
-    priced: update::Priced,
-    quote_id: Option<U256>,
+    stamp: &UpdateStamp,
+    published: update::Published,
+    quote_id: Option<u64>,
 ) -> Result<()> {
-    let (delta, mid) = (priced.delta, priced.mid);
     let label = &live.pair.label;
     let receipt = wait_for_transaction_receipt(tx_hash, client, RECEIPT_RETRIES).await?;
     if !receipt.receipt.status {
         return Err(PostSendFailure {
             outcome: NodePush::Reverted,
             message: format!(
-                "updateState reverted: tx {tx_hash:#x}{}",
+                "update reverted: tx {tx_hash:#x}{}",
                 if opts.no_pin {
                     " (without pinning, an update lands only when included in the very next \
-                     block; a missed slot or delayed inclusion fails the registry's exact \
-                     timestamp match and is retried with a fresh timestamp next tick)"
+                     block; delayed inclusion fails the header's block number, a missed slot \
+                     its maxTs, and the next tick retries for a fresh block)"
                 } else {
                     ""
                 }
@@ -288,26 +290,22 @@ async fn confirm_and_verify(
         receipt.block_info.block_number
     );
 
-    // Read the state back the way the target would (getState is scoped to msg.sender).
-    let calldata = get_state_calldata(params.lane)?;
-    // Read at the update's own block: at `latest`, another writer to the same
-    // target+lane could already have overwritten it, failing a push that landed.
+    let calldata = latest_quote_calldata(params.lane)?;
+    // Read at the update's own block: at `latest`, another writer to the same pair could
+    // already have overwritten it, failing a push that landed.
     let ret = call_view(
         client,
-        params.registry,
+        params.target,
         calldata,
-        Some(params.target),
+        None,
         Some(BlockIdentifier::Number(receipt.block_info.block_number)),
     )
     .await?;
-    let got = decode_return_data("r(uint32,uint256[])", &ret)?;
-    // The registry stores the slots as sent, so every one is read back: the pair's retail
-    // delta and the quote id too, when there are.
-    let slots = update::update_slots(params.retail_delta, priced, quote_id)?
-        .into_iter()
-        .map(Value::Uint)
-        .collect();
-    let want = vec![Value::Uint(ts.into()), Value::Array(slots)];
+    let (header, ext) = decode_latest_quote(&ret)
+        .ok_or_else(|| eyre!("latestQuote returned something other than (uint256, uint256[])"))?;
+    // `meta`, and with it the quote id, is not stored: the quote is all there is to compare.
+    let got = update::decode_quote(header, &ext);
+    let want = Some((stamp.block, published));
     if got != want {
         return Err(PostSendFailure {
             outcome: NodePush::Mismatch,
@@ -324,13 +322,13 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
-    let retail = params.retail_delta.map_or(String::new(), |retail| {
-        format!(" retail delta {}", retail.describe())
-    });
+    let (delta, mid, retail_delta) = published;
+    let retail = retail_delta.map_or(String::new(), |retail| format!(", retail delta {retail}"));
     tracing::info!(
-        "[{label}] verified via getState as {:#x}: lane {} -> slots = [{delta}, {mid}] at timestamp {ts}{retail}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid}{retail} for block {}{id}",
         params.target,
-        params.lane
+        params.lane,
+        stamp.block
     );
     Ok(())
 }
@@ -357,11 +355,11 @@ mod tests {
     fn post_send_failure_renders_unchanged_and_downcasts_back_to_its_outcome() {
         let err: eyre::Report = PostSendFailure {
             outcome: NodePush::Reverted,
-            message: "updateState reverted: tx 0x00".to_owned(),
+            message: "update reverted: tx 0x00".to_owned(),
         }
         .into();
-        assert_eq!(err.to_string(), "updateState reverted: tx 0x00");
-        assert_eq!(format!("{err:#}"), "updateState reverted: tx 0x00");
+        assert_eq!(err.to_string(), "update reverted: tx 0x00");
+        assert_eq!(format!("{err:#}"), "update reverted: tx 0x00");
         assert_eq!(
             err.downcast_ref::<PostSendFailure>().map(|f| f.outcome),
             Some(NodePush::Reverted)
@@ -433,7 +431,6 @@ mod tests {
         .unwrap()
         .live;
         let opts = SendOpts {
-            registry: Address::from_slice(&[0x11; 20]),
             target: Address::from_slice(&[0x77; 20]),
             chain_id: 1,
             no_pin: false,
@@ -533,7 +530,6 @@ mod tests {
         .unwrap()
         .live;
         let opts = SendOpts {
-            registry: Address::from_slice(&[0x11; 20]),
             target: Address::from_slice(&[0x77; 20]),
             chain_id: 1,
             no_pin: false,

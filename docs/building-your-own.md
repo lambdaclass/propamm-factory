@@ -58,8 +58,8 @@ What to know:
   when the change took a builder out of its list) and reports the reload partial. A panic in any of them counts as that failure, not as the process's.
 - **The core still decides.** A pricer can refuse (`Refusal::new`, counted under the reason
   it declared), and the core withdraws anything unpublishable whatever a pricer returns: a
-  spread of a whole unit or more, a zero mid, or a mid the contract cannot store (over 216
-  bits), each counted under its own `reason`. Where a mid may be is the pair's
+  spread of a whole unit or more, a spread that does not fit the quote header's 64 bits, or
+  a zero mid, each counted under its own `reason`. Where a mid may be is the pair's
   `min_mid`/`max_mid` band, an absolute range in lane orientation that applies to every
   kind alike. On a pair with a market it judges the market's mid as well as yours, so the
   pair stops when the market leaves the band even if your mid does not; a kind with a bound
@@ -234,8 +234,9 @@ What to know:
   pair's lane withdraws its quote at every builder on its next tick, with no reload, no RPC
   call and no other pair's check in the way, and no wait for a change in flight. It is then
   written to the config file as `halted = true` with `halt_reason` beside it, so no later
-  reload undoes it and it survives a restart (a `Latch` trip is cleared by the pair's re-arm
-  and by any restart, so a kill switch is never built on one). A resume is a checked change
+  reload undoes it and it survives a restart (inside an enclave, a restart the host does
+  not boot with an older config: see [enclave.md](enclave.md); a `Latch` trip is cleared by
+  the pair's re-arm and by any restart, so a kill switch is never built on one). A resume is a checked change
   like any other. The file is rewritten in full in the backoffice's canonical form, so
   comments in it are not kept, and both are refused in `--mode node`. The handle's
   `rearm(tokens)` is how a binary brings back a pair its circuit breaker (or any trip)

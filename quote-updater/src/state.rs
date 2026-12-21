@@ -312,7 +312,9 @@ async fn write_halt(
         blocking(move || {
             let before = std::fs::read(&inner.path).ok();
             let (written, note) = with_file_settings(&recorded, before.as_deref(), &inner.path);
-            crate::config::write_raw_atomically(&inner.path, &written).map(|()| note)
+            // A halt is committed as it is written, so it is handed to the host at once.
+            crate::config::write_raw_atomically(&inner.path, &written)
+                .map(|()| (note, crate::config::persist(&inner.path)))
         })
         .await
         .unwrap_or_else(|_| Err(eyre::eyre!("the pusher is stopping")))
@@ -326,7 +328,18 @@ async fn write_halt(
 
     let line = format!("{what}; its quote is withdrawn at every builder");
     match wrote {
-        Ok(note) => {
+        // Inside an enclave, a halt the host could not be handed is in force here and gone at
+        // the next restart, which starts from the host's copy: told as partial, like a file
+        // that could not be written.
+        Ok((note, crate::config::Persisted::NotToTheHost)) => {
+            let note = note
+                .map(|note| format!(" Note: {note}."))
+                .unwrap_or_default();
+            let line = format!("{line}.{note} {}", crate::config::NOT_PERSISTED);
+            tracing::warn!("{by} {line}");
+            Err(ReloadFailure::Partial(line))
+        }
+        Ok((note, crate::config::Persisted::Yes)) => {
             tracing::info!("{by} {line}");
             let note = note
                 .map(|note| format!(" Note: {note}."))
@@ -476,7 +489,9 @@ async fn make(
 ) -> Result<String, ReloadFailure> {
     // Written before the service sees it, so the file is never behind what runs, and a
     // file that cannot be written refuses the change before anything moves. The bytes
-    // it replaces are kept, so a rejection puts them back exactly, comments and all.
+    // it replaces are kept, so a rejection puts them back exactly, comments and all. Not
+    // handed to the host yet: the service may still refuse it, and a config the host holds
+    // is one it can boot the enclave from.
     let (before, note) = {
         let (inner, candidate) = (Arc::clone(&inner), Arc::clone(&candidate));
         blocking(move || {
@@ -497,19 +512,32 @@ async fn make(
     match converge(&inner.reloads, Arc::clone(&candidate), Vec::new()).await {
         Ok(summary) => {
             inner.commit_change(&previous, candidate);
-            tracing::info!("{by} {what}; {summary}");
-            Ok(format!("{what}. {summary}{note}"))
+            match persist(&inner).await {
+                None => {
+                    tracing::info!("{by} {what}; {summary}");
+                    Ok(format!("{what}. {summary}{note}"))
+                }
+                // Live, and lost at the next restart: told as partial, so it is not mistaken
+                // for done.
+                Some(temporary) => {
+                    tracing::warn!("{by} {what}; {summary}, not persisted to the host");
+                    Err(ReloadFailure::Partial(format!(
+                        "{what}. {summary}{note}{temporary}"
+                    )))
+                }
+            }
         }
         // Kept: the converge stopped, started and restarted what it could, so the new
         // config already describes those lanes, and dropping it would have the next
         // reload undo them (a halt, say, lifted by an unrelated change).
         Err(ReloadFailure::Partial(summary)) => {
             inner.commit_change(&previous, candidate);
+            let temporary = persist(&inner).await.unwrap_or_default();
             tracing::warn!("{by} {what}; applied in part, the change is kept: {summary}");
             Err(ReloadFailure::Partial(format!(
                 "{what}, but the reload applied in part: {summary}. The change is kept, \
                  live on every pair the reload reached; the next reload retries the \
-                 rest.{note}"
+                 rest.{note}{temporary}"
             )))
         }
         Err(refused @ (ReloadFailure::Rejected(_) | ReloadFailure::Fault(_))) => {
@@ -529,6 +557,8 @@ async fn make(
                 ReloadFailure::Rejected(err) | ReloadFailure::Partial(err) => (err, false),
             };
             tracing::warn!("{by} {what} REJECTED, nothing changed: {err}");
+            // Nothing to hand the host: it was never handed the rejected change, so its copy
+            // is still the config put back here.
             let write_err = match restored {
                 Ok(Ok(())) => {
                     let line = format!("{what} was rejected and nothing changed: {err}");
@@ -549,6 +579,19 @@ async fn make(
             )))
         }
     }
+}
+
+/// Hands the committed config to the host ([`crate::config::persist`]), off the async
+/// threads, still under the edit lock its caller holds, so the host is handed configs in the
+/// order they were committed. `None` once handed (or with no host to hand it to); else the
+/// warning a change's line ends with, that it lasts only until the next restart.
+async fn persist(inner: &Arc<Inner>) -> Option<String> {
+    let inner = Arc::clone(inner);
+    let persisted = blocking(move || crate::config::persist(&inner.path))
+        .await
+        // The runtime is going down, and the config was not handed.
+        .unwrap_or(crate::config::Persisted::NotToTheHost);
+    persisted.warning().map(|warning| format!(" {warning}"))
 }
 
 /// What a change writes to the file: `candidate`, with the `target` and `[settings]` the
@@ -1140,6 +1183,120 @@ api_key = "k"
                 & 0o777;
             assert_eq!(mode, 0o600, "the config holds builder API keys");
         }
+    }
+
+    /// Answers each request in turn with the next of `verdicts`.
+    fn service_each(
+        mut requests: mpsc::Receiver<ReloadRequest>,
+        verdicts: Vec<Result<String, ReloadFailure>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for verdict in verdicts {
+                let request = requests.recv().await.expect("a reload must be requested");
+                let _ = request.reply.send(verdict);
+            }
+        })
+    }
+
+    /// Inside an enclave the host keeps the config the next boot starts from, and is handed
+    /// only configs that ran: a change once the service has taken it, in whole or in part,
+    /// and never a candidate the service refused, which the host could otherwise boot later
+    /// though the operator was told nothing changed.
+    #[tokio::test]
+    async fn the_host_is_handed_a_change_only_once_it_is_committed() {
+        let (shared, requests) = on_disk("host-committed");
+        crate::config::test_host::attach(shared.path(), true);
+        let service = service_each(
+            requests,
+            vec![
+                Err(ReloadFailure::Rejected("preflight failed".to_owned())),
+                Ok("reload: 1 restarted".to_owned()),
+                Err(ReloadFailure::Partial(
+                    "reload: 1 restarted, 1 failed".to_owned(),
+                )),
+            ],
+        );
+
+        let err = shared.change("test:", set_deviation).await.unwrap_err();
+        assert!(
+            matches!(&err, Refused::Reload(ReloadFailure::Rejected(_))),
+            "{err:?}"
+        );
+        assert!(
+            crate::config::test_host::handed(shared.path()).is_empty(),
+            "a refused candidate never reaches the host"
+        );
+
+        shared.change("test:", set_deviation).await.unwrap();
+        let handed = crate::config::test_host::handed(shared.path());
+        assert_eq!(handed, [std::fs::read(shared.path()).unwrap()]);
+
+        let err = shared
+            .change("test:", |config: &mut RawConfig| {
+                config.pairs[0].max_deviation = Some("0.03".to_owned());
+                Ok::<_, eyre::Report>("edited again".to_owned())
+            })
+            .await
+            .unwrap_err();
+        let Refused::Reload(ReloadFailure::Partial(line)) = err else {
+            panic!("{err:?}")
+        };
+        assert!(!line.contains("NOT persisted"), "{line}");
+        let handed = crate::config::test_host::handed(shared.path());
+        assert_eq!(handed.len(), 2, "a change kept in part is handed over too");
+        assert_eq!(handed[1], std::fs::read(shared.path()).unwrap());
+        service.await.unwrap();
+    }
+
+    /// With the link to the host down, a change the service takes and a halt are both kept
+    /// and in force, and told as partial, since the next restart starts without them; a
+    /// change the service refuses is the plain rejection it is anywhere, since the host's
+    /// copy was never handed it.
+    #[tokio::test]
+    async fn with_the_host_gone_a_change_or_a_halt_is_kept_and_told_partial() {
+        let (shared, requests) = on_disk("host-gone");
+        crate::config::test_host::attach(shared.path(), false);
+        let service = service_each(
+            requests,
+            vec![
+                Ok("reload: 1 restarted".to_owned()),
+                Err(ReloadFailure::Rejected("preflight failed".to_owned())),
+            ],
+        );
+
+        let err = shared.change("test:", set_deviation).await.unwrap_err();
+        let Refused::Reload(ReloadFailure::Partial(line)) = err else {
+            panic!("{err:?}")
+        };
+        assert!(line.contains(crate::config::NOT_PERSISTED), "{line}");
+        assert_eq!(
+            shared.snapshot().pairs[0].max_deviation.as_deref(),
+            Some("0.02"),
+            "the change is kept"
+        );
+
+        let err = shared
+            .change("test:", |config: &mut RawConfig| {
+                config.pairs[0].max_deviation = Some("0.03".to_owned());
+                Ok::<_, eyre::Report>("edited again".to_owned())
+            })
+            .await
+            .unwrap_err();
+        let Refused::Reload(ReloadFailure::Rejected(line)) = err else {
+            panic!("a rejection, not a fault: {err:?}")
+        };
+        assert!(line.contains("nothing changed"), "{line}");
+        assert!(!line.contains("NOT persisted"), "{line}");
+        service.await.unwrap();
+
+        let err = halt_it(&shared).await.unwrap_err();
+        let Refused::Reload(ReloadFailure::Partial(line)) = err else {
+            panic!("{err:?}")
+        };
+        assert!(line.contains("withdrawn at every builder"), "{line}");
+        assert!(line.contains(crate::config::NOT_PERSISTED), "{line}");
+        assert!(shared.snapshot().pairs[0].halted, "the halt is in force");
+        assert!(crate::config::test_host::handed(shared.path()).is_empty());
     }
 
     /// A caller that stops waiting (a client that hung up, a timeout around a kill switch)

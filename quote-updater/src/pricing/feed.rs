@@ -14,7 +14,7 @@ use super::{
     BoxFuture, BuildCtx, Diagnostics, Factory, FormField, PairShape, Pricer, PricerOutput, Refusal,
     TickCtx,
 };
-use crate::{ensure_fits_216_bits, update::UnusableKind};
+use crate::{ensure_fits_header, update::UnusableKind};
 
 /// The `feed` stanza. `delta` is the half-spread to publish; blank publishes the book's own
 /// `(ask − bid) / (ask + bid)`, which is only allowed for a single source: there is one book
@@ -201,7 +201,7 @@ impl Pricer for FeedPricer {
                 market.delta.max(floor)
             }
         };
-        ensure_fits_216_bits(delta)
+        ensure_fits_header(delta)
             .map_err(|err| Refusal::core(UnusableKind::DeltaOverflow, format!("{err:#}")))?;
         Ok(PricerOutput::new(delta, market.mid))
     }

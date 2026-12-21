@@ -167,16 +167,16 @@ published.
 
 ## What it costs
 
-Gas, measured with a mock registry and mock tokens:
+Gas, measured with mock tokens:
 
 - A swap or a quote from any other caller pays one more storage read, to see that its caller
-  is not a Facilitator: about 2,200 gas cold, about 230 warm.
-- A retail swap through the Facilitator costs about 128,500 gas, against about 69,000 for a
+  is not a Facilitator: about 2,500 gas cold, about 500 warm.
+- A retail swap through the Facilitator costs about 128,200 gas, against about 66,500 for a
   plain `swap`. The difference is taking the input from the user, recovering the signer, the
-  PropAMM's question to the Facilitator, the nonce's storage word and one more log.
-
-The retail delta itself rides in the price update the pair already sends and adds no storage
-write.
+  PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word
+  and one more log.
+- The retail delta rides in the price update the pair already sends, as one more `ext` word:
+  an update with one costs about 19,300 gas, against about 13,800 without.
 
 ## Setting it up
 

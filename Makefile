@@ -54,24 +54,10 @@ RPC_URL := http://localhost:8545
 ANVIL_KEY := 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 ANVIL_ADDR := 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 
-# PropAMM reads prices from the PUR (priority update registry). The address is per-instance
-# now (see src/PropAMM.sol), so this is the one `script/Deploy.s.sol` creates against and must
-# match its ORACLE constant. A plain anvil has no code there, so `make local` deploys the real
-# registry from $(PUR_REPO) and copies its runtime code into this address with anvil_setCode.
-PUR_ADDR := 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81
-PUR_REPO := https://github.com/flashbots/priority-update-registry.git
-
-# Registry constructor arguments: how far an update's timestamp may lag/lead block.timestamp
-# at write time (seconds). Generous on purpose so local pushes never fail the write-time check;
-# the read-time window is PropAMM's own and is zero regardless of these: a price is only
-# readable in the block it was stamped for.
-PUR_MAX_UPDATE_AGE := 86400
-PUR_MAX_UPDATE_LEAD_TIME := 86400
-
-# Where the factory lands on a fresh anvil: the deployer is anvil account 0, the temporary
-# registry deploy takes nonce 0, and the factory deploy is nonce 1, which always creates at
-# this address. Verified against the chain below, not trusted.
-LOCAL_FACTORY := 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512
+# Where the factory lands on a fresh anvil: the deployer is anvil account 0, and the factory
+# deploy is its first transaction (nonce 0), which always creates at this address. Verified
+# against the chain below, not trusted.
+LOCAL_FACTORY := 0x5FbDB2315678afecb367f032d93F642f64180aa3
 
 # The first PropAMM, created through the factory by the deploy script. PropAMM is UUPS, so an
 # instance is an ERC1967 proxy whose CREATE2 address derives from the proxy bytecode and its
@@ -86,9 +72,30 @@ PROPAMM_LOOKUP = $$(cast call $(LOCAL_FACTORY) 'allPropAMMs(uint256)(address)' 0
 USDC := 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 USDT := 0xdAC17F958D2ee523a2206206994597C13D831ec7
 
-# The pair's lane index in the registry: keccak256 of the two concatenated addresses.
-# Lazily expanded on purpose: the $$(...) must run in each recipe's shell.
+# The pair's key, which PropAMM stores its quote under: keccak256 of the two concatenated
+# addresses, in address order. Lazily expanded on purpose: the $$(...) must run in each
+# recipe's shell.
 USDC_USDT_LANE = $$(cast keccak $$(cast concat-hex $(USDC) $(USDT)))
+
+# $(1) a variable's name, $(2) its value: refuses anything but a plain non-negative decimal
+# whose whole part fits 192 bits, so scaling it by 1e18 stays under 256. The nix shell's
+# cast to-wei wraps past 256 bits, and takes negatives, without an error.
+check_decimal = V='$(2)'; case "$$V" in ''|.*|*[!0-9.]*|*.*.*) \
+	echo "$(1)=$(2) is not a plain non-negative decimal" >&2; exit 1;; esac; \
+	cast abi-encode 'f(uint192)' "$${V%%.*}" >/dev/null 2>&1 || { echo "$(1)=$(2) is too large" >&2; exit 1; }
+
+# Sets HEADER and EXT, `update`'s header and ext quoting PRICE and DELTA for the block after
+# the latest. The header packs block (48 bits), version 1, flags (8), delta (64) and mid (128);
+# a mid past 128 bits goes in EXT under FLAG_WIDE_MID (1), with zero in the header's field, as
+# quote-updater's encode_quote does. cast refuses a field too wide for its place; the contract
+# refuses a zero mid or a delta of 1 or more.
+SET_QUOTE = $(call check_decimal,PRICE,$(PRICE)); $(call check_decimal,DELTA,$(DELTA)); \
+	MID=$$(cast to-wei $(PRICE) ether); DELTA_WEI=$$(cast to-wei $(DELTA) ether); \
+	BLOCK=$$(cast block-number --rpc-url $(RPC_URL)); \
+	if cast abi-encode 'f(uint128)' $$MID >/dev/null 2>&1; then FLAGS=0; INLINE_MID=$$MID; EXT='[]'; \
+	else cast abi-encode 'f(uint256)' $$MID >/dev/null; FLAGS=1; INLINE_MID=0; EXT="[$$MID]"; fi; \
+	HEADER=$$(cast abi-encode --packed 'f(uint48,uint8,uint8,uint64,uint128)' \
+	  $$(( BLOCK + 1 )) 1 $$FLAGS $$DELTA_WEI $$INLINE_MID)
 
 # Extra tokens the multi-pair fork test quotes.
 WETH := 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
@@ -111,7 +118,7 @@ VAULT_ADDRESS ?= 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
 TRADER_ADDR := 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
 TRADER_KEY = $(call anvil_key,2)
 
-# What updates publish, in human units: PropAMM reads slots = [delta, mid] with mid the
+# What updates publish, in human units: PropAMM reads a header's delta and mid, with mid the
 # pair price at 1e18 (PRICE_SCALE) and delta the spread fraction discounted off it at
 # 1e18 (SPREAD_SCALE; 0.0005 = 5 basis points). PRICE and DELTA are plain decimals here;
 # recipes scale them with cast to-wei. amountOut ≈ amountIn * PRICE before the spread.
@@ -171,13 +178,10 @@ test: build
 # One bug planted in the contracts at a time, and the tests have to fail for each: a mutant
 # that survives is a line no test depends on. Works on a copy, and takes a few minutes.
 mutants: deps
+	python3 contracts/test/mutation/test_run_mutants.py
 	python3 contracts/test/mutation/run_mutants.py
 
-.local/priority-update-registry:
-	mkdir -p .local
-	git clone --depth 1 --recurse-submodules --shallow-submodules $(PUR_REPO) $@
-
-local: local-down build .local/priority-update-registry
+local: local-down build
 	mkdir -p .local
 	@# no-mining: transactions queue in the pool and only land when a block is explicitly
 	@# mined with anvil_mine. fifo executes them in arrival order (default is by gas price),
@@ -188,18 +192,7 @@ local: local-down build .local/priority-update-registry
 	@# never produces on its own, so automine is switched on for the setup transactions and
 	@# back off at the end, leaving the chain in no-mining mode for actual use.
 	cast rpc anvil_setAutomine true --rpc-url $(RPC_URL)
-	@# Registry first: PropAMM's initialize authorizes each of its price updaters by calling
-	@# addUpdater on the registry it is created against, so that registry's code must be there
-	@# before any PropAMM is created. Deploy it normally, then copy its runtime code
-	@# (constructor immutables baked in) onto that address. The original sits unused.
-	set -e; PUR_TMP=$$(cd .local/priority-update-registry && forge create \
-		src/PrioUpdateRegistry.sol:PrioUpdateRegistry --broadcast \
-		--rpc-url $(RPC_URL) --private-key $(ANVIL_KEY) \
-		--constructor-args $(PUR_MAX_UPDATE_AGE) $(PUR_MAX_UPDATE_LEAD_TIME) \
-		| awk '/Deployed to:/ {print $$3}'); \
-	cast rpc anvil_setCode $(PUR_ADDR) "$$(cast code $$PUR_TMP --rpc-url $(RPC_URL))" \
-		--rpc-url $(RPC_URL)
-	@# Token code next, also before any PropAMM: `_addPair` refuses a pair token without
+	@# Token code first, before any PropAMM: `_addPair` refuses a pair token without
 	@# code, so the mintable mock ERC20 has to be at both mainnet token addresses before
 	@# Deploy.s.sol lists USDC/USDT. anvil_setCode is not a transaction, so the deployer's
 	@# nonce, and with it LOCAL_FACTORY, stays where it was.
@@ -242,17 +235,16 @@ local: local-down build .local/priority-update-registry
 	cast rpc anvil_stopImpersonatingAccount $(VAULT_ADDRESS) --rpc-url $(RPC_URL)
 	cast rpc anvil_setAutomine false --rpc-url $(RPC_URL)
 	$(MAKE) update-price
-	@# Sanity checks through the real registry: isActive and quote both require the stored
-	@# timestamp to equal block.timestamp exactly, which the update above was stamped for.
-	@# isActive also requires the vault to hold USDT, as minted above.
+	@# Sanity checks: isActive and quote both require a quote for this very block, which the
+	@# update above was sent for. isActive also requires the vault to hold USDT, as minted above.
 	@set -e; PROP=$(PROPAMM_LOOKUP); \
 	test "$$(cast call $$PROP 'isActive(address,address)(bool)' \
 		$(USDC) $(USDT) --rpc-url $(RPC_URL))" = "true" || { \
-		echo "isActive() is false: the pushed update's timestamp does not match chain time, or the vault holds no USDT."; \
+		echo "isActive() is false: the pushed update is not for this block, or the vault holds no USDT."; \
 		exit 1; }; \
 	test "$$(cast call $$PROP 'quote(address,address,uint256)(uint256)' \
 		$(USDC) $(USDT) 100 --rpc-url $(RPC_URL))" = "100" || { \
-		echo "quote() through the registry did not return the expected value."; exit 1; }
+		echo "quote() did not return the expected value."; exit 1; }
 	@# End-to-end swap: the trader starts with USDC only, so after swapping 100 at price 1
 	@# their USDT balance is exactly 100.
 	$(MAKE) swap AMOUNT=100
@@ -265,13 +257,11 @@ local: local-down build .local/priority-update-registry
 
 update-price:
 	set -e; PROP=$(PROPAMM_LOOKUP); \
-	MID=$$(cast to-wei $(PRICE) ether); D=$$(cast to-wei $(DELTA) ether); \
 	TS=$$(( $$(cast block latest -f timestamp --rpc-url $(RPC_URL)) + 12 )); \
+	$(SET_QUOTE); \
 	cast rpc evm_setNextBlockTimestamp $$TS --rpc-url $(RPC_URL); \
-	cast send $(PUR_ADDR) 'updateState(address,uint256,uint32,uint256[])' \
-		$$PROP \
-		$(USDC_USDT_LANE) \
-		$$TS "[$$D,$$MID]" \
+	cast send $$PROP 'update(uint256,uint256,uint64,uint256[],bytes)' \
+		$(USDC_USDT_LANE) $$HEADER $$TS "$$EXT" 0x \
 		--async --private-key $(ANVIL_KEY) --rpc-url $(RPC_URL); \
 	cast rpc anvil_mine --rpc-url $(RPC_URL)
 
@@ -279,16 +269,15 @@ swap:
 	@# With `make quickstart` running (its fake builders leave a pid in .local/mocks.pid), the
 	@# next block they mine includes this swap after that block's update, so the swap just
 	@# waits for it. On a bare `make local`, nothing mines: a price is pushed for the block
-	@# (a price is only good for the block stamped with its timestamp), and the block is
-	@# mined here.
+	@# (a price is only good for the block its header names), and the block is mined here.
 	set -e; PROP=$(PROPAMM_LOOKUP); \
 	if [ -f .local/mocks.pid ] && kill -0 $$(cat .local/mocks.pid) 2>/dev/null; then WAIT=1; fi; \
 	if [ -z "$$WAIT" ]; then \
-	  MID=$$(cast to-wei $(PRICE) ether); D=$$(cast to-wei $(DELTA) ether); \
 	  TS=$$(( $$(cast block latest -f timestamp --rpc-url $(RPC_URL)) + 12 )); \
+	  $(SET_QUOTE); \
 	  cast rpc evm_setNextBlockTimestamp $$TS --rpc-url $(RPC_URL); \
-	  cast send $(PUR_ADDR) 'updateState(address,uint256,uint32,uint256[])' \
-	    $$PROP $(USDC_USDT_LANE) $$TS "[$$D,$$MID]" \
+	  cast send $$PROP 'update(uint256,uint256,uint64,uint256[],bytes)' \
+	    $(USDC_USDT_LANE) $$HEADER $$TS "$$EXT" 0x \
 	    --async --private-key $(ANVIL_KEY) --rpc-url $(RPC_URL) >/dev/null; \
 	fi; \
 	NONCE=$$(cast nonce $(TRADER_ADDR) --rpc-url $(RPC_URL)); \
@@ -317,7 +306,7 @@ local-down:
 
 
 # Keep the local pair's price fresh with the library's built-in models (no code of yours):
-# one updateState transaction per INTERVAL seconds, mining a block each (`--mine`).
+# one update transaction per INTERVAL seconds, mining a block each (`--mine`).
 #   make price-service                  push PRICE (default 1) for USDC/USDT every 12s, while
 #                                       Binance's USDCUSDT sits within SERVICE_DELTA of it
 #   make price-service SYMBOL=USDCUSDT  stream Binance's live mid and spread instead
@@ -326,7 +315,7 @@ price-service:
 		echo "No factory at $(RPC_URL): run 'make local' first."; exit 1; }
 	@$(call write_updater_config,$(PROPAMM_LOOKUP),.local/local.toml)
 	$(PUSHER_KEY_ENV)=$(ANVIL_KEY) cargo run -q -p quote-updater --example minimal -- --mode node \
-		--config .local/local.toml --rpc-url $(RPC_URL) --registry $(PUR_ADDR) --interval $(INTERVAL) --mine
+		--config .local/local.toml --rpc-url $(RPC_URL) --interval $(INTERVAL) --mine
 
 # The whole thing on a laptop: `make local`, then the two fake builders from e2e/ (they
 # include each block's update in the block they mine on anvil, every 12s), Prometheus and
@@ -357,8 +346,8 @@ quickstart: local
 	until grep -q READY .local/mocks.log 2>/dev/null; do sleep 0.2; done; \
 	echo "backoffice API http://127.0.0.1:8088/api/   grafana http://127.0.0.1:3000   prometheus http://127.0.0.1:9090"; \
 	echo "backoffice front end: 'make backoffice-ui' in another terminal, then http://127.0.0.1:8090"; \
-	cd example && $(PUSHER_KEY_ENV)=$(ANVIL_KEY) ./target/debug/my-propamm --config .local.toml --registry $(PUR_ADDR) --check && \
-	$(PUSHER_KEY_ENV)=$(ANVIL_KEY) ./target/debug/my-propamm --config .local.toml --registry $(PUR_ADDR)
+	cd example && $(PUSHER_KEY_ENV)=$(ANVIL_KEY) ./target/debug/my-propamm --config .local.toml --check && \
+	$(PUSHER_KEY_ENV)=$(ANVIL_KEY) ./target/debug/my-propamm --config .local.toml
 
 # The backoffice's front end (backoffice-ui/) for the backoffice `make quickstart` runs:
 # Vite's dev server on http://127.0.0.1:8090, with /api proxied to http://127.0.0.1:8088 (or

@@ -1,6 +1,6 @@
 //! A pair's retail delta: the half-spread a swap pays in place of `delta` when a retail venue
-//! has vouched for it (`Facilitator.swap`). It rides in slot 0 above `delta`, so it adds no
-//! slot to the update.
+//! has vouched for it (`Facilitator.swap`). It travels as one `ext` word of the quote, under
+//! the header's `FLAG_RETAIL_DELTA`.
 //!
 //! ```toml
 //! # 2 bp for retail flow, whatever `delta` everyone else is paying.
@@ -8,17 +8,11 @@
 //! ```
 
 use ethrex_common::U256;
-use eyre::{Result, bail, ensure};
+use eyre::{Result, ensure};
 
 use crate::feed::{format_scaled, parse_decimal_scaled};
 
-/// `delta` keeps the low 64 bits of slot 0, which hold any fraction below one.
-const DELTA_BITS: usize = 64;
-/// Where slot 0 holds the retail delta, as `PropAMM.RETAIL_SHIFT` reads it.
-const RETAIL_SHIFT: usize = 64;
-/// The bit that says a retail delta is there, so one of zero can be told from none.
-const RETAIL_SET: u64 = 1 << 31;
-/// A retail delta is published in millionths, so the fraction it is written as has six
+/// A retail delta is configured in millionths, so the fraction it is written as has six
 /// decimals.
 const RETAIL_DECIMALS: u32 = 6;
 
@@ -53,24 +47,15 @@ impl RetailDelta {
         format_scaled(U256::from(self.0), RETAIL_DECIMALS)
     }
 
-    /// Slot 0 of an update: `delta` with the retail delta above it, where `PropAMM._pricing`
-    /// reads it. Never below how far `mid` sits from `feed_mid`, so a skewed mid cannot put a
-    /// retail price on the wrong side of the market. Never above the `delta` it is published
-    /// with, which the contract refuses to price retail from: a block whose `delta` has come
-    /// in under the pair's `retail_delta` publishes that `delta` for retail too, rounded down
-    /// to the millionth.
-    pub(crate) fn pack(self, delta: U256, mid: U256, feed_mid: U256) -> Result<U256> {
-        if delta >> DELTA_BITS != U256::zero() {
-            bail!(
-                "delta {delta} does not fit in its {DELTA_BITS} bits of slot 0, below the retail \
-                 delta"
-            );
-        }
-        let delta_millionths = delta.as_u64() / 10u64.pow(crate::PRICE_DECIMALS - RETAIL_DECIMALS);
-        let retail = u64::from(self.0)
-            .max(skew_millionths(mid, feed_mid)?)
-            .min(delta_millionths);
-        Ok(delta | (U256::from(RETAIL_SET | retail) << RETAIL_SHIFT))
+    /// The retail delta a quote publishes, at the price scale like `delta`. Never below how far
+    /// `mid` sits from `feed_mid`, so a skewed mid cannot put a retail price on the wrong side of
+    /// the market. Never above the `delta` it is published with, which the contract refuses: a
+    /// block whose `delta` has come in under the pair's `retail_delta` publishes that `delta`
+    /// for retail too.
+    pub(crate) fn effective(self, priced: crate::update::Priced) -> Result<U256> {
+        let millionths = u64::from(self.0).max(skew_millionths(priced.mid, priced.feed_mid)?);
+        let scale = U256::exp10((crate::PRICE_DECIMALS - RETAIL_DECIMALS) as usize);
+        Ok((U256::from(millionths) * scale).min(priced.delta))
     }
 }
 
@@ -100,59 +85,46 @@ mod tests {
         parse_decimal_scaled(text, crate::PRICE_DECIMALS).unwrap()
     }
 
-    /// The retail delta `pack` publishes for this `delta`, `mid` and `feed_mid`, in millionths.
-    fn published(retail: RetailDelta, delta: &str, mid: &str, feed_mid: &str) -> u64 {
-        let slot0 = retail
-            .pack(price(delta), price(mid), price(feed_mid))
-            .unwrap();
-        (slot0 >> RETAIL_SHIFT).as_u64() ^ RETAIL_SET
+    /// The retail delta `effective` publishes for this `delta`, `mid` and `feed_mid`.
+    fn published(retail: RetailDelta, delta: &str, mid: &str, feed_mid: &str) -> U256 {
+        retail
+            .effective(crate::update::Priced {
+                delta: price(delta),
+                mid: price(mid),
+                feed_mid: price(feed_mid),
+            })
+            .unwrap()
     }
 
-    /// The slot 0 for `delta = 5 bp` and `retail_delta = 2 bp`: the value
-    /// `contracts/test/PropAMMRetail.t.sol` pins too, so the two encoders cannot drift apart.
+    /// `retail_delta = "0.0002"` publishes 2 bp at the price scale, the word
+    /// `contracts/test/PropAMMRetail.t.sol` pins too.
     #[test]
-    fn the_retail_delta_is_packed_where_the_contract_reads_it() {
-        let delta = U256::from(500_000_000_000_000u64);
+    fn a_retail_delta_is_published_at_the_price_scale() {
         let retail = RetailDelta::parse("0.0002").unwrap();
         assert_eq!(retail, RetailDelta(200));
-        let slot0 = retail.pack(delta, price("1000"), price("1000")).unwrap();
         assert_eq!(
-            slot0,
-            U256::from_dec_str("39614084946481483538682298368").unwrap()
+            published(retail, "0.0005", "1000", "1000"),
+            U256::from(0xb5e6_20f4_8000u64)
         );
-        assert_eq!(slot0 & U256::from(u64::MAX), delta);
-        assert_eq!(slot0 >> RETAIL_SHIFT, U256::from(RETAIL_SET | 200));
-
-        // A retail delta of zero is still one: the bit that says so is set.
-        let zero = RetailDelta(0)
-            .pack(delta, price("1000"), price("1000"))
-            .unwrap();
-        assert_eq!(zero >> RETAIL_SHIFT, U256::from(RETAIL_SET));
+        assert_eq!(
+            published(RetailDelta(0), "0.0005", "1000", "1000"),
+            U256::zero()
+        );
     }
 
-    /// The contract refuses to price retail from a retail delta above `delta`, so one is
-    /// never published: a block whose `delta` is below it publishes `delta`, rounded down.
+    /// The contract refuses a retail delta above `delta`, so one is never published: a block
+    /// whose `delta` is below it publishes `delta`, to the wei.
     #[test]
     fn a_retail_delta_is_never_published_above_delta() {
         let published = |delta: &str| published(RetailDelta(200), delta, "1000", "1000");
-        assert_eq!(published("0.0005"), 200);
-        assert_eq!(published("0.0002"), 200);
-        assert_eq!(published("0.00015"), 150);
+        assert_eq!(published("0.0005"), price("0.0002"));
+        assert_eq!(published("0.0002"), price("0.0002"));
+        assert_eq!(published("0.00015"), price("0.00015"));
         assert_eq!(
             published("0.000150999999999999"),
-            150,
-            "rounded down, not up past delta"
+            price("0.000150999999999999")
         );
-        assert_eq!(published("0"), 0);
-
-        let wide = U256::one() << DELTA_BITS;
-        let err = RetailDelta(200)
-            .pack(wide, price("1000"), price("1000"))
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("does not fit in its 64 bits of slot 0"),
-            "{err:#}"
-        );
+        assert_eq!(published("0"), U256::zero());
     }
 
     /// A mid skewed off the market by more than the retail delta would put one retail price
@@ -162,14 +134,14 @@ mod tests {
     fn a_retail_delta_is_never_below_the_skew() {
         let published = |mid: &str| published(RetailDelta(200), "0.001", mid, "1000");
         // Skewed down 5 bp: retail selling at 999.5 / (1 - 0.0005) = 1000, not below it.
-        assert_eq!(published("999.5"), 500);
+        assert_eq!(published("999.5"), price("0.0005"));
         // Skewed up: 0.5 / 1000.5 is 499.75 millionths, rounded up.
-        assert_eq!(published("1000.5"), 500);
+        assert_eq!(published("1000.5"), price("0.0005"));
         // A skew under the retail delta leaves it as it is.
-        assert_eq!(published("999.9"), 200);
-        assert_eq!(published("1000"), 200);
+        assert_eq!(published("999.9"), price("0.0002"));
+        assert_eq!(published("1000"), price("0.0002"));
         // Past `delta`, `delta` caps it.
-        assert_eq!(published("998.5"), 1000);
+        assert_eq!(published("998.5"), price("0.001"));
     }
 
     #[test]

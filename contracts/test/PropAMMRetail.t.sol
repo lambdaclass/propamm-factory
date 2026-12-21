@@ -17,14 +17,15 @@ import {
     FacilitatorAlreadyAdded,
     NotFacilitator,
     RetailDeltaAboveDelta,
+    InvalidExtLength,
     InsufficientOutput
 } from "../src/PropAMM.sol";
 import {Facilitator, NoAttestation} from "../src/Facilitator.sol";
 import {IFacilitator} from "../src/interfaces/IFacilitator.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {ReentrantToken} from "./mocks/ReentrantToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
 /// Stands where a propAMM would and writes down what its caller answers `attestation()` while
 /// it is being called, and what it had been paid by then.
@@ -97,10 +98,9 @@ contract StubFacilitator {
 /// Retail flow: an update that carries a retail delta, the Facilitator that checks a venue's
 /// attestation against the swap it comes with, and the PropAMM that asks the Facilitator and
 /// prices by the answer. One WETH/USDT pair, a vault holding both.
-contract PropAMMRetailTest is Test {
+contract PropAMMRetailTest is Quotes {
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2; // token0
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7; // token1
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
     uint256 constant MID = 1600e18;
     /// 5 bp for everyone, 2 bp for retail.
     uint256 constant DELTA = 5e14;
@@ -112,6 +112,7 @@ contract PropAMMRetailTest is Test {
     );
 
     address owner = makeAddr("owner");
+    address updater = makeAddr("updater");
     address vault = makeAddr("vault");
     address recipient = makeAddr("recipient");
     address user = makeAddr("user");
@@ -125,7 +126,6 @@ contract PropAMMRetailTest is Test {
 
     function setUp() public {
         vm.warp(1_800_000_000);
-        vm.etch(ORACLE, address(new MockPUR()).code);
         vm.etch(WETH, address(new MockToken()).code);
         MockToken(WETH).setDecimals(18);
         vm.etch(USDT, address(new MockToken()).code);
@@ -142,7 +142,7 @@ contract PropAMMRetailTest is Test {
         amm.addFacilitator(address(fac));
         vm.stopPrank();
 
-        _publish(_slot0(DELTA, RETAIL));
+        _publish(DELTA, RETAIL);
     }
 
     function _deploy() internal returns (PropAMM instance) {
@@ -151,7 +151,7 @@ contract PropAMMRetailTest is Test {
         instance = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, pairs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
                 )
             )
         );
@@ -161,14 +161,14 @@ contract PropAMMRetailTest is Test {
         vm.stopPrank();
     }
 
-    /// Slot 0 of an update with a retail delta, as the updater packs it: `delta` at the bottom,
-    /// the retail delta in 1e-6 under its "set" bit from bit 64.
-    function _slot0(uint256 delta, uint256 retail) internal pure returns (uint256) {
-        return delta | (((1 << 31) | (retail / 1e12)) << 64);
+    /// This block's quote for the pair, with a retail delta.
+    function _publish(uint256 delta, uint256 retail) internal {
+        _pushRetailQuote(amm, updater, WETH, USDT, delta, retail, MID);
     }
 
-    function _publish(uint256 slot0) internal {
-        MockPUR(ORACLE).setState(slot0, MID);
+    /// This block's quote for the pair, with no retail delta.
+    function _publishWithoutRetail(uint256 delta) internal {
+        _pushQuote(amm, updater, WETH, USDT, delta, MID);
     }
 
     /// The expected output of `weth` whole WETH at `spread`.
@@ -323,14 +323,26 @@ contract PropAMMRetailTest is Test {
         assertEq(amm.quote(USDT, WETH, 6_400e6), 4e18 * (1e18 - DELTA - 1e10) / 1e18);
     }
 
-    /// The update the quote updater publishes for `delta = 5 bp` and `retail_delta = 2 bp`: its
-    /// first slot, as `quote-updater/src/retail.rs` packs it.
-    function test_theUpdaterPacksTheRetailDeltaWhereTheContractReadsIt() public pure {
-        assertEq(_slot0(DELTA, RETAIL), 39614084946481483538682298368);
+    /// The quote the quote updater sends for block 24,000,000, `delta = 5 bp`, a retail delta of
+    /// 2 bp and `mid = 1600`, byte for byte as `quote-updater/src/update.rs` encodes it, lands and
+    /// prices retail at 2 bp.
+    function test_theUpdatersRetailVectorLandsAndPrices() public {
+        vm.roll(24_000_000);
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(DELTA, RETAIL, MID);
+        assertEq(header, 0x0000016e360001040001c6bf526340000000000000000056bc75e2d631000000);
+        assertEq(ext.length, 1);
+        assertEq(ext[0], 0xb5e620f48000);
+
+        vm.prank(updater);
+        amm.update(_keyOf(WETH, USDT), header, uint64(vm.getBlockTimestamp()), ext, "");
+        assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
+        (uint256 storedHeader, uint256[] memory storedExt) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(storedHeader, header);
+        assertEq(storedExt, ext);
     }
 
     function test_anUpdateWithoutARetailDeltaPricesRetailAtDelta() public {
-        _publish(DELTA);
+        _publishWithoutRetail(DELTA);
         assertEq(_retailQuote(WETH, USDT, 4e18), amm.quote(WETH, USDT, 4e18));
         (uint256 fillable, uint256 out) = _retailFillable(WETH, USDT, 4e18);
         (uint256 plainFillable, uint256 plainOut) = amm.quoteFillable(WETH, USDT, 4e18);
@@ -338,23 +350,49 @@ contract PropAMMRetailTest is Test {
         assertEq(out, plainOut);
     }
 
-    /// The "set" bit tells a retail delta of zero from none at all.
+    /// The flag tells a retail delta of zero from none at all.
     function test_aRetailDeltaOfZeroIsOne() public {
-        _publish(_slot0(DELTA, 0));
+        _publish(DELTA, 0);
         assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, _impact(4)));
     }
 
-    /// The bits below the "set" bit are not read without it.
-    function test_aRetailDeltaThatIsNotSetIsNotRead() public {
-        _publish(DELTA | (uint256(200) << 64));
+    /// The retail delta an earlier quote stored is not read once a quote without the flag
+    /// replaces it.
+    function test_aStoredRetailDeltaIsNotReadWithoutTheFlag() public {
+        _publishWithoutRetail(DELTA);
         assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
+        (, uint256[] memory ext) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(ext.length, 0);
     }
 
-    /// A retail delta sits above `delta` and is no part of it: the rest are priced exactly as
-    /// from an update without one.
+    /// With a wide `mid`, the retail delta is the quote's second `ext` word, and retail prices
+    /// from it exactly as from a quote whose `delta` it were.
+    function test_aRetailDeltaFollowsAWideMid() public {
+        uint256 wideMid = 1e40;
+        _pushRetailQuote(amm, updater, WETH, USDT, DELTA, RETAIL, wideMid);
+        (, uint256[] memory ext) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(ext.length, 2);
+        assertEq(ext[0], wideMid);
+        assertEq(ext[1], RETAIL);
+        uint256 retail = _retailQuote(WETH, USDT, 1000);
+
+        _pushQuote(amm, updater, WETH, USDT, RETAIL, wideMid);
+        assertEq(retail, amm.quote(WETH, USDT, 1000));
+    }
+
+    /// The flag without its `ext` word is refused.
+    function test_aRetailFlagWithoutItsWordIsRefused() public {
+        (uint256 header,) = _quoteWithRetail(DELTA, RETAIL, MID);
+        vm.prank(updater);
+        vm.expectRevert(abi.encodeWithSelector(InvalidExtLength.selector, 1, 0));
+        amm.update(_keyOf(WETH, USDT), header, uint64(vm.getBlockTimestamp()), new uint256[](0), "");
+    }
+
+    /// A retail delta is no part of `delta`: the rest are priced exactly as from a quote without
+    /// one.
     function test_aRetailDeltaDoesNotChangeThePriceOfTheRest() public {
         uint256 withRetail = amm.quote(WETH, USDT, 4_000e18);
-        _publish(DELTA);
+        _publishWithoutRetail(DELTA);
         assertEq(withRetail, amm.quote(WETH, USDT, 4_000e18));
         assertEq(withRetail, _usdt(4_000, DELTA + _impact(4_000)));
     }
@@ -364,34 +402,23 @@ contract PropAMMRetailTest is Test {
         assertTrue(amm.isActive(USDT, WETH));
     }
 
-    /// Retail never pays more than the rest. An update that says otherwise is refused where it
-    /// would be priced from, and nowhere else.
-    function test_aRetailDeltaAboveDeltaIsRefusedForRetailOnly() public {
-        _publish(_slot0(DELTA, 6e14));
-        (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
-        vm.prank(user);
-        vm.expectRevert(abi.encodeWithSelector(RetailDeltaAboveDelta.selector, 6e14, DELTA));
-        fac.quote(address(amm), WETH, USDT, 4e18, recipient, a, signature);
-        vm.prank(user);
-        vm.expectRevert(abi.encodeWithSelector(RetailDeltaAboveDelta.selector, 6e14, DELTA));
-        fac.quoteFillable(address(amm), WETH, USDT, 4e18, recipient, a, signature);
+    /// Retail never pays more than the rest: a quote that says otherwise is not stored, and the
+    /// one before it stands.
+    function test_aRetailDeltaAboveDeltaIsRefused() public {
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(DELTA, DELTA + 1, MID);
+        vm.prank(updater);
+        vm.expectRevert(abi.encodeWithSelector(RetailDeltaAboveDelta.selector, DELTA + 1, DELTA));
+        amm.update(_keyOf(WETH, USDT), header, uint64(vm.getBlockTimestamp()), ext, "");
+        assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
 
-        MockToken(WETH).mint(user, 4e18);
-        vm.prank(user);
-        MockToken(WETH).approve(address(fac), 4e18);
-        vm.prank(user);
-        vm.expectRevert(abi.encodeWithSelector(RetailDeltaAboveDelta.selector, 6e14, DELTA));
-        fac.swap(address(amm), WETH, USDT, 4e18, 0, recipient, block.timestamp, a, signature);
-
-        assertEq(amm.quote(WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
         // Equal to delta is not above it.
-        _publish(_slot0(DELTA, DELTA));
+        _publish(DELTA, DELTA);
         assertEq(_retailQuote(WETH, USDT, 4e18), amm.quote(WETH, USDT, 4e18));
     }
 
     function testFuzz_retailNeverGetsLessThanTheRest(uint256 amountIn, uint256 retail, bool sell0) public {
-        retail = bound(retail, 0, DELTA / 1e12) * 1e12;
-        _publish(_slot0(DELTA, retail));
+        retail = bound(retail, 0, DELTA);
+        _publish(DELTA, retail);
         (address tokenIn, address tokenOut) = sell0 ? (WETH, USDT) : (USDT, WETH);
         amountIn = sell0 ? bound(amountIn, 1e12, 12_000e18) : bound(amountIn, 1, 19_200_000e6);
 
@@ -598,6 +625,7 @@ contract PropAMMRetailTest is Test {
         second.addRetailSigner(signer);
         second.addFacilitator(address(fac));
         vm.stopPrank();
+        _pushRetailQuote(second, updater, WETH, USDT, DELTA, RETAIL, MID);
 
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
         bytes memory signature = _sign(a);
@@ -643,13 +671,13 @@ contract PropAMMRetailTest is Test {
 
         // Good through its last second.
         vm.warp(expiry);
-        _publish(_slot0(DELTA, RETAIL));
+        _publish(DELTA, RETAIL);
         uint256 last = vm.snapshotState();
         _retail(user, recipient, 1e18, a, signature);
 
         vm.revertToState(last);
         vm.warp(expiry + 1);
-        _publish(_slot0(DELTA, RETAIL));
+        _publish(DELTA, RETAIL);
         _plain(user, recipient, 1e18, a, signature);
     }
 

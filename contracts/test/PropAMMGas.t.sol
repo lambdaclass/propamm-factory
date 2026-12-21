@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.35;
 
-import {Test} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
 import {Facilitator} from "../src/Facilitator.sol";
 import {IFacilitator} from "../src/interfaces/IFacilitator.sol";
-import {MockPUR} from "./mocks/MockPUR.sol";
 import {MockToken} from "./mocks/MockToken.sol";
+import {Quotes} from "./utils/Quotes.sol";
 
 /// Gas of the calls `PropAMMRouter` makes on an instance, each measured from cold accounts and
 /// storage as the router's own transaction would meet them, and recorded to
@@ -22,50 +21,75 @@ import {MockToken} from "./mocks/MockToken.sol";
 /// warmth. `vm.load` warms the slot it reads.
 ///
 /// The assertions are limits that matter rather than exact figures: the snapshots move with the
-/// compiler and with `MockPUR`, whose `getState` does not cost what the real registry's does. The
-/// overhead of `quoteFillable` over `quote` is measured as a difference, since both pay for the
-/// same registry read.
-contract PropAMMGasTest is Test {
+/// compiler. The overhead of `quoteFillable` over `quote` is measured as a difference, since both
+/// pay for the same quote read.
+///
+/// The updater's side is recorded too: `update` for one pair and `updateMany` for four, each in a
+/// block after the one whose quotes setUp stored, so every slot written is already nonzero, as
+/// it is for a pair quoted every block. The figures leave out the transaction's base cost and
+/// calldata, which `updateMany` pays once for the batch.
+contract PropAMMGasTest is Quotes {
+    address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
+    address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
-    address constant ORACLE = 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81;
 
     /// The gas `ERC165Checker` gives each `supportsInterface` call. Past it the call fails, the
     /// router concludes the instance does not implement `IPropAMMFillable`, and falls back to its
     /// blind probe without any error to notice.
     uint256 constant ERC165_CHECKER_GAS = 30_000;
-    /// What `quoteFillable` may cost over a cold `quote` of the same order. Measured at 5,283
-    /// (5,488 when the vault binds): one cold `allowance` read plus the closed-form sizing. The
-    /// headroom absorbs compiler drift; a second registry read or a search loop would not fit in it.
+    /// What `quoteFillable` may cost over a cold `quote` of the same order. Measured at 5,299
+    /// (5,504 when the vault binds): one cold `allowance` read plus the closed-form sizing. The
+    /// headroom absorbs compiler drift; a second quote read or a search loop would not fit in it.
     uint256 constant FILLABLE_OVERHEAD_BUDGET = 7_000;
     /// What probing `isActive` and then quoting may cost over a cold `quote` alone. Measured at
-    /// 5,795: the probe's own call into the instance, its warm second read of the registry and of
-    /// the vault's balance, and reading the answer by hand. Pricing the pair in the probe (the
-    /// tokens' decimals, the conversion) would not fit in it.
+    /// 3,248: the probe's own call into the instance, its warm second read of the quote
+    /// and of the vault's balance. Pricing the pair in the probe (the tokens' decimals, the
+    /// conversion) would not fit in it.
     uint256 constant PROBE_OVERHEAD_BUDGET = 7_500;
+    /// What a cold `quote` may cost. Measured at 28,078: the pair's vault and its quote
+    /// header, two cold storage reads on the instance, plus the tokens' decimals and the vault's
+    /// balance. A call out to a registry, the way an instance used to price, would not fit.
+    uint256 constant QUOTE_BUDGET = 33_000;
 
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
     address trader = makeAddr("trader");
+    address updater = makeAddr("updater");
 
     PropAMM propAmm;
+    /// WETH/USDT, the pair every taker-side figure prices, then three more for `updateMany`.
+    uint256[] keys;
 
     function setUp() public {
-        vm.etch(ORACLE, address(new MockPUR()).code);
+        _deployToken(WBTC, 8);
+        _deployToken(USDC, 6);
         _deployToken(WETH, 18);
         _deployToken(USDT, 6);
 
-        PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](1);
-        pairs[0] = PropAMM.PairConfig({token0: WETH, token1: USDT, vault: vault});
+        PropAMM.PairConfig[] memory pairs = new PropAMM.PairConfig[](4);
+        pairs[0] = _pair(WETH, USDT, vault);
+        pairs[1] = _pair(WETH, USDC, vault);
+        pairs[2] = _pair(WBTC, USDC, vault);
+        pairs[3] = _pair(USDC, USDT, vault);
+        for (uint256 i = 0; i < pairs.length; i++) {
+            keys.push(_keyOf(pairs[i].token0, pairs[i].token1));
+        }
         propAmm = PropAMM(
             address(
                 new ERC1967Proxy(
-                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, new address[](0), ORACLE, pairs))
+                    address(new PropAMM()), abi.encodeCall(PropAMM.initialize, (owner, _only(updater), pairs))
                 )
             )
         );
 
-        MockPUR(ORACLE).setState(5e14, 1600e18);
+        _pushQuotes(propAmm, updater, keys, 5e14, 1600e18);
+        // WETH/USDC with a `mid` too wide for the header, so `update_wideMid` writes over two
+        // nonzero slots.
+        _pushQuote(propAmm, updater, WETH, USDC, 5e14, 1e40);
+        // WETH/USDT with a retail delta of 2 bp, so `update_retailDelta` writes over two nonzero
+        // slots, and a retail swap reads it cold.
+        _pushRetailQuote(propAmm, updater, WETH, USDT, 5e14, 2e14, 1600e18);
         MockToken(USDT).mint(vault, 1_600_000e6); // 1000 WETH worth
         vm.prank(vault);
         MockToken(USDT).approve(address(propAmm), type(uint256).max);
@@ -122,8 +146,8 @@ contract PropAMMGasTest is Test {
 
     /// `IPropAMM` offers `isActive` as a fast path: a router can probe it before it pays for a
     /// quote. The probe answers what `quote` would, so on a live pair it costs about what a quote
-    /// does, and the quote that follows in the same transaction finds the registry, the tokens
-    /// and the vault warm. Probing first must cost little more than quoting alone, or the fast
+    /// does, and the quote that follows in the same transaction finds the quote, the tokens and
+    /// the vault warm. Probing first must cost little more than quoting alone, or the fast
     /// path would not be one.
     function test_gas_isActiveThenQuoteCostsLittleMoreThanAQuote() public {
         uint256 cold = vm.snapshotState();
@@ -138,6 +162,65 @@ contract PropAMMGasTest is Test {
 
         assertTrue(active);
         assertLt(probe + afterProbe - quoted, PROBE_OVERHEAD_BUDGET, "probing first costs too much over a quote");
+    }
+
+    /// A cold quote reads the instance's own storage and nothing else.
+    function test_gas_quoteReadsNoRegistry() public view {
+        propAmm.quote(WETH, USDT, 500e18);
+        assertLt(vm.lastCallGas().gasTotalUsed, QUOTE_BUDGET, "cold quote exceeds its budget");
+    }
+
+    /// The updater's transaction for one pair, a block after the last.
+    function test_gas_updateOnePair() public {
+        _nextBlock();
+        (uint256 header, uint256[] memory ext) = _quote(6e14, 1601e18);
+        vm.prank(updater);
+        propAmm.update(keys[0], header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall("update");
+    }
+
+    /// The same with a `mid` too wide for the header: one more slot written.
+    function test_gas_updateOnePairWithAWideMid() public {
+        _nextBlock();
+        (uint256 header, uint256[] memory ext) = _quote(6e14, 1e40 + 1);
+
+        vm.prank(updater);
+        propAmm.update(keys[1], header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall("update_wideMid");
+    }
+
+    /// The same with a retail delta, as a pair that has one sends it every block: one more slot
+    /// written, over the one the last block's quote left.
+    function test_gas_updateOnePairWithARetailDelta() public {
+        _nextBlock();
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(6e14, 3e14, 1601e18);
+
+        vm.prank(updater);
+        propAmm.update(keys[0], header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall("update_retailDelta");
+    }
+
+    /// Four pairs in one transaction, against four transactions of `update`: one proxy call and
+    /// one base cost instead of four.
+    function test_gas_updateManyFourPairs() public {
+        _nextBlock();
+        (uint256 header,) = _quote(6e14, 1601e18);
+        uint256[] memory headers = new uint256[](keys.length);
+        for (uint256 i = 0; i < keys.length; i++) {
+            headers[i] = header;
+        }
+        uint256 cold = vm.snapshotState();
+
+        vm.prank(updater);
+        propAmm.updateMany(keys, headers, uint64(vm.getBlockTimestamp()), new uint256[](0), "");
+        uint256 batch = vm.snapshotGasLastCall("updateMany_4");
+
+        vm.revertToState(cold);
+        vm.prank(updater);
+        propAmm.update(keys[0], header, uint64(vm.getBlockTimestamp()), new uint256[](0), "");
+        uint256 one = vm.lastCallGas().gasTotalUsed;
+        // The batch's per-pair cost, past the first, is under a lone update's.
+        assertLt(batch, 4 * one, "a batch of four costs as much as four updates");
     }
 
     /// A leg the router places at the reported fill, for the record. Measured warm, as the router
@@ -162,7 +245,6 @@ contract PropAMMGasTest is Test {
         propAmm.addRetailSigner(signer);
         propAmm.addFacilitator(address(facilitator));
         vm.stopPrank();
-        MockPUR(ORACLE).setState(5e14 | (((1 << 31) | 200) << 64), 1600e18);
 
         // Half of what the vault fills at `delta`: at the retail delta the whole of it would pay
         // out more than the vault holds.

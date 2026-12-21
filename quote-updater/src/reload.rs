@@ -18,8 +18,8 @@ use crate::config::PairSpec;
 
 /// What to do with one lane. Keyed by lane rather than by label throughout: a label is
 /// preflight's on-chain `symbol()` read, which exists for humans and can be missing (it
-/// falls back to `lane 0x…`), while the lane is the pair's identity — it is what the
-/// registry publishes to and what `PropAMM._pairKey` agrees on.
+/// falls back to `lane 0x…`), while the lane is the pair's identity — it is the key the
+/// quote is stored under, `PropAMM._pairKey`.
 // PartialEq only: a custom stanza is a TOML table, and TOML floats are not Eq.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {

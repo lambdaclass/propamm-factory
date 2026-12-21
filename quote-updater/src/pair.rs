@@ -519,11 +519,11 @@ pub(crate) async fn build_live(
     //   fails every comparison those rules make, including `time() - NaN > 30`.
     // - `signer_balance_wei` rides with the runway: same recording site, same cadence, same
     //   never-recorded-until-then. NaN, and it now carries the weight the runway's +Inf used
-    //   to: `PusherSignerNearlyDry` is a `predict_linear` over this series, and one NaN
-    //   sample anywhere in its window makes the whole range return nothing, so a pair
-    //   stalled on an RPC outage cannot page an operator to top up a key that is fine. It
-    //   also keeps the "Signer balance" panel honest, where a registered 0 reads as an empty
-    //   key and NaN draws a gap. The pair goes NaN together for the same reason
+    //   to: `PusherSignerNearlyDry` divides this series by the lane's burn, and NaN over
+    //   anything is NaN, never below a week, so a pair stalled on an RPC outage cannot page
+    //   an operator to top up a key that is fine. It also keeps the "Signer balance" panel
+    //   honest, where a registered 0 reads as an empty key and NaN draws a gap. The pair goes
+    //   NaN together for the same reason
     //   `runway_check` writes them together: a balance with no runway beside it invites
     //   exactly the arithmetic an operator should not be doing by hand.
     //
@@ -960,7 +960,6 @@ pub(crate) async fn collect_prices(
 /// pair-specific.
 #[derive(Clone)]
 pub(crate) struct SendOpts {
-    pub(crate) registry: Address,
     pub(crate) target: Address,
     /// Fetched once at startup: the chain a signer signs for cannot change under a running
     /// process, and leaving it unset costs an eth_chainId inside every signing.
@@ -980,7 +979,7 @@ pub(crate) struct SendOpts {
     /// Where the quote loop records every update it signs, when recording is on. Carried
     /// here for the same reason as `price_decimals`.
     pub(crate) recorder: Option<record::Recorder>,
-    /// Whether each update carries its signing instant as a third slot; see `--quote-id`.
+    /// Whether each update carries its signing instant in its `meta`; see `--quote-id`.
     pub(crate) quote_id: bool,
 }
 
@@ -1471,7 +1470,7 @@ mod tests {
         );
         assert!(
             text.contains(r#"quote_updater_signer_balance_wei{pair="STATIC/TEST"} NaN"#),
-            "PusherSignerNearlyDry (predict_linear over this series) must not be able to \
+            "PusherSignerNearlyDry (this series over the lane's burn) must not be able to \
              fire on this pair, and the panel must not read an empty key: {text}"
         );
         assert!(
@@ -2094,9 +2093,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2174,9 +2173,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(
@@ -2257,9 +2256,9 @@ mod tests {
             let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
             let report = preflight::Report {
                 target: Address::zero(),
-                registry: Address::zero(),
                 base_fee: None,
                 warnings: Vec::new(),
+                failures: Vec::new(),
                 rows: Vec::new(),
             };
             let rows = collect_prices(

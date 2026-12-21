@@ -17,21 +17,21 @@ make deploy-factory DEPLOY_RPC_URL=https://... PRIVATE_KEY=0x... FACTORY_OWNER=0
 `FACTORY_OWNER` is the account that can call `disableCreation`, which stops the factory from
 creating any more PropAMMs, for good, and emits `CreationDisabled`. It defaults to the deployer.
 
-Note: on Ethereum mainnet the current factory's address is `0xb5bD6AbeaDc61ea6E9E73ce15B66dE156BB80B8d`.
+Note: the factory on Ethereum mainnet at `0xb5bD6AbeaDc61ea6E9E73ce15B66dE156BB80B8d` is the
+registry-era one. It takes a registry and creates PropAMMs that read prices from it, which this
+quote updater no longer writes to. Until the factory that creates PropAMMs storing their own
+quotes is deployed and its address given here, deploy one as above.
 
 Create your PropAMM contract by calling `createPropAMM` on the factory:
 
 ```bash
-cast send $FACTORY "createPropAMM(address,address,address[],(address,address,address)[])" \
-  $OWNER $REGISTRY $UPDATERS $PAIRS \
+cast send $FACTORY "createPropAMM(address,address[],(address,address,address)[])" \
+  $OWNER $UPDATERS $PAIRS \
   --rpc-url $RPC_URL --private-key $DEPLOYER_KEY
 ```
 
 - `OWNER`: the wallet that will manage the PropAMM afterwards (add pairs, add updaters,
   pause). Can be the same as the deployer. If it is a multisig, add pausers too (see below).
-- `REGISTRY`: the priority update registry the PropAMM reads prices from. On mainnet it is
-  `0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81`. It must be a deployed contract on this chain:
-  `createPropAMM` reverts with `InvalidOracle` otherwise.
 - `UPDATERS`: the wallets allowed to publish prices. Leave it empty, `"[]"`, and add them in
   step 3 once you have created them.
 - `PAIRS`: one entry per pair, `"[(TOKEN0,TOKEN1,VAULT)]"`, where `TOKEN0` and `TOKEN1` are
@@ -51,8 +51,8 @@ or compute it beforehand with the factory's `computeAddress` (same arguments).
 So for a WETH/USDC pair on mainnet:
 
 ```bash
-cast send $FACTORY "createPropAMM(address,address,address[],(address,address,address)[])" \
-  $OWNER 0xDa7AfEeD021EAFC1c1Af9C362dE477DaD0396B81 "[]" \
+cast send $FACTORY "createPropAMM(address,address[],(address,address,address)[])" \
+  $OWNER "[]" \
   "[(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2,0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,$VAULT)]" \
   --rpc-url $RPC_URL --private-key $DEPLOYER_KEY
 ```
@@ -134,12 +134,12 @@ From the owner account, once per wallet:
 cast send $PROPAMM "addUpdater(address)" $UPDATER_ADDRESS --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
-`addUpdater` reverts with `UpdaterAlreadyAuthorized` for a wallet the registry already
+`addUpdater` reverts with `UpdaterAlreadyAuthorized` for a wallet the PropAMM already
 authorizes, and `removeUpdater` with `UpdaterNotAuthorized` for one it does not, so that every
 `UpdaterAuthorized`/`UpdaterRevoked` the PropAMM logs is a real change. Re-running this step for
 a wallet that is already there fails instead of doing nothing, and in a batch (a Safe multisend)
 one such call fails the whole batch. Check first with
-`cast call $REGISTRY "isUpdater(address,address)(bool)" $PROPAMM $UPDATER_ADDRESS --rpc-url $RPC_URL`.
+`cast call $PROPAMM "isUpdater(address)(bool)" $UPDATER_ADDRESS --rpc-url $RPC_URL`.
 
 ## 4. Get API keys from the builders
 
@@ -237,49 +237,26 @@ If you add a new pair (and thus a new updater), the new updater key goes in `.en
 Grafana is at `http://<IP from .env>:3000`. Day-to-day commands (reload, logs, updates) are in
 [`deploy/README.md`](../deploy/README.md).
 
-## Moving a PropAMM to another registry
+## Migrating a PropAMM off the registry
 
-`setOracle` moves where the PropAMM reads prices from and where `addUpdater`/`removeUpdater`
-act. It neither copies nor revokes the wallets authorized on the old registry: the registry
-records them under the PropAMM's address, so they stay live there, and pointing the PropAMM back
-at the old registry would let every one of them price it again. The first mainnet registry
-(`0xDa7AfeeD01fe…8C5F`) has a known vulnerability, so never point a PropAMM back at it;
-`removeUpdaterFrom` revokes there without doing so. From the owner account, in this order:
+A PropAMM created by the earlier factory reads prices from an external registry, which this
+quote updater no longer writes to, and its updater wallets are authorized on that registry. The
+upgrade moves both into the PropAMM: one owner batch revokes each wallet on the registry,
+upgrades the proxy, and authorizes the wallets again on the PropAMM, and the updated quote
+updater starts once that batch has landed. The pair quotes nothing from the upgrade until its
+first update lands: a few blocks if the owner batch and the updater switch are coordinated.
 
-1. List the wallets on the old registry. Its own `UpdaterAdded(target, updater)` log, filtered
-   on the PropAMM as `target`, has every wallet ever added there (drop those a later
-   `UpdaterRemoved` revoked); or check the wallets you know, one by one:
+Check the proxy's storage layout first: proxies from before commit 86c6b64 have another one (`__DEPRECATED_vault` at slot 0, `pairVaults` at slot 3) and must never be upgraded onto this implementation.
 
-   ```bash
-   cast call $OLD_REGISTRY "isUpdater(address,address)(bool)" $PROPAMM $UPDATER_ADDRESS --rpc-url $RPC_URL
-   ```
+1. **If the instance ever moved registries** (`setOracle`), revoke its keys on each earlier one with `removeUpdaterFrom(registry, key)` first: the new implementation has no registry functions. Those keys cannot price the instance after the upgrade; revoking them keeps them from writing lanes anything else might read.
+2. **One owner batch** (a Safe multisend), in this order:
+   - `removeUpdater(key)` for each key on the current registry, while the registry-era implementation can still revoke it. The keys are the registry's `UpdaterAdded(proxy, key)` logs not followed by an `UpdaterRemoved`; check each with `isUpdater(proxy, key)` there.
+   - `upgradeToAndCall(newImpl, "")`. Slot 2 is left holding the old registry's address (`__DEPRECATED_oracle`) and is never read; slot 3 keeps any pausers.
+   - `addUpdater(key)` for each updater, on the new implementation. The same key can stay: it is revoked on the registry and authorized on the instance.
 
-2. Point the PropAMM at the new registry. Quotes stop until step 3's wallets publish there: with
-   no fresh price on the new registry, every quote and swap reverts.
-
-   ```bash
-   cast send $PROPAMM "setOracle(address)" $NEW_REGISTRY --rpc-url $RPC_URL --private-key $OWNER_KEY
-   ```
-
-3. Authorize each wallet on the new registry; `addUpdater` now acts there.
-
-   ```bash
-   cast send $PROPAMM "addUpdater(address)" $UPDATER_ADDRESS --rpc-url $RPC_URL --private-key $OWNER_KEY
-   ```
-
-4. Revoke each wallet on the old registry, without pointing back at it.
-
-   ```bash
-   cast send $PROPAMM "removeUpdaterFrom(address,address)" $OLD_REGISTRY $UPDATER_ADDRESS --rpc-url $RPC_URL --private-key $OWNER_KEY
-   ```
-
-5. Point the quote updater at the new registry: `registry = "<NEW_REGISTRY>"` at the top of
-   `config/config.toml` (or `--registry`). Then `docker compose run --rm updater --check` asks
-   that registry whether each wallet is authorized, and `docker compose up -d` restarts it.
-
-A PropAMM still on an implementation without `removeUpdaterFrom` revokes on the old registry by
-pointing back at it, paused so nothing trades in between:
-`pause()`, `setOracle(OLD)`, `removeUpdater(wallet)` for each, `setOracle(NEW)`, `unpause()`.
+   `removeUpdater` and `addUpdater` keep their names and selectors across the upgrade but act on different state: before it on the registry, after it on the instance. Their place in the batch decides which.
+3. **Start the quote updater** once the batch has landed. Its preflight asks the target `isUpdater(signer)`, which the registry-era implementation does not answer (the registry's own is `isUpdater(address,address)`), so it refuses to start before the upgrade.
+4. **Confirm landings** with the updater's per-block read-back (`latestQuote`, see `quote_updater_landings_total` in [manual.md](manual.md)). To settle a block, look for a successful receipt, in that block, of a transaction the updater signed for it.
 
 ## Next steps
 
