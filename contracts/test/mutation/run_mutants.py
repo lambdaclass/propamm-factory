@@ -507,6 +507,14 @@ MUTANTS = [
         PROPAMM,
         ("(uint256 offset, uint256 words,) = _tableSpan(q, header, 1);", "(uint256 offset, uint256 words,) = _tableSpan(q, header, 0);"),
     ),
+    (
+        "latestQuote: omits all but the second table's first word",
+        PROPAMM,
+        (
+            "ext = new uint256[](offset + words);",
+            "ext = new uint256[](offset + (uint8(header >> 192) & FLAG_ASYM_TABLE != 0 ? 1 : words));",
+        ),
+    ),
     # Size tables: what `update` stores, and how a stored table prices.
     (
         "size table: reads a first word past the end of ext",

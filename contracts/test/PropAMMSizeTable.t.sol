@@ -701,45 +701,52 @@ contract PropAMMSizeTableTest is Quotes {
 
     /// The second table starts where the first ends, after any wide `mid`: with a wide `mid` and a
     /// three-word first table it is `ext[4]`, the first word in `overflowExt`. `latestQuote` hands
-    /// both back as sent, and each side prices from its own.
+    /// both back as sent, a second table of two words too, and each side prices from its own.
     function test_asym_theSecondTableStartsWhereTheFirstEnds() public {
         for (uint256 wide = 0; wide < 2; wide++) {
             for (uint256 words0 = 1; words0 <= 3; words0++) {
-                _nextBlock();
-                uint256 mid = wide == 1 ? uint256(type(uint128).max) + 1 : MID;
-                (uint256 header, uint256[] memory ext) = _quoteWithTables(DELTA, mid, _ladder(6 * words0), _flat(300));
-                assertEq(ext.length, wide + words0 + 1);
-                _send(wethUsdt, header, ext);
-
-                (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(wethUsdt);
-                assertEq(storedHeader, header, "header");
-                assertEq(stored, ext, "ext");
-                assertEq(_storedExt(wethUsdt, wide + words0), ext[wide + words0], "second table's word");
-
-                // Worth 1.6 USDT at MID; one wei is worth about 340 at the wide `mid`.
-                uint256 weth = wide == 1 ? 1 : 1e15;
-                vm.record();
-                uint256 sold0 = amm.quote(WETH, USDT, weth);
-                (bytes32[] memory reads,) = vm.accesses(address(amm));
-                assertFalse(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 0 reads the second table");
-                vm.record();
-                uint256 sold1 = amm.quote(USDT, WETH, 12_800_000e6);
-                (reads,) = vm.accesses(address(amm));
-                assertTrue(_reads(reads, _extSlot(wethUsdt, wide)), "side 1 skips the first table's first word");
-                for (uint256 k = 1; k < words0; k++) {
-                    assertFalse(_reads(reads, _extSlot(wethUsdt, wide + k)), "side 1 reads more of the first table");
+                for (uint256 words1 = 1; words1 <= 2; words1++) {
+                    _theSecondTableStartsWhereTheFirstEnds(wide, words0, words1);
                 }
-                assertTrue(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 1 skips its table");
-                uint256 before = vm.snapshotState();
-                (header, ext) = _quoteWithTable(DELTA, mid, _ladder(6 * words0));
-                _send(wethUsdt, header, ext);
-                assertEq(amm.quote(WETH, USDT, weth), sold0, "side 0");
-                (header, ext) = _quoteWithTable(DELTA, mid, _flat(300));
-                _send(wethUsdt, header, ext);
-                assertEq(amm.quote(USDT, WETH, 12_800_000e6), sold1, "side 1");
-                vm.revertToState(before);
             }
         }
+    }
+
+    function _theSecondTableStartsWhereTheFirstEnds(uint256 wide, uint256 words0, uint256 words1) internal {
+        _nextBlock();
+        uint256 mid = wide == 1 ? uint256(type(uint128).max) + 1 : MID;
+        uint256[] memory rows1 = words1 == 1 ? _flat(300) : _ladder(12);
+        (uint256 header, uint256[] memory ext) = _quoteWithTables(DELTA, mid, _ladder(6 * words0), rows1);
+        assertEq(ext.length, wide + words0 + words1);
+        _send(wethUsdt, header, ext);
+
+        (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(wethUsdt);
+        assertEq(storedHeader, header, "header");
+        assertEq(stored, ext, "ext");
+        assertEq(_storedExt(wethUsdt, wide + words0), ext[wide + words0], "second table's word");
+
+        // Worth 1.6 USDT at MID; one wei is worth about 340 at the wide `mid`.
+        uint256 weth = wide == 1 ? 1 : 1e15;
+        vm.record();
+        uint256 sold0 = amm.quote(WETH, USDT, weth);
+        (bytes32[] memory reads,) = vm.accesses(address(amm));
+        assertFalse(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 0 reads the second table");
+        vm.record();
+        uint256 sold1 = amm.quote(USDT, WETH, 12_800_000e6);
+        (reads,) = vm.accesses(address(amm));
+        assertTrue(_reads(reads, _extSlot(wethUsdt, wide)), "side 1 skips the first table's first word");
+        for (uint256 k = 1; k < words0; k++) {
+            assertFalse(_reads(reads, _extSlot(wethUsdt, wide + k)), "side 1 reads more of the first table");
+        }
+        assertTrue(_reads(reads, _extSlot(wethUsdt, wide + words0)), "side 1 skips its table");
+        uint256 before = vm.snapshotState();
+        (header, ext) = _quoteWithTable(DELTA, mid, _ladder(6 * words0));
+        _send(wethUsdt, header, ext);
+        assertEq(amm.quote(WETH, USDT, weth), sold0, "side 0");
+        (header, ext) = _quoteWithTable(DELTA, mid, rows1);
+        _send(wethUsdt, header, ext);
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), sold1, "side 1");
+        vm.revertToState(before);
     }
 
     /// A quote's flags say which stored words are its tables, whatever earlier quotes left behind.

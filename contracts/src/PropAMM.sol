@@ -62,7 +62,7 @@ error WrongBlock(uint256 quotedBlock, uint256 currentBlock);
 error QuoteExpired(uint256 maxTs, uint256 timestamp);
 /// A quote header `version` other than `UPDATE_VERSION`.
 error UnsupportedUpdateVersion(uint256 version);
-/// A quote header with a `flags` bit outside `SUPPORTED_FLAGS`.
+/// A quote header with a `flags` bit outside `SUPPORTED_FLAGS`, or `FLAG_ASYM_TABLE` without `FLAG_SIZE_TABLE`.
 error UnsupportedUpdateFlags(uint256 flags);
 /// A quote header whose fields contradict its flags: an inline `mid` next to `FLAG_WIDE_MID`.
 error InvalidHeader(uint256 header);

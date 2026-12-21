@@ -441,6 +441,24 @@ add to the count. A fill on a pair without one still moves the vault's balance: 
 block's first fill under a table paying out that token, it shrinks the balance that fill takes
 as the one the rows are shares of; after it, it leaves the count and that balance alone.
 
+The table rides in the update's `ext`, after a wide `mid` if there is one: six rows to a word,
+each word a storage slot the update writes. The update's gas limit grows by 25,000 for each.
+An update without a table is what it always was, and the contract prices it with its fixed
+impact of 1 bp for a fill of the whole vault. A table replaces that impact.
+
+The count takes 104 bits, so a vault holding more than `2^104 - 1` units of the token a fill
+pays out cannot price a table: every such swap reverts `FilledOverflow`, and `--check` fails
+the pair.
+
+The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
+every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
+when it does not answer one word. That tells the older PropAMM apart, not every contract that
+could answer, and not whether it reads a table per side. That ships with size tables, so a
+PropAMM that answers `fills` takes both only as long as no PropAMM with size tables but without
+a table per side is deployed; one would revert every update of a pair that sets one. A table is
+a setting like any other: changing it rebuilds the lane on reload, and the backoffice's pair
+form has a field for each key.
+
 #### A table per side
 
 The share a table reads follows the token the vault pays out, not what the vault ends up
@@ -460,23 +478,8 @@ other side. One of them alone is refused: the other side would have no table. Th
 together take at most three words, six rows a word on each side, so up to 6 rows on one side
 and 12 on the other, or 6 and 6; two equal tables are one table and take its words once. The
 update carries the second side's table after the first under `FLAG_ASYM_TABLE`, and a taker
-selling token1 reads one storage slot more, about 2,100 gas, to find where its table starts.
-
-The table rides in the update's `ext`, after a wide `mid` if there is one: six rows to a word,
-each word a storage slot the update writes. The update's gas limit grows by 25,000 for each.
-An update without a table is what it always was, and the contract prices it with its fixed
-impact of 1 bp for a fill of the whole vault. A table replaces that impact.
-
-The count takes 104 bits, so a vault holding more than `2^104 - 1` units of the token a fill
-pays out cannot price a table: every such swap reverts `FilledOverflow`, and `--check` fails
-the pair.
-
-The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
-every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
-when it does not answer one word. That tells the older PropAMM apart, not every contract that
-could answer, and not whether it reads a table per side: that ships with size tables, so a
-PropAMM that answers `fills` takes both. A table is a setting like any other: changing it
-rebuilds the lane on reload, and the backoffice's pair form has a field for each key.
+selling token1 reads one storage slot more to find where its table starts: a cold `quote` on
+that side costs about 2,550 gas more than on the other.
 
 ### Volatile pairs: a computed spread
 
