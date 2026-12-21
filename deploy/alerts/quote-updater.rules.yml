@@ -801,7 +801,7 @@ groups:
         labels: { severity: ticket }
         annotations:
           summary: "{{ $labels.builder }} rejected {{ $value | humanizePercentage }} of its answers for {{ $labels.pair }}"
-          description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise gets nearly every update rejected. The error is in the pusher log as `<builder> rejected: <error>`, but each block's line keeps one answer per builder, so not every block with a rejection shows it. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
+          description: "For ten minutes more than a tenth of this builder's answers to the pair's updates (acks, withdrawal acks and rejections) have been rejections. A pool or asset_pairs it does not recognise would get nearly every update rejected. The per-block log line can show the error as `<builder> rejected: <error>`, but it keeps one answer per builder per block, so it can miss the rejections entirely. A few percent rejected as `block_number is behind the building block` is the builder moving to the next block before our node reports it, and stays under this alert."
 
       - alert: PusherBuilderDown
         expr: quote_updater_builder_up == 0
