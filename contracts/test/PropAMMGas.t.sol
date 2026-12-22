@@ -53,10 +53,12 @@ contract PropAMMGasTest is Quotes {
     /// header, two cold storage reads on the instance, plus the tokens' decimals and the vault's
     /// balance. A call out to a registry, the way an instance used to price, would not fit.
     uint256 constant QUOTE_BUDGET = 33_000;
-    /// What the updater's whole transaction for one pair may cost: the 21,000 base, its
-    /// calldata and the call. PusherSignerNearlyDry prices every landed update at this much gas
+    /// What the updater's whole transaction for one pair may cost, with no size table or a
+    /// one-word one at a narrow mid: the 21,000 base, its calldata and the call.
+    /// PusherSignerNearlyDry prices every landed update at this much gas
     /// (deploy/alerts/quote-updater.rules.yml; landing.rs pins the two together), so an update
-    /// that grows past it is spending more than that page counts.
+    /// of these shapes that grows past it is spending more than that page counts. A bigger
+    /// table, or a table and a wide mid, already costs more; the rule says so.
     uint256 constant UPDATE_TX_GAS_BUDGET = 45_000;
 
     address owner = makeAddr("owner");

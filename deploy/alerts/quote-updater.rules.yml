@@ -230,18 +230,21 @@ groups:
       #
       # and the page asks whether the balance covers seven days of that. 45000 is the gas an
       # update transaction uses, with a little margin: ~42000 measured on mainnet in December
-      # 2026 through the priority update registry, and under 45000 for the in-contract update,
-      # with or without a size table, which PropAMMGas.t.sol asserts with the base cost and
-      # calldata added. The first write of a size-table word costs far more, once. 0.2 gwei is
-      # the median mainnet base fee over the 60 days before that: a normal day's price, which
-      # spike days do not move. A mean would let them raise every day's price, a p90 would
-      # price every day like a congested one. The test in landing.rs pins both numbers. The
-      # trade, stated plainly: this prices every day as a normal one, so it understates a week
-      # with congested days in it. One such day can spend a week of this budget, and the page
-      # does not see it coming; in builder mode PusherSignerDry pages a key that cannot pay
-      # for an update at 0.5 gwei, but leaves one stranded while the fee is well above that
-      # alone until the fee falls (see there). A key that holds a couple of weeks rides one
-      # out. Move the fee if normal days settle elsewhere.
+      # 2026 through the priority update registry, and under 45000 for the in-contract update
+      # with no size table, or a one-word table at a narrow mid, which PropAMMGas.t.sol
+      # asserts with the base cost and calldata added. A pair with a bigger table, or a table
+      # and a wide mid, spends more on every update (up to roughly 60000 for three words and a
+      # wide mid, going by the gas snapshots), so its page comes that much later; the first
+      # write of a table word costs far more again, once. 0.2 gwei is the median mainnet base
+      # fee over the 60 days before that: a normal day's price, which spike days do not move.
+      # A mean would let them raise every day's price, a p90 would price every day like a
+      # congested one. The test in landing.rs pins both numbers. The trade, stated plainly:
+      # this prices every day as a normal one, so it understates a week with congested days in
+      # it. One such day can spend a week of this budget, and the page does not see it coming;
+      # in builder mode PusherSignerDry pages a key without a size table that cannot pay for
+      # an update at 0.5 gwei, but leaves one stranded while the fee is well above that alone
+      # until the fee falls (see there). A key that holds a couple of weeks rides one out.
+      # Move the fee if normal days settle elsewhere.
       #
       # Which updates spent gas. Builder mode: `landings_total{result="landed"}` — an update a
       # builder did not put in a block costs nothing, so the ones that landed are the ones
@@ -306,24 +309,24 @@ groups:
             clears at the next balance read. quote_updater_signer_runway_updates has how many
             updates are left at today's base fee.
 
-      # The level check, for a key that can no longer pay. The updater sends every update with
-      # UPDATE_GAS_LIMIT (120000) gas at twice the base fee (plus the tip, in node mode), and
-      # a key holding less than that cannot land one, so a key drained by its own updates
-      # stops with dust, never at zero. This pages below that bid at a 0.5 gwei base fee,
-      # 120000 × 2 × 0.5 gwei = 0.00012 ETH. In builder mode every key stranded at a base fee
-      # of 0.5 gwei or lower is under it, which is where most strand (over the 60 days
-      # sampled, the median was ~0.19 gwei and the p90 ~0.8); so is a key that can still land
-      # about ten updates at 0.2 gwei (more at lower fees), which is close enough to page on.
-      # The price is fixed, so a spike cannot page it. A key stranded while the fee is well
-      # above 0.5 gwei holds more than this, and this check leaves it alone until the fee
-      # falls; it then lands again, and pages here if it strands at a lower one. In node mode
-      # the tip raises the bid, so a key can strand above this level at any fee. So does a
-      # size table: its pair bids for SIZE_TABLE_WORD_GAS more a word (update_gas_limit), so
-      # its key strands higher and this level covers it only at lower fees. landing.rs pins
-      # the 120000 to UPDATE_GAS_LIMIT and the 2 to next_block_max_fee. PusherSignerNearlyDry
-      # cannot say any of this: a key that lands nothing has no burn, and a day later its
-      # ratio is +Inf or NaN. A failed read writes NaN, never a low number, so one reading is
-      # enough, and `for: 5m` only rides out a scrape or two.
+      # The level check, for a key that can no longer pay. The updater sends every update for
+      # a pair without a size table with UPDATE_GAS_LIMIT (120000) gas at twice the base fee
+      # (plus the tip, in node mode), and a key holding less than that cannot land one, so a
+      # key drained by its own updates stops with dust, never at zero. This pages below that
+      # bid at a 0.5 gwei base fee, 120000 × 2 × 0.5 gwei = 0.00012 ETH. In builder mode every
+      # such key stranded at a base fee of 0.5 gwei or lower is under it, which is where most
+      # strand (over the 60 days sampled, the median was ~0.19 gwei and the p90 ~0.8); so is a
+      # key that can still land about ten updates at 0.2 gwei (more at lower fees), which is
+      # close enough to page on. The price is fixed, so a spike cannot page it. A key stranded
+      # while the fee is well above 0.5 gwei holds more than this, and this check leaves it
+      # alone until the fee falls; it then lands again, and pages here if it strands at a
+      # lower one. In node mode the tip raises the bid, so a key can strand above this level
+      # at any fee. So does a size table: its pair bids for SIZE_TABLE_WORD_GAS more a word
+      # (update_gas_limit), so its key strands higher and this level covers it only at lower
+      # fees. landing.rs pins the 120000 to UPDATE_GAS_LIMIT and the 2 to next_block_max_fee.
+      # PusherSignerNearlyDry cannot say any of this: a key that lands nothing has no burn,
+      # and a day later its ratio is +Inf or NaN. A failed read writes NaN, never a low
+      # number, so one reading is enough, and `for: 5m` only rides out a scrape or two.
       - alert: PusherSignerDry
         expr: quote_updater_signer_balance_wei < 120000 * 2 * 5e8
         for: 5m
