@@ -384,6 +384,78 @@ beyond it `_quote` reverts `SpreadTooWide`. Refusing withdraws the quote rather 
 reverting every fill. `--check`'s delta column prints whichever number applies, because it
 runs through the same function the service publishes with.
 
+### Size charges: a larger fill pays more
+
+`delta` is one number for every size. A pair that sets `size_charges` also publishes a table
+of what a fill pays on top of it for its size:
+
+```toml
+# Up to 10% of the vault at no charge, from 10% to 30% at 2 bp, everything past that at 5 bp.
+size_charges = "10:0, 30:2, rest:5"
+```
+
+Each row is `percent:bps`: where the row ends, as a percentage of the vault, and what the part
+of a fill inside it pays, in basis points. Each part of a fill pays the row it falls in, so one
+taking 20% of the vault above pays 0 bp on its first half and 2 bp on its second, 1 bp in all.
+Rows must end further into the vault each time and never charge less than the one before: a
+larger fill never gets a better price than a smaller one. `rest` is everything past the last
+row; without it the last row's charge carries on past its end. Percentages take up to four
+decimals, to 104.8575%, and charges up to two, below 10000 bp, the whole fill. A pair states
+at most 18 rows.
+
+`delta` plus the last row's charge, the most any part of a fill pays, has to stay below a whole
+unit, or the contract refuses the update: a fill in that row would be paid at no rate at all. The updater
+withdraws the quote first, under `delta_overflow`, as it does for a `delta` alone, and
+`--check` shows the pair's price refused.
+
+The contract counts in whole units of the token a fill pays out. A fill counts for its worth at
+the mid rounded up, a row ends at its share of the vault rounded down, and the part of a fill
+in each row pays that row's charge exactly, with the output rounded down once. So a split order
+is paid no more than the whole would be: each leg's count rounds up and its output down, both
+against the taker. A leg can lose up to a unit of output to rounding down, and the units its
+count rounds up move the legs after it into dearer rows, so many small legs can come out far
+short of the whole (a hundred legs of one unit's worth and a fraction each count for two
+hundred units, and push a later leg past rows it would have filled), and a fill worth less than
+a unit can come out at nothing. `quoteFillable` answers the largest fill, to a unit of the token
+paid in, that pays out no more than the vault can send and fits the block's count.
+
+The percentage is of what the fill is worth at the mid, over the vault's balance of the token
+it pays out. That makes one table mean the same on every pair, and it makes the charge follow
+the vault with no help from the updater: a vault half as full makes the same fill twice the
+share.
+
+A block's fills are counted together. The contract keeps, for each vault and each token it pays
+out, what the block has filled so far and the balance the vault had when the first of those
+fills arrived, and each fill continues the table from where the last one stopped. Two fills of
+10% in one block pay what one fill of 20% pays, up to rounding against the taker, so splitting
+an order gains nothing. The count starts
+over with each block, against what the vault holds at its first fill; a second update in the
+same block keeps it. The two directions of a pair pay out different tokens, so they are counted
+apart, and the one table prices both.
+
+Pairs that fill from the same vault share the count of a token they both pay out: half the
+vault's WETH bought on WETH/USDC leaves the next WETH bought on WETH/USDT, in the same block,
+past that half too, so an order split across pairs gains nothing either. Each fill is priced
+by its own pair's table, from where the vault's count stands. Only fills priced under a table
+add to the count. A fill on a pair without one still moves the vault's balance: before the
+block's first fill under a table paying out that token, it shrinks the balance that fill takes
+as the one the rows are shares of; after it, it leaves the count and that balance alone.
+
+The table rides in the update's `ext`, after a wide `mid` if there is one: six rows to a word,
+each word a storage slot the update writes. The update's gas limit grows by 25,000 for each.
+An update without a table is what it always was, and the contract prices it with its fixed
+impact of 1 bp for a fill of the whole vault. A table replaces that impact.
+
+The count takes 104 bits, so a vault holding more than `2^104 - 1` units of the token a fill
+pays out cannot price a table: every such swap reverts `FilledOverflow`, and `--check` fails
+the pair.
+
+The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
+every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
+when it does not answer one word. That tells the older PropAMM apart, not every contract that
+could answer. A table is a setting like any other: changing it rebuilds the lane on
+reload, and the backoffice's pair form has a field for it.
+
 ### Volatile pairs: a computed spread
 
 A fixed `delta` is right for USDC/USDT and wrong for WETH/USDC: the pool is stuck holding

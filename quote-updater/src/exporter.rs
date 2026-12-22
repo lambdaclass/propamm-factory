@@ -372,7 +372,7 @@ mod tests {
             let balance = (LANDED_PER_SEC * (TANK_SECS - t as f64)).max(0.0) * PER_UPDATE_WEI;
             let runway = crate::preflight::runway_updates(
                 ethrex_common::U256::from(balance as u128),
-                crate::UPDATE_GAS_LIMIT,
+                crate::update::UPDATE_GAS_LIMIT,
                 ethrex_common::U256::from(crate::landing::ALERT_BASE_FEE_WEI),
             );
             self.m.signer_runway_updates.set(runway as f64);
