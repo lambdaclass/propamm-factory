@@ -28,8 +28,8 @@ const LATEST_QUOTE_SIG: &str = "latestQuote(uint256)";
 pub(crate) const ALERT_UPDATE_GAS: u64 = 45_000;
 #[cfg(test)]
 pub(crate) const ALERT_BASE_FEE_WEI: u64 = 200_000_000;
-/// The base fee PusherSignerDry prices a key's next bid at: below that bid at this fee, the
-/// key cannot land an update on a normal day.
+/// The base fee PusherSignerDry prices a key's next bid at: below that bid, a key has a few
+/// updates left at most, and none once the base fee reaches this.
 #[cfg(test)]
 const ALERT_DRY_BASE_FEE_WEI: u64 = 500_000_000;
 
