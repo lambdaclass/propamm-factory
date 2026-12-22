@@ -823,8 +823,8 @@ mod tests {
             4,
             "a new push outcome: does it spend gas?"
         );
-        // Only `landed` is counted: a missed, unknown or unquoted update never made it into
-        // a block, and a foreign one was another key's.
+        // Only `landed` is counted; the rule's comment says why each other outcome is not,
+        // and a new one needs a line there.
         assert_eq!(
             LandingResult::ALL.len(),
             5,

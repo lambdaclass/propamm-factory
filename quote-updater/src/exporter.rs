@@ -364,8 +364,7 @@ mod tests {
             // full rate at once, and pages ~30m in.
             //
             // The runway is what preflight would export for that balance on a day at the
-            // reference fee, so PusherSignerDry takes over in the last seconds of the tank,
-            // as it would in production.
+            // reference fee, so the Runway panel reads as it would in production.
             const LANDED_PER_SEC: f64 = (28.0 / 29.0) * (87.0 / 90.0);
             const PER_UPDATE_WEI: f64 =
                 (crate::landing::ALERT_UPDATE_GAS * crate::landing::ALERT_BASE_FEE_WEI) as f64;
