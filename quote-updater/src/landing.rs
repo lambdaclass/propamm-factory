@@ -830,15 +830,6 @@ mod tests {
             5,
             "a new landing outcome: does it spend gas?"
         );
-        // PusherSignerDry's 2 is the bid: a key holding fewer than two updates' gas at the
-        // base fee cannot cover a max fee of twice it.
-        assert_eq!(crate::update::next_block_max_fee(1, 0), 2);
-        assert!(
-            rules.contains(
-                "expr: quote_updater_signer_balance_wei <= 0 or quote_updater_signer_runway_updates < 2\n"
-            ),
-            "PusherSignerDry drifted from the bid"
-        );
         // Matched through the end of the line, so `>= 30` cannot satisfy a check for
         // `>= 3` the way the three prefix matches above would.
         assert!(

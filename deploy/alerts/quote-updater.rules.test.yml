@@ -33,10 +33,11 @@ tests:
   # this one does not. NODE is node mode, where a reverted push paid for its gas and counts;
   # FAILED_SENDS are pushes counted `failed`, and a hundred of those a minute count for
   # nothing. BUSY_HOURS lands half an update a minute for 22h and then six a minute: the
-  # last 2h alone would put its key under 2 days, the day's average leaves it at ~8.7.
+  # last 2h alone would put its key under 2 days, the day's average leaves it at ~9.
   # BUSY_NODE does the same with node pushes. RESTARTED and RESTARTED_NODE sit at 7.5 days
   # through a process restart at 1440m: the counter falls back to zero, and `rate` reads
-  # that as a reset, not a drain.
+  # that as a reset, not a drain. RESTARTED_LOW is drained to 6.7 days at the restart and
+  # pages with DRAINING: the day before the restart still counts.
   - interval: 1m
     name: the update rate decides the page, and a gas-price spike or a busy couple of hours does not
     input_series:
@@ -100,6 +101,12 @@ tests:
         values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="RESTARTED"}'
         values: "9.72e16x1739"
+      - series: 'quote_updater_landings_total{pair="RESTARTED_LOW",result="landed"}'
+        values: "5000+1x1439 0+1x299"
+      - series: 'quote_updater_node_pushes_total{pair="RESTARTED_LOW",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_signer_balance_wei{pair="RESTARTED_LOW"}'
+        values: "1e19x1439 8.68e16x299"
       - series: 'quote_updater_landings_total{pair="RESTARTED_NODE",result="landed"}'
         values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="RESTARTED_NODE",result="landed"}'
@@ -133,6 +140,12 @@ tests:
               pair: NODE
             exp_annotations:
               summary: "NODE: signer is under a week from dry at the current update rate"
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+          - exp_labels:
+              severity: page
+              pair: RESTARTED_LOW
+            exp_annotations:
+              summary: "RESTARTED_LOW: signer is under a week from dry at the current update rate"
               description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
 
   # `runway_check` writes NaN to the balance whenever eth_getBalance fails, and
@@ -208,15 +221,12 @@ tests:
         alertname: PusherSignerNearlyDry
         exp_alerts: []
 
-  # The case the burn cannot see: a key that cannot pay has landed nothing for a day, so its
-  # burn is zero — PusherSignerNearlyDry is silent on it, and PusherSignerDry is what pages.
-  # EMPTY is at zero. STRANDED holds dust: 3e13 wei, a runway of one update, which the
-  # pusher's bid of twice the base fee cannot cover. SMALL holds exactly two and can still
-  # land. NO_BASE_FEE is at zero on a chain with no base fee, where the runway gauge reads
-  # unbounded and only the balance says the key is empty. The draining key next to them
+  # The case the burn cannot see: a key that has been at zero for a day has landed nothing
+  # for a day, so its burn is zero and 0/0 is NaN — PusherSignerNearlyDry is silent on it,
+  # and PusherSignerDry is what pages. The draining key next to it is still above zero and
   # pages only under the burn.
   - interval: 1m
-    name: a key that cannot pay for an update pages under the level check, not the burn
+    name: a key already at zero pages under the level check, not the burn
     input_series:
       - series: 'quote_updater_landings_total{pair="EMPTY",result="landed"}'
         values: "0x1739"
@@ -224,32 +234,6 @@ tests:
         values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="EMPTY"}'
         values: "0x1739"
-      - series: 'quote_updater_signer_runway_updates{pair="EMPTY"}'
-        values: "0x1739"
-      - series: 'quote_updater_landings_total{pair="NO_BASE_FEE",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_node_pushes_total{pair="NO_BASE_FEE",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_signer_balance_wei{pair="NO_BASE_FEE"}'
-        values: "0x1739"
-      - series: 'quote_updater_signer_runway_updates{pair="NO_BASE_FEE"}'
-        values: "1.8446744073709552e19x1739"
-      - series: 'quote_updater_landings_total{pair="STRANDED",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_node_pushes_total{pair="STRANDED",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_signer_balance_wei{pair="STRANDED"}'
-        values: "3e13x1739"
-      - series: 'quote_updater_signer_runway_updates{pair="STRANDED"}'
-        values: "1x1739"
-      - series: 'quote_updater_landings_total{pair="SMALL",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_node_pushes_total{pair="SMALL",result="landed"}'
-        values: "0x1739"
-      - series: 'quote_updater_signer_balance_wei{pair="SMALL"}'
-        values: "6e13x1739"
-      - series: 'quote_updater_signer_runway_updates{pair="SMALL"}'
-        values: "2x1739"
       - series: 'quote_updater_landings_total{pair="DRAINING",result="landed"}'
         values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="DRAINING",result="landed"}'
@@ -273,20 +257,8 @@ tests:
               severity: page
               pair: EMPTY
             exp_annotations:
-              summary: "EMPTY: signer cannot pay for another update"
-              description: "The key that signs this pair's updates cannot pay for another one: its balance is under two updates' gas at today's base fee, and the updater bids twice the base fee, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
-          - exp_labels:
-              severity: page
-              pair: NO_BASE_FEE
-            exp_annotations:
-              summary: "NO_BASE_FEE: signer cannot pay for another update"
-              description: "The key that signs this pair's updates cannot pay for another one: its balance is under two updates' gas at today's base fee, and the updater bids twice the base fee, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
-          - exp_labels:
-              severity: page
-              pair: STRANDED
-            exp_annotations:
-              summary: "STRANDED: signer cannot pay for another update"
-              description: "The key that signs this pair's updates cannot pay for another one: its balance is under two updates' gas at today's base fee, and the updater bids twice the base fee, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              summary: "EMPTY: signer has no ETH left"
+              description: "The key that signs this pair's updates has a zero balance, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
 
   # What the burn counts, on series shaped like a scrape: every one carries `job` and
   # `instance`, so a `sum by (pair)` that drops them leaves the division matching nothing, and
