@@ -399,6 +399,8 @@ It is never published above `delta`: in a block where `delta` comes in lower, as
 and `volatile` kinds can make it, retail pays that `delta`. The contract's fixed impact
 applies to retail fills as to any other.
 
+`retail_delta` is a floor, not a fixed value: when `mid` sits further than that from the market, retail pays that distance instead, up to `delta`. It does not widen with volatility: when `volatile` raises `delta`, retail stays where it was. The default limit on how far venues may disagree follows `delta`, so set `max_source_divergence` if retail needs a tighter one.
+
 A swap is retail when it comes through a Facilitator with an attestation behind it, signed by
 one of the PropAMM's retail signers: the keys of the venues you trust to say which flow is
 retail. The Facilitator is the contract the user calls. It checks that the attestation is for
@@ -425,9 +427,10 @@ RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAm
 ```
 
 - `account`: who the attestation is for, as the caller of the Facilitator or the recipient of
-  the output. It is what makes an attestation copied out of the mempool useless to anyone
-  else. It must never be a contract anyone can call: every swap made through that contract
-  would pass as the account.
+  the output. It is what keeps an attestation copied out of the mempool from getting anyone
+  else the retail price, though a copy can still spend it (see
+  [Known limitations](retail-flow.md#known-limitations)). It must never be a contract anyone
+  can call: every swap made through that contract would pass as the account.
 - `tokenIn`, `tokenOut`: the pair and direction of the order.
 - `maxAmountIn`: the most the order may sell.
 - `expiry`: a timestamp a few seconds ahead. Short, since the price it buys is good for one
