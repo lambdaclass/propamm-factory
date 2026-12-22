@@ -466,10 +466,11 @@ mod tests {
         );
     }
 
-    /// Node mode sends an update at the gas limit its own table needs, not the default nor the
-    /// pair's table's: the limit read back from the transaction it hands the node.
+    /// Node mode works from the table the update carries, the pair's or the pricer's own: its
+    /// gas limit, read back from the transaction handed to the node, the runway, what
+    /// `latestQuote` is compared with, and the row recorded.
     #[tokio::test]
-    async fn node_mode_sends_at_the_size_tables_gas_limit() {
+    async fn node_mode_sends_reads_back_and_records_the_table_of_the_update() {
         use crate::{
             pricing::{BuildCtx, Diagnostics, Pricer, Refusal, SizeCharges, SizeTable, TickCtx},
             rpc_mock::MockRpc,
@@ -499,7 +500,12 @@ mod tests {
             (PricingSpec::for_tests("computed", &[]), computed, 2),
         ] {
             let rpc = MockRpc::spawn(100).await;
+            rpc.serve_receipts();
+            let held =
+                update::encode_quote(101, U256::exp10(14), U256::exp10(18), Some(&table)).unwrap();
+            rpc.set_latest_quote(held.header, held.ext);
             let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+            let recorder = record::Recorder::new();
             let resolved = ResolvedPair {
                 pair: Pair {
                     tokens: (
@@ -545,22 +551,24 @@ mod tests {
                 requote_ms: 50,
                 disable_cross_region: false,
                 price_decimals: 18,
-                recorder: None,
+                recorder: Some(recorder.clone()),
                 quote_id: true,
             };
-            // Sent, then stopped waiting for a receipt the mock does not serve.
-            let err = push_update(&client, &live, &opts, false)
-                .await
-                .expect_err("no receipt");
+            push_update(&client, &live, &opts, true).await.unwrap();
             let sent = rpc.raw_transactions();
-            assert_eq!(sent.len(), 1, "{err:#}");
+            assert_eq!(sent.len(), 1);
             let stamped = update::stamped(&sent[0]);
             assert_eq!(stamped.table, Some(table));
+            let gas_limit = update::UPDATE_GAS_LIMIT + 25_000 * words;
+            assert_eq!(stamped.gas_limit, gas_limit, "{table:?}");
+            // The mock's key holds 100 ETH and its base fee is 1 gwei.
             assert_eq!(
-                stamped.gas_limit,
-                update::UPDATE_GAS_LIMIT + 25_000 * words,
-                "{table:?}"
+                live.metrics.signer_runway_updates.get(),
+                (U256::exp10(11) / gas_limit).as_u64() as f64
             );
+            let recorded = recorder.take_quotes();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].size_charges, Some(table));
         }
     }
 

@@ -1626,6 +1626,33 @@ mod tests {
         assert!(refused.contains("not below one whole unit"), "{refused}");
     }
 
+    /// `--check` shows the size charges the quote would carry: the pair's own, or the pricer's
+    /// in their place.
+    #[test]
+    fn a_preview_row_carries_the_size_charges_it_would_publish() {
+        use crate::pricing::{Refusal, SizeCharges};
+
+        struct Gives(Option<SizeCharges>);
+        impl Pricer for Gives {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput {
+                    size_charges: self.0,
+                    ..PricerOutput::new(U256::exp10(14), U256::exp10(18))
+                })
+            }
+        }
+        let charges = |text: &str| Some(SizeCharges::parse(text).unwrap());
+        let mut shape = crate::testing::pair_with(false, 18);
+        shape.size_table = charges("10:0, 30:2, rest:5");
+        for (given, shown) in [
+            (None, shape.size_table),
+            (charges("4:0, rest:100"), charges("4:0, rest:100")),
+        ] {
+            let (row, _) = preview_row(&mut Gives(given), None, &shape, 0);
+            assert_eq!(row.unwrap().size_charges, shown);
+        }
+    }
+
     /// `--check` applies the band, on the published mid and on the market's, as the run does:
     /// a fixed USDC/USDT price whose market has left its band is refused here too, rather than
     /// shown as what the pair would publish.

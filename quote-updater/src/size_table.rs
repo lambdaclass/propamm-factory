@@ -300,24 +300,20 @@ impl SizeTable {
     ///
     /// What a computed share can come to on some tick is taken, never against the vault:
     ///
-    /// - a share is rounded down and a charge up, each to a millionth;
+    /// - a share is rounded down and a charge up, each to a millionth, from its first 15
+    ///   decimals: 0.3 is 30% though its `f64` is a little less;
     /// - a row that covers nothing is left out: one that ends at or below zero, or where the
     ///   row before it does. So a room of zero or less leaves only the charge past it;
-    /// - a share past the 104.8575% a row can hold, infinity included, ends there.
+    /// - a share past the 104.8575% a row can hold ends there.
     ///
-    /// Refuses what no share explains: a number that is not one, a row that ends before the
-    /// one before it, a charge below the one before it, below zero or not below the whole
-    /// fill, and more than 18 rows.
+    /// Refuses what no share explains: a number that is not finite, a row that ends before the
+    /// one before it or charges less, once both are rounded, a charge below zero or not below
+    /// the whole fill, and more than 18 rows.
     pub fn from_rows(
         rows: impl IntoIterator<Item = (f64, f64)>,
         rest: f64,
     ) -> Result<SizeTable, Refusal> {
-        SizeTable::built(rows, rest).map_err(|err| {
-            Refusal::core(
-                UnusableKind::DeltaOverflow,
-                format!("the pricer's size table: {err:#}"),
-            )
-        })
+        SizeTable::built(rows, rest).map_err(uncomputable)
     }
 
     fn built(rows: impl IntoIterator<Item = (f64, f64)>, rest: f64) -> Result<SizeTable> {
@@ -371,20 +367,32 @@ impl SizeTable {
     /// fill impossible: every row charges less than the whole fill, so a taker who pays `over`
     /// goes past `room`.
     ///
-    /// Refuses a `room` that is no number, an `over` below zero or not below the whole fill,
-    /// and a result of more than 18 rows, one more than this table's at most.
+    /// Refuses a `room` that is not finite, which a share of an empty balance is, an `over`
+    /// below zero or not below the whole fill, and a result of more than 18 rows, one more
+    /// than this table's at most.
     pub fn capped(&self, room: f64, over: f64) -> Result<SizeTable, Refusal> {
-        self.cap(room, over).map_err(|err| {
-            Refusal::core(
-                UnusableKind::DeltaOverflow,
-                format!("the pricer's size table: {err:#}"),
-            )
-        })
+        end_millionths(room)
+            .wrap_err("the room")
+            .and_then(|room| self.cap(room, charge_millionths(over)?))
+            .map_err(uncomputable)
     }
 
-    fn cap(&self, room: f64, over: f64) -> Result<SizeTable> {
-        let room = end_millionths(room).wrap_err("the room")?;
-        let over = charge_millionths(over)?;
+    /// [`Self::capped`] at `over` with the room ending inside each of this table's rows in
+    /// turn: the longest tables it makes, one a row. For a kind's `validate` to put each with
+    /// the other side's ([`PairShape::size_charges`]), so that a file whose capped table fits
+    /// an update only while the room is small is refused, and not the ticks where it is not.
+    ///
+    /// [`PairShape::size_charges`]: crate::pricing::PairShape::size_charges
+    pub fn capped_in_each_row(&self, over: f64) -> Result<Vec<SizeTable>, Refusal> {
+        let starts = std::iter::once(0).chain(self.rows.iter().map(|row| row.end));
+        starts
+            .take(self.rows.len())
+            .map(|start| self.cap((start + 1).min(MAX_END as u32), charge_millionths(over)?))
+            .collect::<Result<_>>()
+            .map_err(uncomputable)
+    }
+
+    fn cap(&self, room: u32, over: u32) -> Result<SizeTable> {
         let mut rows: Vec<Row> = Vec::new();
         let mut from = 0;
         for row in &self.rows {
@@ -539,10 +547,18 @@ fn millionths(fraction: f64, up: bool) -> Result<u64> {
     u64::try_from(fine / step).map_err(|_| eyre::eyre!("{fraction} is out of range"))
 }
 
+fn uncomputable(err: eyre::Report) -> Refusal {
+    Refusal::core(
+        UnusableKind::DeltaOverflow,
+        format!("the pricer's size table: {err:#}"),
+    )
+}
+
 /// Where a row ends in millionths of the vault, rounded down: zero for a share below it, and
-/// the most a row holds for one past that.
+/// the most a row holds for one past that. An infinite one is a share of an empty balance:
+/// taken as the most, it would drop the limit it was computed from.
 fn end_millionths(share: f64) -> Result<u32> {
-    ensure!(!share.is_nan(), "the share {share} is not a number");
+    ensure!(share.is_finite(), "the share {share} is not finite");
     let end = millionths(share.clamp(0.0, MAX_END as f64 / WHOLE as f64), false)?;
     Ok(end as u32)
 }
@@ -927,7 +943,7 @@ mod tests {
     /// than none, less than a row can say, or more than the vault.
     #[test]
     fn a_share_out_of_a_rows_range_is_still_a_table() {
-        for none in [0.0, -0.0, -0.25, 9e-7, f64::NEG_INFINITY] {
+        for none in [0.0, -0.0, -0.25, 9e-7] {
             assert_eq!(rows(&[(none, 0.0)], 0.005), table("rest:50"), "{none}");
             // The rows a cap cut to nothing go with it.
             assert_eq!(
@@ -936,7 +952,7 @@ mod tests {
                 "{none}"
             );
         }
-        for all in [1.048_575, 1.05, 40.0, f64::INFINITY] {
+        for all in [1.048_575, 1.05, 40.0] {
             assert_eq!(
                 rows(&[(0.1, 0.0), (all, 0.0002), (all, 0.0003)], 0.005),
                 table("10:0, 104.8575:2, rest:50"),
@@ -949,12 +965,14 @@ mod tests {
     #[test]
     fn a_table_no_share_explains_is_refused_as_the_spread() {
         type Mistake<'a> = (&'a [(f64, f64)], f64, &'a str);
-        let mistakes: [Mistake; 10] = [
+        let mistakes: [Mistake; 12] = [
             (
                 &[(f64::NAN, 0.0)],
                 0.0,
-                "row 1 (NaN, 0): the share NaN is not a number",
+                "row 1 (NaN, 0): the share NaN is not finite",
             ),
+            (&[(f64::INFINITY, 0.0)], 0.0, "the share inf is not finite"),
+            (&[(f64::NEG_INFINITY, 0.0)], 0.0, "is not finite"),
             (&[(0.3, 0.0), (0.1, 0.0)], 0.0, "row 2 (0.1, 0) ends before"),
             (
                 &[(0.1, 0.0002), (0.3, 0.0)],
@@ -1084,10 +1102,10 @@ mod tests {
         assert_eq!(capped(0.05, 0.0003), table("5:0, 30:3, rest:5"));
         assert_eq!(capped(0.05, 0.0001), table("5:0, 10:1, 30:2, rest:5"));
         assert_eq!(capped(0.2, 0.0), own);
-        for none in [0.0, -0.0, -4.0, 9e-7, f64::NEG_INFINITY] {
+        for none in [0.0, -0.0, -4.0, 9e-7] {
             assert_eq!(capped(none, 0.01), table("rest:100"), "{none}");
         }
-        for all in [1.048_576, 7.0, f64::INFINITY] {
+        for all in [1.048_576, 7.0] {
             assert_eq!(
                 capped(all, 0.01),
                 table("10:0, 30:2, 104.8575:5, rest:100"),
@@ -1095,7 +1113,9 @@ mod tests {
             );
         }
         for (room, over, why) in [
-            (f64::NAN, 0.01, "the room: the share NaN is not a number"),
+            (f64::NAN, 0.01, "the room: the share NaN is not finite"),
+            (1.0 / 0.0, 0.01, "the room: the share inf is not finite"),
+            (-1.0 / 0.0, 0.01, "the room: the share -inf is not finite"),
             (0.1, f64::NAN, "not a non-negative"),
             (0.1, -0.01, "not a non-negative"),
             (0.1, 1.0, "leaves a fill in the row nothing"),
@@ -1111,6 +1131,47 @@ mod tests {
         // A cut inside the last row is a row more.
         let refusal = full.capped(0.175, 0.01).unwrap_err();
         assert!(refusal.message().contains("more than the 18"), "{refusal}");
+        let refusal = full.capped_in_each_row(0.01).unwrap_err();
+        assert!(refusal.message().contains("more than the 18"), "{refusal}");
+    }
+
+    /// What a `validate` checks covers every tick: if each of the tables `capped_in_each_row`
+    /// makes fits an update beside the other side's, so does the table at any room.
+    #[test]
+    fn tables_that_fit_capped_in_each_row_fit_at_any_room() {
+        let mut fitted = [0, 0];
+        for (selling, buying) in [
+            ("10:0, 30:2, rest:5", "10:0, 30:2, rest:5"),
+            (
+                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
+                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
+            ),
+            (
+                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
+                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
+            ),
+            (
+                "1:0, 2:1, 5:2, 10:3, rest:4",
+                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
+            ),
+            (
+                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
+                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
+            ),
+            ("0.0001:0, 104.8575:1, rest:2", "rest:2"),
+        ] {
+            let (selling, buying) = (table(selling), table(buying));
+            for over in [0.0, 0.000_15, 0.0003, 0.0005, 0.001, 0.01] {
+                let fits = |capped: &SizeTable| SizeCharges::by_side(capped, &buying).is_ok();
+                let each = selling.capped_in_each_row(over).unwrap();
+                assert_eq!(each.len(), selling.rows.len());
+                let every = (0..=2_100)
+                    .all(|room| fits(&selling.capped(f64::from(room) / 2_000.0, over).unwrap()));
+                assert_eq!(each.iter().all(fits), every, "{selling:?} at {over}");
+                fitted[usize::from(every)] += 1;
+            }
+        }
+        assert!(fitted[0] > 0 && fitted[1] > 0, "{fitted:?}");
     }
 
     /// Two equal sets of charges are one value however they were made, in a set too: what

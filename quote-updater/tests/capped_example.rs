@@ -11,10 +11,6 @@ mod capped;
 
 const STANZA: &str = "half_spread = 0.0005\nmax_base = 45000.0\nover = 0.01";
 
-fn table(text: &str) -> SizeTable {
-    SizeTable::parse(text).unwrap()
-}
-
 fn sized(inverted: bool) -> PairShape {
     let mut pair = testing::pair_with(inverted, 18);
     pair.size_table = Some(SizeCharges::parse("10:0, 30:2, rest:5").unwrap());
@@ -42,8 +38,6 @@ fn the_cheap_rows_end_where_the_room_under_the_cap_does() {
     for inverted in [false, true] {
         let pair = sized(inverted);
         let market = testing::market(&pair, 4_000.0, 0.0001);
-        let tick = testing::tick(&pair, Some(&market));
-        let buying = table("10:0, 30:2, rest:5");
         for (base, quote, selling) in [
             // 40,000 of the base held against 45,000: room for 5,000, 5% of 100,000.
             (10.0, 100_000.0, "5:0, rest:100"),
@@ -54,11 +48,22 @@ fn the_cheap_rows_end_where_the_room_under_the_cap_does() {
             (5.0, 100_000.0, "10:0, 25:2, rest:100"),
             // More room than the vault has to pay with.
             (0.0, 40_000.0, "10:0, 30:2, 104.8575:5, rest:100"),
+            // Nothing to pay with, so no share of it is room, under the cap, at it or past it.
+            (10.0, 0.0, "rest:100"),
+            (11.25, 0.0, "rest:100"),
+            (20.0, 0.0, "rest:100"),
         ] {
             let quote = published(&pair, testing::inventory(base, quote)).unwrap();
+            // Side 0 is takers selling token0, the base unless the lane is inverted.
+            let own = "10:0, 30:2, rest:5";
+            let (side0, side1) = if inverted {
+                (own, selling)
+            } else {
+                (selling, own)
+            };
             assert_eq!(
-                quote.size_charges,
-                Some(tick.size_charges(&table(selling), &buying).unwrap()),
+                format!("{:?}", quote.size_charges.unwrap()),
+                format!("SizeCharges(takers selling token0 {side0}; selling token1 {side1})"),
                 "{base} base, inverted {inverted}"
             );
             assert_eq!(quote.mid, market.mid);
@@ -75,10 +80,47 @@ fn a_stale_vault_reading_quotes_nothing_rather_than_the_files_charges() {
     );
 }
 
+/// What no tick could publish is refused with the file: without this, the last of these
+/// quotes while the vault is near its cap and withdraws once it has room.
 #[test]
-fn a_pair_without_size_charges_is_refused_with_the_file() {
-    let refused = testing::build(&capped::CappedFactory, STANZA, &testing::pair())
-        .map(drop)
-        .unwrap_err();
-    assert!(refused.to_string().contains("needs size_charges"));
+fn a_file_no_tick_or_only_some_could_publish_is_refused() {
+    let refused = |stanza: &str, change: &dyn Fn(&mut PairShape)| {
+        let mut pair = sized(false);
+        change(&mut pair);
+        let inputs = testing::Inputs {
+            inventory: Some(testing::inventory(10.0, 100_000.0)),
+            ..Default::default()
+        };
+        testing::build_with(&capped::CappedFactory, stanza, &pair, inputs)
+            .map(drop)
+            .map_err(|err| format!("{err:#}"))
+    };
+    let six = "1:0, 2:1, 5:2, 10:3, 20:4, rest:5";
+    let seven = "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10";
+    let charges = |text: &str| Some(SizeCharges::parse(text).unwrap());
+    assert_eq!(
+        refused(STANZA, &|pair| pair.size_table = charges(six)),
+        Ok(())
+    );
+    for (stanza, change, why) in [
+        (
+            STANZA,
+            &(|pair: &mut PairShape| pair.size_table = None) as &dyn Fn(&mut PairShape),
+            "needs size_charges",
+        ),
+        (
+            STANZA,
+            &|pair| pair.sources = 0,
+            "needs a symbol or sources",
+        ),
+        (
+            "half_spread = 0.6\nmax_base = 1.0\nover = 0.4",
+            &|_| (),
+            "leave a taker past the cap nothing",
+        ),
+        (STANZA, &|pair| pair.size_table = charges(seven), "4 words"),
+    ] {
+        let err = refused(stanza, change).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
 }

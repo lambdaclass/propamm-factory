@@ -51,13 +51,18 @@ impl Pricer for Capped {
         }
         // A row ends at a share of the vault's balance of what the fill pays out. A taker
         // selling the base is paid in the quote token, and the base they sell is worth that
-        // share of it at mid.
-        let room = (self.cfg.max_base - vault.base * market.mid_f64()) / vault.quote;
+        // share of it at mid. None of an empty balance: what arrives before the next reading
+        // would all be room.
+        let room = if vault.quote > 0.0 {
+            (self.cfg.max_base - vault.base * market.mid_f64()) / vault.quote
+        } else {
+            0.0
+        };
         out.set(&self.room, room);
         let quote = PricerOutput::new(market.scaled_fraction(self.cfg.half_spread)?, market.mid);
-        let (selling, buying) = tick.size_tables()?;
+        let (selling, buying) = tick.pair().size_tables()?;
         let selling = selling.capped(room, self.cfg.over)?;
-        Ok(quote.with_size_charges(tick.size_charges(&selling, &buying)?))
+        Ok(quote.with_size_charges(tick.pair().size_charges(&selling, &buying)?))
     }
 }
 
@@ -80,9 +85,20 @@ impl Factory for CappedFactory {
             cfg.max_base
         );
         eyre::ensure!(
-            pair.size_table.is_some(),
-            "a cap is charged through the size table, so the pair needs size_charges"
+            pair.sources > 0,
+            "the cap is priced at the market, so the pair needs a symbol or sources"
         );
+        eyre::ensure!(
+            cfg.half_spread + cfg.over < 1.0,
+            "half_spread {} and over {} leave a taker past the cap nothing",
+            cfg.half_spread,
+            cfg.over
+        );
+        // Wherever the room ends, the capped table and the other side's fit one update.
+        let (selling, buying) = pair.size_tables()?;
+        for capped in selling.capped_in_each_row(cfg.over)? {
+            pair.size_charges(&capped, &buying)?;
+        }
         Ok(())
     }
 

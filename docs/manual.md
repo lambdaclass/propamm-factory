@@ -504,6 +504,9 @@ A vault holding 40,000 of base and 100,000 of quote has room for 5,000, 5% of wh
 taker selling the base with. That side's table is `5:0, rest:100`, and once a fill has taken
 the room it is `rest:100`.
 
+- **It fits the update at any room.** A cap can add a row to its side, and the two sides take
+  whole words of six rows, three in all, so `capped` refuses a file whose table would be too
+  long at some room: seven rows for both sides, for example.
 - **The pair states a table too.** A computed one is refused, under `delta_overflow`, on a pair
   with no `size_charges`. That key is what `--check` asks the PropAMM about, and a table sent to
   one that does not read them reverts every update.
@@ -516,7 +519,7 @@ the room it is `rest:100`.
   read again, and the vault then passes the cap by up to that row.
 - **A new table is a new update.** A table that changes is signed and sent even when the mid
   and spread did not move, and each of its words that changed costs about 2,800 gas more than one
-  that did not (49,881 for the whole update against 47,069, measured on anvil with the example).
+  that did not.
 
 What was published is in the log beside the mid and spread (`size charges takers selling token0
 5:0, rest:100; selling token1 10:0, 30:2, rest:5`), under the pair's price in `--check`, and in

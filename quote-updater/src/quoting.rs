@@ -972,7 +972,7 @@ pub async fn run(
     let (stop_tx, stop_rx) = watch::channel(false);
     let (event_tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let identity = QuoteIdentity::new(live.pair.tokens, opts.target);
-    // The four fields the signing path (update_calldata, sign_update_tx) needs, narrowed
+    // The fields the signing path (update_calldata, sign_update_tx) needs, narrowed
     // so it does not have to be threaded the whole SendOpts.
     let params = live.update_params(opts.target, opts.chain_id);
     let requote = Duration::from_millis(opts.requote_ms.max(1));
@@ -1040,8 +1040,8 @@ pub async fn run(
 /// One per pair, built from that pair's own `max_deviation`: the state is per lane, so a
 /// feed that goes wrong withdraws its own quote and leaves every other pair quoting.
 pub struct PublishGate {
-    /// The (delta, mid) already signed and published for this block; publishing is
-    /// skipped while the price stays there. Reset every block (each needs its own
+    /// The quote already signed and published for this block; publishing is skipped while
+    /// the price and its size charges stay there. Reset every block (each needs its own
     /// signature) and on withdraw (the quote is gone at the builders, so "unchanged"
     /// must not swallow the resumption).
     quoted: Option<PricerOutput>,
@@ -2237,6 +2237,9 @@ mod tests {
         task: JoinHandle<Result<Ended>>,
         stop: watch::Sender<bool>,
         metrics: crate::metrics::PairMetrics,
+        recorder: crate::record::Recorder,
+        events: Arc<std::sync::Mutex<Vec<crate::observe::Event>>>,
+        _observers: crate::observe::ObserverTasks,
         /// The head watcher this run reads from; aborted when the run is dropped.
         _head: crate::tasks::Tasks,
     }
@@ -2274,6 +2277,10 @@ mod tests {
             Address::from_slice(&[0xa0; 20]),
             Address::from_slice(&[0xda; 20]),
         );
+        let recorder = crate::record::Recorder::new();
+        let (observer, events) = crate::observe::Recorder::new();
+        let (observers, observer_tasks) =
+            crate::observe::Observers::spawn(vec![Box::new(observer)], &metrics);
         let live = Live {
             halt: Default::default(),
             pair: Pair {
@@ -2290,7 +2297,7 @@ mod tests {
             deviation: None,
             metrics: metrics.for_pair("T0/T1"),
             venues: Vec::new(),
-            observers: Default::default(),
+            observers,
         };
         let pair_metrics = live.metrics.clone();
         let opts = SendOpts {
@@ -2302,7 +2309,7 @@ mod tests {
             requote_ms: 50,
             disable_cross_region: false,
             price_decimals: 6,
-            recorder: None,
+            recorder: Some(recorder.clone()),
             quote_id,
         };
         let config = Arc::new(BuildersConfig {
@@ -2341,6 +2348,9 @@ mod tests {
             task,
             stop,
             metrics: pair_metrics,
+            recorder,
+            events,
+            _observers: observer_tasks,
             _head: head_tasks,
         }
     }
@@ -2603,6 +2613,16 @@ mod tests {
         assert_eq!(second.block, first.block);
         assert_eq!(second.gas_limit, crate::update::UPDATE_GAS_LIMIT + 50_000);
 
+        let recorded: Vec<_> = pair.recorder.take_quotes();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|row| row.size_charges)
+                .collect::<Vec<_>>(),
+            [Some(own), Some(cut)],
+            "a row for each table signed"
+        );
+
         // The mock's nonce never moves, so only a quote found among those signed reads as this
         // key's landing.
         for (block, included, landing) in [
@@ -2625,6 +2645,24 @@ mod tests {
             );
             assert!(wait_for_block(&b, block + 1, Duration::from_secs(5)).await);
         }
+        let stood = pair
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                crate::observe::Event::Block {
+                    block: 101,
+                    outcome,
+                    ..
+                } => Some(outcome.clone()),
+                _ => None,
+            });
+        assert!(
+            matches!(stood, Some(crate::observe::BlockOutcome::Quoted { size_charges, .. })
+                if size_charges == Some(cut)),
+            "observers are told the table that stood: {stood:?}"
+        );
         pair.shutdown().await;
     }
 
@@ -3736,6 +3774,18 @@ mod tests {
         assert!(
             with_id.contains("maxTs 1755000012 quote_id 0xdeadbeef00000001"),
             "{with_id}"
+        );
+        assert!(!rendered.contains("size charges"), "{rendered}");
+        let with_table = summary.render(&Quoted::Price {
+            delta: U256::from(500_000_000_000_000u64),
+            mid: U256::exp10(18),
+            size_charges: Some(SizeCharges::parse("4.25:0, rest:100").unwrap()),
+            max_ts: 1_755_000_012,
+            quote_id: None,
+        });
+        assert!(
+            with_table.contains("size charges 4.25:0, rest:100"),
+            "{with_table}"
         );
         // Configuration order, not arrival order: quasar acked first but titan is listed
         // first, so a glance down the column always means the same builder.

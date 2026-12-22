@@ -489,32 +489,18 @@ impl PricerOutput {
     /// other the quote is withdrawn. A pricer that cannot compute its table on some tick
     /// refuses the tick: without this call the quote goes out under the file's.
     ///
-    /// Built with [`TickCtx::size_charges`]:
+    /// Built with [`PairShape::size_charges`]. `examples/capped.rs` is a whole pricer that
+    /// does, `room` read from the vault:
     ///
     /// ```
     /// use quote_updater::prelude::*;
     ///
-    /// /// Holds no more than `max_base` of the base at the pair's own charges, and charges
-    /// /// takers selling more of it `over`.
-    /// struct Capped {
-    ///     inventory: InventoryFeed,
-    ///     half_spread: f64,
-    ///     max_base: f64,
-    ///     over: f64,
-    /// }
-    ///
-    /// impl Pricer for Capped {
-    ///     fn price(&mut self, tick: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-    ///         let market = tick.market()?;
-    ///         let vault = self.inventory.latest();
-    ///         let out = PricerOutput::new(market.scaled_fraction(self.half_spread)?, market.mid);
-    ///         let (selling, buying) = tick.size_tables()?;
-    ///         // A row ends at a share of what the vault pays out: the quote token, to a
-    ///         // taker selling the base.
-    ///         let room = (self.max_base - vault.base) * market.mid_f64() / vault.quote;
-    ///         let selling = selling.capped(room, self.over)?;
-    ///         Ok(out.with_size_charges(tick.size_charges(&selling, &buying)?))
-    ///     }
+    /// /// `out` at the pair's own charges up to `room`, a share of the vault, for takers
+    /// /// selling the base, and `over` past it.
+    /// fn capped(tick: &TickCtx, out: PricerOutput, room: f64, over: f64) -> Result<PricerOutput, Refusal> {
+    ///     let (selling, buying) = tick.pair().size_tables()?;
+    ///     let selling = selling.capped(room, over)?;
+    ///     Ok(out.with_size_charges(tick.pair().size_charges(&selling, &buying)?))
     /// }
     /// ```
     pub fn with_size_charges(self, size_charges: SizeCharges) -> Self {
@@ -629,6 +615,44 @@ pub struct PairShape {
     pub size_table: Option<SizeCharges>,
 }
 
+impl PairShape {
+    /// The pair's own size charges, from its file: the table takers selling the base pay,
+    /// then the one takers buying it pay. A refusal for a pair that states none, where the
+    /// core takes none from a pricer either: `tick.pair().size_tables()?` is what a
+    /// kind that computes them starts with.
+    pub fn size_tables(&self) -> Result<(SizeTable, SizeTable), Refusal> {
+        let charges = self.size_table.ok_or_else(|| {
+            Refusal::core(
+                UnusableKind::DeltaOverflow,
+                "this pricing kind computes size charges, so the pair needs size_charges",
+            )
+        })?;
+        let [side0, side1] = charges.sides();
+        Ok(if self.inverted {
+            (side1, side0)
+        } else {
+            (side0, side1)
+        })
+    }
+
+    /// Size charges for [`PricerOutput::with_size_charges`]: the table takers selling the
+    /// base pay and the one takers buying it pay, each put on the lane's side it belongs to.
+    /// The same table twice is one table. Refuses two different ones that take more than
+    /// three words together, six rows to a word for each side.
+    pub fn size_charges(
+        &self,
+        selling_base: &SizeTable,
+        buying_base: &SizeTable,
+    ) -> Result<SizeCharges, Refusal> {
+        SizeCharges::by_base(selling_base, buying_base, self.inverted).map_err(|err| {
+            Refusal::core(
+                UnusableKind::DeltaOverflow,
+                format!("the pricer's size charges: {err:#}"),
+            )
+        })
+    }
+}
+
 /// The pair's reference market this tick: the composite of its `symbol`/`sources`, fresh.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -729,42 +753,6 @@ impl<'a> TickCtx<'a> {
     /// The pair's reference market, if it configures one.
     pub fn market_if_any(&self) -> Option<&'a Market> {
         self.market
-    }
-
-    /// The pair's own size charges, from its file: the table takers selling the base pay,
-    /// then the one takers buying it pay. A refusal for a pair that states none, where the
-    /// core takes none from a pricer either: `tick.size_tables()?` is what a kind that
-    /// computes them starts with.
-    pub fn size_tables(&self) -> Result<(SizeTable, SizeTable), Refusal> {
-        let charges = self.pair.size_table.ok_or_else(|| {
-            Refusal::core(
-                UnusableKind::DeltaOverflow,
-                "this pricing kind computes size charges, so the pair needs size_charges",
-            )
-        })?;
-        let [side0, side1] = charges.sides();
-        Ok(if self.pair.inverted {
-            (side1, side0)
-        } else {
-            (side0, side1)
-        })
-    }
-
-    /// Size charges for [`PricerOutput::with_size_charges`]: the table takers selling the
-    /// base pay and the one takers buying it pay, each put on the lane's side it belongs to.
-    /// The same table twice is one table. Refuses two different ones that take more than
-    /// three words together, six rows to a word for each side.
-    pub fn size_charges(
-        &self,
-        selling_base: &SizeTable,
-        buying_base: &SizeTable,
-    ) -> Result<SizeCharges, Refusal> {
-        SizeCharges::by_base(selling_base, buying_base, self.pair.inverted).map_err(|err| {
-            Refusal::core(
-                UnusableKind::DeltaOverflow,
-                format!("the pricer's size charges: {err:#}"),
-            )
-        })
     }
 
     /// An absolute mid computed in market orientation (a cross rate, a model's output) as
@@ -1775,24 +1763,20 @@ mod tests {
         let (selling, buying) = (table("5:0, rest:50"), table("rest:2"));
         for inverted in [false, true] {
             let mut p = pair(inverted, 18);
-            let refusal = TickCtx::new(Instant::now(), None, &p)
-                .size_tables()
-                .unwrap_err();
+            let refusal = p.size_tables().unwrap_err();
             assert_eq!(refusal.reason(), "delta_overflow");
-            let charges = TickCtx::new(Instant::now(), None, &p)
-                .size_charges(&selling, &buying)
-                .unwrap();
+            let charges = p.size_charges(&selling, &buying).unwrap();
             assert_eq!(charges.sides()[usize::from(inverted)], selling);
             assert_eq!(charges.sides()[usize::from(!inverted)], buying);
             p.size_table = Some(charges);
             assert_eq!(
-                TickCtx::new(Instant::now(), None, &p).size_tables(),
+                p.size_tables(),
                 Ok((selling.clone(), buying.clone())),
                 "read back as they were named"
             );
         }
         let long = SizeTable::from_rows((1..=17).map(|i| (f64::from(i) / 100.0, 0.0)), 0.0);
-        let refusal = TickCtx::new(Instant::now(), None, &pair(false, 18))
+        let refusal = pair(false, 18)
             .size_charges(&long.unwrap(), &buying)
             .unwrap_err();
         assert_eq!(refusal.reason(), "delta_overflow");

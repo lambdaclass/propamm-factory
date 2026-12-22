@@ -52,6 +52,8 @@ struct State {
     /// What the target's `latestQuote` answers for any pair: its header and `ext`. Zero, an
     /// unwritten quote, until `set_latest_quote`.
     latest_quote: (U256, Vec<U256>),
+    /// Whether `eth_getTransactionReceipt` has a receipt to give.
+    receipts: bool,
     /// The block parameter of every `latestQuote` call so far, as sent.
     latest_quote_blocks: Vec<serde_json::Value>,
     /// The block parameter of every `eth_getTransactionCount` so far, as sent.
@@ -106,6 +108,7 @@ impl MockRpc {
             code: "0x6001600052".to_owned(),
             is_updater: encode_calldata("r(bool)", &[Value::Bool(true)]).unwrap()[4..].to_vec(),
             latest_quote: (U256::zero(), Vec::new()),
+            receipts: false,
             latest_quote_blocks: Vec::new(),
             nonce_blocks: Vec::new(),
             vault: Address::zero(),
@@ -277,6 +280,11 @@ impl MockRpc {
             .unwrap()
             .delays
             .insert(method.to_owned(), delay);
+    }
+
+    /// Every transaction asked for from now on was mined in the block after the head.
+    pub(crate) fn serve_receipts(&self) {
+        self.state.lock().unwrap().receipts = true;
     }
 
     /// What `latestQuote` answers from now on.
@@ -466,7 +474,7 @@ impl State {
             }
             "eth_getBalance" => serde_json::json!(format!("{:#x}", U256::exp10(20))),
             // What node mode sends with: a tip, anvil's timestamp pin, and the send itself,
-            // kept for the test to decode. No receipt is served, so a push stops there.
+            // kept for the test to decode. A push stops there without `serve_receipts`.
             "eth_maxPriorityFeePerGas" => serde_json::json!("0x1"),
             "evm_setNextBlockTimestamp" => serde_json::Value::Null,
             "eth_sendRawTransaction" => {
@@ -476,6 +484,22 @@ impl State {
                 self.raw_transactions.push(raw);
                 serde_json::json!(format!("{hash:#x}"))
             }
+            "eth_getTransactionReceipt" if self.receipts => serde_json::json!({
+                "type": "0x2",
+                "status": "0x1",
+                "cumulativeGasUsed": "0x1",
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "logs": [],
+                "transactionHash": params[0],
+                "transactionIndex": "0x0",
+                "from": Address::zero(),
+                "to": Address::zero(),
+                "contractAddress": null,
+                "gasUsed": "0x1",
+                "effectiveGasPrice": "0x1",
+                "blockHash": H256::zero(),
+                "blockNumber": format!("{:#x}", self.head + 1),
+            }),
             // Any address is a contract here unless `set_code` says otherwise: preflight
             // refuses a target that is not one, and a test that runs the whole startup needs
             // it to pass.

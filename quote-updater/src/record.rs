@@ -383,6 +383,12 @@ impl Recorder {
         lock(&self.0).configs.push(snapshot);
     }
 
+    /// The quotes recorded since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_quotes(&self) -> Vec<QuoteRow> {
+        self.take().quotes.into_iter().map(|q| q.row).collect()
+    }
+
     /// Everything left since the last call, keeping only `latest`, which outlives flushes.
     fn take(&self) -> Pending {
         let mut pending = lock(&self.0);
