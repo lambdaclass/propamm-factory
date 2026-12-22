@@ -773,6 +773,13 @@ mod tests {
             gas_test.contains(&budget),
             "the gas test's update budget drifted from the alert's; expected `{budget}`"
         );
+        assert_eq!(
+            gas_test
+                .matches("assertLt(txGas, UPDATE_TX_GAS_BUDGET,")
+                .count(),
+            2,
+            "the gas test no longer holds both update shapes to the budget"
+        );
         let exp = ALERT_BASE_FEE_WEI.ilog10();
         let fee_digit = ALERT_BASE_FEE_WEI / 10u64.pow(exp);
         assert_eq!(
@@ -815,6 +822,22 @@ mod tests {
             NodePush::ALL.len(),
             4,
             "a new push outcome: does it spend gas?"
+        );
+        // Only `landed` is counted: a missed, unknown or unquoted update never made it into
+        // a block, and a foreign one was another key's.
+        assert_eq!(
+            LandingResult::ALL.len(),
+            5,
+            "a new landing outcome: does it spend gas?"
+        );
+        // PusherSignerDry's 2 is the bid: a key holding fewer than two updates' gas at the
+        // base fee cannot cover a max fee of twice it.
+        assert_eq!(crate::update::next_block_max_fee(1, 0), 2);
+        assert!(
+            rules.contains(
+                "expr: quote_updater_signer_balance_wei <= 0 or quote_updater_signer_runway_updates < 2\n"
+            ),
+            "PusherSignerDry drifted from the bid"
         );
         // Matched through the end of the line, so `>= 30` cannot satisfy a check for
         // `>= 3` the way the three prefix matches above would.
