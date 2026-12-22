@@ -10,7 +10,7 @@
 use ethrex_common::U256;
 use eyre::{Result, ensure};
 
-use crate::feed::{format_scaled, parse_decimal_scaled};
+use crate::feed::{decimal_parts, format_scaled, parse_decimal_scaled};
 
 /// A retail delta is configured in millionths, so the fraction it is written as has six
 /// decimals.
@@ -26,11 +26,13 @@ impl RetailDelta {
     /// fine as a hundredth of a basis point and below one.
     pub fn parse(text: &str) -> Result<RetailDelta> {
         let text = text.trim();
-        let fraction_digits = text
-            .split_once('.')
-            .map_or(0, |(_, digits)| digits.trim_end_matches('0').len());
+        let (int, frac, exponent) = decimal_parts(text)?;
+        let digits = format!("{int}{frac}");
+        // Where the last nonzero digit falls after the point, once the exponent moves it.
+        let decimals =
+            digits.trim_end_matches('0').len() as i64 - int.len() as i64 - i64::from(exponent);
         ensure!(
-            fraction_digits <= RETAIL_DECIMALS as usize,
+            decimals <= i64::from(RETAIL_DECIMALS),
             "{text} has more than {RETAIL_DECIMALS} decimal places"
         );
         let millionths = parse_decimal_scaled(text, RETAIL_DECIMALS)?;
@@ -153,8 +155,13 @@ mod tests {
             RetailDelta::parse("0.999999").unwrap(),
             RetailDelta(999_999)
         );
+        for two_bp in ["2e-4", "2E-4", "0.2e-3", "20e-5", "0.00020000"] {
+            assert_eq!(RetailDelta::parse(two_bp).unwrap(), RetailDelta(200));
+        }
         let refused = |text: &str| format!("{:#}", RetailDelta::parse(text).unwrap_err());
-        assert!(refused("0.0000001").contains("more than 6 decimal places"));
+        for too_fine in ["0.0000001", "5e-7", "1.25e-5"] {
+            assert!(refused(too_fine).contains("more than 6 decimal places"));
+        }
         assert!(refused("1").contains("the whole price or more"));
         assert!(refused("2").contains("write 0.0002 for 2 bp"));
         assert!(RetailDelta::parse("-0.0002").is_err());
