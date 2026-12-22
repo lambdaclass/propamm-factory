@@ -243,18 +243,19 @@ groups:
       #
       # Which updates spent gas. Builder mode: `landings_total{result="landed"}` — an update a
       # builder did not put in a block costs nothing, so the ones that landed are the ones
-      # that paid; `missed` and `not_quoted` read back as not in a block, and `foreign` is
-      # another key's write. Node mode sends straight to the RPC, so every push that was mined
-      # paid, whatever it did after: `landed`, `reverted` and `mismatch`. `failed` is left
-      # out: it is mostly a push that never got a receipt, but it also takes a mined push
-      # whose read-back failed, which paid — an undercount in node mode only. So is a
-      # builder-mode `unknown`, a read-back that failed on an update that may have landed and
-      # paid — an undercount only while the RPC is sick, which PusherLandingUnverified is
-      # already paging on. Node mode also pays a priority fee on top of the base fee; the
-      # reference stands for the whole price there. Both families are bound for every pair at
-      # construction (`Metrics::for_pair`), so the `+` always has both sides; the one a pair
-      # does not use sits at 0. `sum without (result)` rather than `by (pair)`, so the
-      # division matches each scrape target's balance against its own counters.
+      # that paid; `missed` read back as not in a block, `not_quoted` is a block nothing was
+      # quoted for, and `foreign` is another key's write. Node mode sends straight to the RPC,
+      # so every push that was mined paid, whatever it did after: `landed`, `reverted` and
+      # `mismatch`. `failed` is left out: it is mostly a push that never got a receipt, but it
+      # also takes a mined push whose read-back failed, which paid — an undercount in node
+      # mode only. So is a builder-mode `unknown`, a read-back that failed on an update that
+      # may have landed and paid — an undercount only while the RPC is sick, which
+      # PusherLandingUnverified is already paging on. Node mode also pays a priority fee on
+      # top of the base fee; the reference stands for the whole price there. Both families are
+      # bound for every pair at construction (`Metrics::for_pair`), so the `+` always has both
+      # sides; the one a pair does not use sits at 0. `sum without (result)` rather than `by
+      # (pair)`, so the division matches each scrape target's balance against its own
+      # counters.
       #
       # A lane that lands nothing has no burn, and a balance over zero is +Inf, never below a
       # week; zero over zero is NaN and silent too. A top-up resolves the page at the next
@@ -309,10 +310,11 @@ groups:
       # zero here is a real reading (a failed eth_getBalance writes NaN, never 0), so one is
       # enough, and `for: 5m` only rides out a scrape or two. What this does not catch: a key
       # drained by its own updates stops with dust, not at zero. The updater sends every
-      # update with UPDATE_GAS_LIMIT gas at twice the base fee, and a key holding less than
-      # that cannot land one; if the dust still covers a week at the reference price,
-      # PusherSignerNearlyDry never fires, and otherwise it goes quiet within a day, as the
-      # burn falls to zero and the ratio to +Inf. Neither rule pages that lane.
+      # update with UPDATE_GAS_LIMIT gas at twice the base fee (plus the tip, in node mode),
+      # and a key holding less than that cannot land one; if the dust still covers a week at
+      # the reference price, PusherSignerNearlyDry never fires, and otherwise it goes quiet
+      # within a day, as the burn falls to zero and the ratio to +Inf. Neither rule pages that
+      # lane.
       - alert: PusherSignerDry
         expr: quote_updater_signer_balance_wei <= 0
         for: 5m
