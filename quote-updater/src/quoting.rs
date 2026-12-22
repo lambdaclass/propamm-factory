@@ -2236,6 +2236,7 @@ mod tests {
     struct PairRun {
         task: JoinHandle<Result<Ended>>,
         stop: watch::Sender<bool>,
+        metrics: crate::metrics::PairMetrics,
         /// The head watcher this run reads from; aborted when the run is dropped.
         _head: crate::tasks::Tasks,
     }
@@ -2291,6 +2292,7 @@ mod tests {
             venues: Vec::new(),
             observers: Default::default(),
         };
+        let pair_metrics = live.metrics.clone();
         let opts = SendOpts {
             target: Address::from_slice(&[0x77; 20]),
             chain_id: 1,
@@ -2338,6 +2340,7 @@ mod tests {
         PairRun {
             task,
             stop,
+            metrics: pair_metrics,
             _head: head_tasks,
         }
     }
@@ -2622,6 +2625,49 @@ mod tests {
             );
             assert!(wait_for_block(&b, block + 1, Duration::from_secs(5)).await);
         }
+        pair.shutdown().await;
+    }
+
+    /// The runway counts updates at the gas limit the last one was signed at, a pricer's table
+    /// included, not at the one the pair's own table needs.
+    #[tokio::test]
+    async fn the_runway_is_priced_at_the_computed_tables_gas_limit() {
+        use crate::pricing::{Diagnostics, Pricer, Refusal, SizeTable, TickCtx};
+
+        struct Computed(SizeCharges);
+        impl Pricer for Computed {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::from(5u64), U256::exp10(18)).with_size_charges(self.0))
+            }
+        }
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let computed = SizeCharges::by_side(&table("4:0, rest:100"), &table("rest:2")).unwrap();
+        let mut shape = crate::testing::pair_with(false, 6);
+        shape.size_table = Some(SizeCharges::parse("10:0, 30:2, rest:5").unwrap());
+        let (_market, rx) = watch::channel(Some(sample(U256::exp10(18))));
+        let values = ValueSource::new(
+            Box::new(Computed(computed)),
+            "computed",
+            Some(rx),
+            Arc::new(shape),
+            crate::update::Bound::none(),
+        );
+
+        let rpc = MockRpc::spawn(100).await;
+        let b = mock::spawn(mock::Behaviour::Ack).await;
+        let pair = spawn_pair_with(&rpc, &[&b], values, true);
+        assert!(wait_for_block(&b, 101, Duration::from_secs(5)).await);
+        for head in 101..=100 + RUNWAY_CHECK_BLOCKS {
+            rpc.set_head(head);
+            assert!(wait_for_block(&b, head + 1, Duration::from_secs(5)).await);
+        }
+        // The mock's key holds 100 ETH and its base fee is 1 gwei.
+        let updates = U256::exp10(20)
+            / (U256::from(crate::update::UPDATE_GAS_LIMIT + 50_000) * U256::exp10(9));
+        assert_eq!(
+            pair.metrics.signer_runway_updates.get(),
+            updates.as_u64() as f64
+        );
         pair.shutdown().await;
     }
 

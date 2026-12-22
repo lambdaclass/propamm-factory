@@ -15,7 +15,8 @@
 //! ```
 //!
 //! It is a price, not a limit: a table cannot refuse a fill, so a taker who pays `over` goes
-//! past the cap. And it is as fresh as the vault reading it is computed from.
+//! past the cap. And it is as fresh as the vault reading it is computed from: a block's update
+//! signed before the last block's fill was read offers the same room again.
 
 use std::time::Duration;
 
