@@ -1359,7 +1359,7 @@ contract PropAMMRetailTest is Quotes {
         MockRouter router = new MockRouter(amm);
         (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
         vm.prank(user);
-        (uint256 quoted, address venue) = fac.quoteV1(address(router), WETH, USDT, 4e18, recipient, a, signature);
+        (uint256 quoted, address venue) = fac.quoteV1(address(router), WETH, USDT, 4e18, user, a, signature);
         assertEq(quoted, _usdt(4, RETAIL + _impact(4)));
         assertEq(venue, address(amm));
         assertFalse(amm.retailNonceUsed(signer, a.nonce));
@@ -1434,6 +1434,45 @@ contract PropAMMRetailTest is Quotes {
         assertGt(_swapV1(router, stranger, user, 1e18, a, signature), plain);
     }
 
+    /// Through the router, a quote is what the swap fills at: the retail price when the output
+    /// goes to the account, `delta` when the account only calls.
+    function test_throughTheRouterTheQuoteIsWhatTheSwapGets() public {
+        assertEq(_quoteThenSwapV1(user, 0), _usdt(4, RETAIL + _impact(4)));
+        assertEq(_quoteThenSwapV1(recipient, 1), _usdt(4, DELTA + _impact(4)));
+        assertEq(_quoteThenSwapViaVenueV1(user, 2), _usdt(4, RETAIL + _impact(4)));
+        assertEq(_quoteThenSwapViaVenueV1(recipient, 3), _usdt(4, DELTA + _impact(4)));
+    }
+
+    /// `user` quotes and then swaps 4 WETH through the router under their own attestation, the
+    /// output going to `to`. Undone afterwards, so each call starts from the same vault.
+    function _quoteThenSwapV1(address to, uint256 nonce) internal returns (uint256 quoted) {
+        uint256 snapshot = vm.snapshotState();
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, nonce);
+        bytes memory signature = _sign(a);
+        vm.prank(user);
+        (quoted,) = fac.quoteV1(address(router), WETH, USDT, 4e18, to, a, signature);
+        assertEq(_swapV1(router, user, to, 4e18, a, signature), quoted);
+        vm.revertToState(snapshot);
+    }
+
+    /// The same, on the venue the user picks.
+    function _quoteThenSwapViaVenueV1(address to, uint256 nonce) internal returns (uint256 quoted) {
+        uint256 snapshot = vm.snapshotState();
+        address router = address(new MockRouter(amm));
+        IFacilitator.RetailAttestation memory a = _attestation(user, nonce);
+        bytes memory signature = _sign(a);
+        MockToken(WETH).mint(user, 4e18);
+        vm.startPrank(user);
+        MockToken(WETH).approve(address(fac), 4e18);
+        (quoted,) = fac.quoteVenueV1(router, address(amm), WETH, USDT, 4e18, to, a, signature);
+        (uint256 out,) =
+            fac.swapViaVenueV1(router, address(amm), WETH, USDT, 4e18, 0, to, block.timestamp, a, signature);
+        vm.stopPrank();
+        assertEq(out, quoted);
+        vm.revertToState(snapshot);
+    }
+
     /// A router that pays itself, or anyone but the account, while the attestation is up
     /// gets the price everyone else gets, and leaves the nonce for the user.
     function test_aRouterThatPaysSomeoneElseGetsNoRetail() public {
@@ -1453,7 +1492,7 @@ contract PropAMMRetailTest is Quotes {
         (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
         vm.prank(user);
         (uint256 quoted, address venue) =
-            fac.quoteVenueV1(address(router), address(amm), WETH, USDT, 4e18, recipient, a, signature);
+            fac.quoteVenueV1(address(router), address(amm), WETH, USDT, 4e18, user, a, signature);
         assertEq(quoted, _usdt(4, RETAIL + _impact(4)));
         assertEq(venue, address(amm));
         assertFalse(amm.retailNonceUsed(signer, a.nonce));

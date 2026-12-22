@@ -170,7 +170,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
     ) external override nonReentrant returns (uint256 amountOut, address executedVenue) {
         IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
         IERC20(tokenIn).forceApprove(router, amountIn);
-        _present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
+        _presentToRouter(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
         (amountOut, executedVenue) =
             IPropAMMRouter(router).swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
         _attested = false;
@@ -187,7 +187,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         RetailAttestation calldata attestation_,
         bytes calldata signature
     ) external override nonReentrant returns (uint256 bestQuote, address venue) {
-        _present(attestation_, signature, tokenIn, tokenOut, amount, recipient);
+        _presentToRouter(attestation_, signature, tokenIn, tokenOut, amount, recipient);
         (bestQuote, venue) = IPropAMMRouter(router).quoteV1(tokenIn, tokenOut, amount);
         _attested = false;
     }
@@ -208,7 +208,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
     ) external override nonReentrant returns (uint256 amountOut, address executedVenue) {
         IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
         IERC20(tokenIn).forceApprove(router, amountIn);
-        _present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
+        _presentToRouter(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);
         (amountOut, executedVenue) = IPropAMMRouter(router)
             .swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
         _attested = false;
@@ -226,7 +226,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         RetailAttestation calldata attestation_,
         bytes calldata signature
     ) external override nonReentrant returns (uint256 amountOut, address quotedVenue) {
-        _present(attestation_, signature, tokenIn, tokenOut, amount, recipient);
+        _presentToRouter(attestation_, signature, tokenIn, tokenOut, amount, recipient);
         (amountOut, quotedVenue) = IPropAMMRouter(router).quoteVenueV1(venue, tokenIn, tokenOut, amount);
         _attested = false;
     }
@@ -243,6 +243,22 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         return keccak256(
             abi.encode(EIP712_DOMAIN_TYPEHASH, keccak256("Facilitator"), keccak256("1"), block.chainid, address(this))
         );
+    }
+
+    /// @notice `_present` for a call that goes through the router: `a` has to name the recipient.
+    /// @dev A propAMM fills at the retail price for the router only when the output goes to the
+    /// account. A quote gives it no recipient to check, so without this it would promise a price
+    /// the swap does not get.
+    function _presentToRouter(
+        RetailAttestation calldata a,
+        bytes calldata signature,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        address recipient
+    ) internal {
+        if (a.account != recipient) return;
+        _present(a, signature, tokenIn, tokenOut, amountIn, recipient);
     }
 
     /// @notice Puts `a` up for the call in progress, if it holds for this caller and order.

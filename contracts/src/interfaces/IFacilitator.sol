@@ -135,8 +135,8 @@ interface IFacilitator {
     /// @notice `swapV1` on `router`, with `attestation_` standing behind every venue the router
     /// reaches while it runs.
     /// @dev Takes `amountIn` from the caller, who has approved this contract for it, and
-    /// approves `router` to pull it. The attestation holds as for `swap`. A propAMM the router
-    /// calls fills at the retail price only if the output goes to the attested account.
+    /// approves `router` to pull it. The attestation holds as for `swap`, except that its
+    /// account has to be the recipient: being the caller is not enough.
     function swapV1(
         address router,
         address tokenIn,
@@ -151,7 +151,8 @@ interface IFacilitator {
 
     /// @notice `quoteV1` on `router`, with `attestation_` standing behind every venue quote the
     /// router asks for. Moves nothing and spends nothing.
-    /// @dev Like `quote`: meant to be simulated from the account that will send the swap.
+    /// @dev Like `quote`: meant to be simulated from the account that will send the swap. The
+    /// attestation holds as for `swapV1`, so the two agree on whether the price is retail.
     function quoteV1(
         address router,
         address tokenIn,

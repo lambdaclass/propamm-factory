@@ -511,6 +511,11 @@ MUTANTS = [
         ),
     ),
     (
+        "facilitator: through the router, the account may be only the caller",
+        FACILITATOR,
+        drop(f"{I8}if (a.account != recipient) return;\n"),
+    ),
+    (
         "facilitator: keeps the input",
         FACILITATOR,
         ("safeTransferFrom(msg.sender, propAMM, amountIn);", "safeTransferFrom(msg.sender, address(this), amountIn);"),
