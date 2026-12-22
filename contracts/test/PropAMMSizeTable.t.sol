@@ -893,12 +893,49 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(amm.quote(USDT, WETH, 3_200_000e6), _weth(2_000, DELTA));
     }
 
-    /// Fills on one side leave the other side's table where it started.
+    /// A pair's two sides pay out different tokens, so a fill on either leaves the other's count,
+    /// and where it prices in its table, where it started.
     function test_asym_eachSideCountsOnItsOwnTable() public {
+        uint256 before = vm.snapshotState();
         _publishBySide(DELTA, _steps(), _steps());
         _swap(WETH, USDT, 12_000e18);
+        assertEq(amm.fills(vault, WETH), 0, "selling WETH");
         assertEq(amm.quote(USDT, WETH, 6_400_000e6), _weth(4_000, DELTA));
         assertEq(amm.quote(WETH, USDT, 4_000e18), _usdt(4_000, DELTA + 5e14));
+
+        vm.revertToState(before);
+        _publishBySide(DELTA, _steps(), _steps());
+        _swap(USDT, WETH, 19_200_000e6);
+        assertEq(amm.fills(vault, USDT), 0, "buying WETH");
+        assertEq(amm.quote(WETH, USDT, 4_000e18), _usdt(4_000, DELTA));
+        assertEq(amm.quote(USDT, WETH, 6_400_000e6), _weth(4_000, DELTA + 5e14));
+    }
+
+    /// Tables per side price from the vault's count of the token paid out, shared by its pairs:
+    /// WETH bought on WETH/USDC, where the taker sells token0, and on WETH/USDT, where it sells
+    /// token1, continue one count, each fill priced by its own pair's table for its side: 0, 2
+    /// and 5 bp on WETH/USDC, 0, 1.5 and 4 bp on WETH/USDT. Neither counts for the token taken in.
+    function test_asym_aVaultsPairsShareTheCountAcrossSides() public {
+        uint256[] memory buyingOnUsdt = new uint256[](3);
+        buyingOnUsdt[0] = _row(100_000, 0);
+        buyingOnUsdt[1] = _row(300_000, 150);
+        buyingOnUsdt[2] = _row(0, 400);
+        _publishBySide(DELTA, _flat(300), buyingOnUsdt);
+        (uint256 header, uint256[] memory ext) = _quoteWithTables(DELTA, 1e36 / MID, _steps(), _flat(400));
+        _send(wethUsdc, header, ext);
+
+        assertEq(_swap(USDC, WETH, 6_400_000e6), _weth(4_000, DELTA), "WETH/USDC's first row");
+        assertEq(amm.fills(vault, WETH) & ((1 << 104) - 1), 4_000e18);
+        assertEq(amm.fills(vault, USDC), 0, "USDC taken in");
+
+        assertEq(_swap(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 1.5e14), "WETH/USDT's second row");
+        assertEq(amm.fills(vault, WETH) & ((1 << 104) - 1), 12_000e18);
+        assertEq(amm.fills(vault, USDT), 0, "USDT taken in");
+
+        assertEq(amm.quote(USDC, WETH, 1_600e6), _weth(1, DELTA + 5e14), "WETH/USDC's last row");
+        assertEq(amm.quote(USDT, WETH, 1_600e6), _weth(1, DELTA + 4e14), "WETH/USDT's last row");
+        assertEq(amm.quote(WETH, USDT, 1e18), _usdt(1, DELTA + 3e14), "selling WETH on WETH/USDT");
+        assertEq(amm.quote(WETH, USDC, 1e18), _usdt(1, DELTA + 4e14), "selling WETH on WETH/USDC");
     }
 
     //------------------------------

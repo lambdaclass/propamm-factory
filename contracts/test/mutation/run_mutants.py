@@ -772,6 +772,20 @@ MUTANTS = [
     ("asym table: the sides read each other's table", PROPAMM, ("if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {", "if (side == 0 && flags & FLAG_ASYM_TABLE != 0) {")),
     ("asym table: the second table starts where the first does", PROPAMM, drop(f"{I12}offset += words;\n")),
     ("asym table: the second table's first word is the first's", PROPAMM, drop(f"{I12}first = _ext(q, offset);\n")),
+    (
+        "asym table: a pair with a table per side counts its fills apart",
+        PROPAMM,
+        [
+            (
+                "uint256 f = fills[p.vault][tokenOut];",
+                "uint256 f = fills[uint8(pairQuotes[p.pairKey].header >> 192) & FLAG_ASYM_TABLE != 0 ? address(uint160(p.pairKey)) : p.vault][tokenOut];",
+            ),
+            (
+                "fills[p.vault][p.tokenOut] =",
+                "fills[uint8(pairQuotes[p.pairKey].header >> 192) & FLAG_ASYM_TABLE != 0 ? address(uint160(p.pairKey)) : p.vault][p.tokenOut] =",
+            ),
+        ],
+    ),
     ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, tokenIn < tokenOut ? 0 : 1);", "_quoteOf(p.pairKey, 0);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),

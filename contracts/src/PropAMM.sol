@@ -125,8 +125,8 @@ contract PropAMM is
     }
 
     /// @notice What `_pricing` reads for one pair in one direction, for `_amountOut` to price with.
-    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`. `filled`
-    /// and `ref` are set only when the quote carries a size table.
+    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`.
+    /// `tokenOut`, `filled` and `ref` are set only when the quote carries a size table.
     struct Pricing {
         address vault;
         uint256 vaultBalance;
