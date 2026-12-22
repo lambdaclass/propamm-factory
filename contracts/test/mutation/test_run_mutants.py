@@ -83,14 +83,24 @@ class Catalogue(unittest.TestCase):
     def test_every_mutant_finds_its_text_once_in_the_contracts(self):
         self.assertTrue(run_mutants.MUTANTS)
         for name, file, edit in run_mutants.MUTANTS:
-            mutated = source = (run_mutants.CONTRACTS / file).read_text()
-            edits = [edit] if isinstance(edit, tuple) else edit
             with self.subTest(name):
-                self.assertTrue(edits)
-                for old, new in edits:
-                    self.assertEqual(mutated.count(old), 1)
-                    mutated = mutated.replace(old, new)
-                self.assertNotEqual(mutated, source)
+                _, refused = run_mutants.mutate(edit, file, (run_mutants.CONTRACTS / file).read_text())
+                self.assertIsNone(refused)
+
+    def test_a_mutant_is_refused_unless_each_edit_finds_its_text_once(self):
+        mutate = lambda edit, source="a b c": run_mutants.mutate(edit, "f.sol", source)
+        self.assertEqual(mutate(("b", "x")), ("a x c", None))
+        self.assertEqual(mutate([("b", "x"), ("x", "y")]), ("a y c", None))
+        # Each edit reads what the ones before it left, not the source.
+        self.assertIsNotNone(mutate([("b", "x"), ("b", "y")])[1])
+        self.assertIsNotNone(mutate(("z", "x"))[1])
+        self.assertIsNotNone(mutate(("a", "x"), "a a")[1])
+        self.assertIsNotNone(mutate([])[1])
+        self.assertIsNotNone(mutate(())[1])
+        self.assertIsNotNone(mutate(("b", "b"))[1])
+        self.assertIsNotNone(mutate([("b", "x"), ("x", "b")])[1])
+        # And the runner refuses it before building anything.
+        self.assertEqual(run_mutants.run_mutant(("m", "f.sol", ("z", "x")), None, {"f.sol": "a"}, {})[1], "error")
 
 
 if __name__ == "__main__":

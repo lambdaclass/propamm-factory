@@ -662,6 +662,14 @@ MUTANTS = [
         ),
     ),
     (
+        "size table: a fill without a table after the first resets the count",
+        PROPAMM,
+        (
+            "p.ref = (f >> 104) & FILL_MASK;",
+            "p.ref = (f >> 104) & FILL_MASK;\n                if (p.vaultBalance + p.filled < p.ref) p.filled = 0;",
+        ),
+    ),
+    (
         "size table: quoteFillable ignores the count on a pair sorted the other way",
         PROPAMM,
         (
@@ -891,17 +899,29 @@ def copy_of_the_contracts(into):
     os.symlink(CONTRACTS / "lib", into / "lib", target_is_directory=True)
 
 
+def mutate(edit, file, source):
+    """`source` with a mutant's edits applied in turn, each to text found once in what the edits
+    before it left, and `None`; or `None` and why it cannot be."""
+    edits = [edit] if edit and isinstance(edit[0], str) else list(edit)
+    if not edits:
+        return None, "it makes no edit"
+    mutated = source
+    for old, new in edits:
+        if mutated.count(old) != 1:
+            return None, f"its text occurs {mutated.count(old)} times in {file}, not once"
+        mutated = mutated.replace(old, new)
+    if mutated == source:
+        return None, "its edits change nothing"
+    return mutated, None
+
+
 def run_mutant(mutant, workdir, pristine, baseline):
     """Applies one mutant to the copy in `workdir`, judges it, and puts the file back."""
     name, file, edit = mutant
-    source = mutated = pristine[file]
-    edits = [edit] if isinstance(edit, tuple) else edit
-    if not edits:
-        return name, "error", "it makes no edit"
-    for old, new in edits:
-        if mutated.count(old) != 1:
-            return name, "error", f"its text occurs {mutated.count(old)} times in {file}, not once"
-        mutated = mutated.replace(old, new)
+    source = pristine[file]
+    mutated, refused = mutate(edit, file, source)
+    if refused:
+        return name, "error", refused
     target = workdir / file
     target.write_text(mutated)
     try:
