@@ -2,6 +2,7 @@
 pragma solidity ^0.8.35;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
@@ -26,6 +27,9 @@ import {Quotes} from "./utils/Quotes.sol";
 /// block after the one whose quotes setUp stored, so every slot written is already nonzero, as
 /// it is for a pair quoted every block. The figures leave out the transaction's base cost and
 /// calldata, which `updateMany` pays once for the batch.
+///
+/// USDC/USDT carries a three-row size table, and the vault's count of USDT was written a block
+/// before setUp's: a pair whose table and count are rewritten every block it trades.
 contract PropAMMGasTest is Quotes {
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -81,13 +85,20 @@ contract PropAMMGasTest is Quotes {
             )
         );
 
+        MockToken(USDT).mint(vault, 1_600_000e6); // 1000 WETH worth
+        vm.prank(vault);
+        MockToken(USDT).approve(address(propAmm), type(uint256).max);
+
+        _pushTable(keys[3]);
+        MockToken(USDC).mint(address(propAmm), 1_000e6);
+        propAmm.swap(USDC, USDT, 1_000e6, 0, owner, vm.getBlockTimestamp());
+        _nextBlock();
+
         _pushQuotes(propAmm, updater, keys, 5e14, 1600e18);
         // WETH/USDC with a `mid` too wide for the header, so `update_wideMid` writes over two
         // nonzero slots.
         _pushQuote(propAmm, updater, WETH, USDC, 5e14, 1e40);
-        MockToken(USDT).mint(vault, 1_600_000e6); // 1000 WETH worth
-        vm.prank(vault);
-        MockToken(USDT).approve(address(propAmm), type(uint256).max);
+        _pushTable(keys[3]);
     }
 
     /// ERC165Checker makes three such calls (IERC165, 0xffffffff, then the interface), the first
@@ -207,6 +218,71 @@ contract PropAMMGasTest is Quotes {
         assertLt(batch, 4 * one, "a batch of four costs as much as four updates");
     }
 
+    /// The updater's transaction for a pair with a three-row size table: one more slot written.
+    function test_gas_updateOnePairWithASizeTable() public {
+        _nextBlock();
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(6e14, 1e18 + 1, _steps());
+        vm.prank(updater);
+        propAmm.update(keys[3], header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall("update_sizeTable");
+    }
+
+    /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
+    /// listed pair's first, with a wide `mid` and no table, or the most rows a table of one, two
+    /// or three words holds, every slot it writes fresh, from cold, with the quote id it sends
+    /// as `meta`. `quote-updater` checks each limit against these figures
+    /// (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and CI that the committed
+    /// figures are the ones this test measures.
+    function test_gas_updateAFreshPair() public {
+        _freshUpdate(0, "update_wideMid_fresh");
+        _freshUpdate(6, "update_sizeTable6_fresh");
+        _freshUpdate(12, "update_sizeTable12_fresh");
+        _freshUpdate(18, "update_sizeTable18_fresh");
+    }
+
+    /// WBTC/WETH, listed here and not in `setUp`, its update with `n` rows (none: no table)
+    /// measured and then undone.
+    function _freshUpdate(uint256 n, string memory name) internal {
+        uint256 before = vm.snapshotState();
+        vm.prank(owner);
+        propAmm.addPair(WBTC, WETH, vault);
+        uint256[] memory rows = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, i * 100);
+        }
+        (uint256 header, uint256[] memory ext) = n == 0 ? _quote(6e14, 1e40) : _quoteWithTable(6e14, 1e40, rows);
+        assertEq(ext.length, 1 + (n + 5) / 6);
+        // `quote-updater`'s `meta`: version 1, then the quote id under tag 1, its largest.
+        bytes memory meta = abi.encodePacked(uint8(1), uint8(1), type(uint64).max);
+        // `addPair` warmed what the update reads; a transaction of its own starts cold. Read
+        // before cooling: `vm.load` warms the slot it reads.
+        address implementation = address(uint160(uint256(vm.load(address(propAmm), ERC1967Utils.IMPLEMENTATION_SLOT))));
+        vm.cool(address(propAmm));
+        vm.cool(implementation);
+        vm.prank(updater);
+        propAmm.update(_keyOf(WBTC, WETH), header, uint64(vm.getBlockTimestamp()), ext, meta);
+        vm.snapshotGasLastCall(name);
+        vm.revertToState(before);
+    }
+
+    /// A cold quote under a size table: the table's word and the vault's count of tokenOut are two more
+    /// cold reads than a quote without one.
+    function test_gas_quoteUnderASizeTable() public {
+        propAmm.quote(USDC, USDT, 500e6);
+        vm.snapshotGasLastCall("quote_sizeTable");
+    }
+
+    /// The same leg as `swap`, under the size table: it also rewrites the vault's count of tokenOut.
+    function test_gas_swapUnderASizeTable() public {
+        (uint256 fill, uint256 out) = propAmm.quoteFillable(USDC, USDT, 10_000_000e6);
+        MockToken(USDC).mint(address(propAmm), fill);
+
+        propAmm.swap(USDC, USDT, fill, out, trader, block.timestamp);
+        vm.snapshotGasLastCall("swap_sizeTable");
+
+        assertEq(MockToken(USDT).balanceOf(trader), out);
+    }
+
     /// A leg the router places at the reported fill, for the record. Measured warm, as the router
     /// runs it: `quoteFillable` and the push come earlier in the same transaction.
     function test_gas_swapAtTheReportedFill() public {
@@ -217,6 +293,20 @@ contract PropAMMGasTest is Quotes {
         vm.snapshotGasLastCall("swap");
 
         assertEq(MockToken(USDT).balanceOf(trader), out);
+    }
+
+    /// First 10% of the vault free, 10% to 30% at 2 bp, above that 5 bp.
+    function _steps() internal pure returns (uint256[] memory r) {
+        r = new uint256[](3);
+        r[0] = _row(100_000, 0);
+        r[1] = _row(300_000, 200);
+        r[2] = _row(0, 500);
+    }
+
+    function _pushTable(uint256 key) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(5e14, 1e18, _steps());
+        vm.prank(updater);
+        propAmm.update(key, header, uint64(vm.getBlockTimestamp()), ext, "");
     }
 
     function _deployToken(address where, uint8 decimals) internal {

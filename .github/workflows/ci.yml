@@ -34,6 +34,29 @@ jobs:
       - run: forge build
       - run: forge fmt --check
       - run: forge test
+      # quote-updater's gas limits are tested against the fresh-update figures committed in the
+      # snapshot (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`). Measured here on
+      # their own, into a snapshot deleted first, so a figure this run did not measure is
+      # missing rather than read back from the checkout. Fails when one is missing on either
+      # side or measures above what is committed: commit the snapshot `forge test` writes.
+      - name: Fresh-update gas figures are no lower than measured
+        run: |
+          rm snapshots/PropAMMGasTest.json
+          forge test --match-test test_gas_updateAFreshPair
+          python3 - <<'PY'
+          import json, subprocess, sys
+          measured = json.load(open("snapshots/PropAMMGasTest.json"))
+          committed = json.loads(subprocess.check_output(
+              ["git", "show", "HEAD:contracts/snapshots/PropAMMGasTest.json"]))
+          fresh = lambda figures: {k for k in figures if k.endswith("_fresh")}
+          if not fresh(committed) or fresh(measured) != fresh(committed):
+              sys.exit(f"fresh figures differ: measured {sorted(fresh(measured))}, committed {sorted(fresh(committed))}")
+          high = [k for k in fresh(committed) if int(measured[k]) > int(committed[k])]
+          if high:
+              sys.exit("measured above the committed snapshot: " + ", ".join(
+                  f"{k} {measured[k]} > {committed[k]}" for k in sorted(high)))
+          print("ok:", ", ".join(f"{k} {measured[k]}" for k in sorted(fresh(committed))))
+          PY
 
   mutation:
     name: Contracts (mutation run)

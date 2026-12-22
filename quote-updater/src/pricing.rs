@@ -567,6 +567,10 @@ pub struct PairShape {
     /// its venues may disagree before the core withdraws the quote. `None` is the default
     /// limit, which follows the spread the pair publishes; see `agreement`.
     pub max_source_divergence: Option<U256>,
+    /// The pair's `size_charges`, which ride on every update it publishes. The core holds
+    /// `delta` plus the table's top charge below one whole unit, which is where PropAMM
+    /// refuses the quote (`size_table::check_spread`).
+    pub size_table: Option<crate::size_table::SizeTable>,
 }
 
 /// The pair's reference market this tick: the composite of its `symbol`/`sources`, fresh.
@@ -859,17 +863,13 @@ pub(crate) fn backstop(
     market: Option<&Market>,
     pair: &PairShape,
 ) -> Result<(), Unusable> {
-    let unit = crate::config::spread_scale(pair.price_decimals);
-    if out.delta >= unit {
-        return Err(Unusable::new(
-            UnusableKind::DeltaOverflow,
-            format!(
-                "the pricer's half-spread {} is not below one whole unit ({unit}); refusing \
-                 to publish a spread that leaves the taker nothing",
-                out.delta
-            ),
-        ));
-    }
+    crate::size_table::check_spread(out.delta, pair.size_table.as_ref(), pair.price_decimals)
+        .map_err(|err| {
+            Unusable::new(
+                UnusableKind::DeltaOverflow,
+                format!("refusing the pricer's price: {err:#}"),
+            )
+        })?;
     crate::ensure_fits_header(out.delta)
         .map_err(|err| Unusable::new(UnusableKind::DeltaOverflow, format!("{err:#}")))?;
     if out.mid.is_zero() {
@@ -1434,6 +1434,7 @@ mod tests {
             inverted,
             price_decimals,
             target: Address::repeat_byte(3),
+            size_table: None,
         }
     }
 
@@ -1591,6 +1592,27 @@ mod tests {
         backstop(at(U256::zero(), "6156"), Some(&market), &p)
             .expect("a far mid is the band's business");
         backstop(at(U256::from(1), "123"), None, &p).expect("no market: nothing to compare");
+    }
+
+    /// Under `size_charges` the smallest fill pays the first row's charge on top of `delta`,
+    /// and PropAMM refuses a table whose first row brings that to a whole unit: the core
+    /// withdraws the quote first, under `delta_overflow`.
+    /// The backstop holds `delta` plus the pair's top size charge below a unit, not only its
+    /// first: PropAMM refuses a table whose top row, with `delta`, leaves a fill nothing.
+    #[test]
+    fn the_backstop_holds_delta_and_the_top_size_charge_below_a_unit() {
+        let mut p = pair(false, 18);
+        let unit = crate::config::spread_scale(18);
+        let mid = U256::exp10(18);
+        let top = U256::from(5u64) * U256::exp10(14);
+        p.size_table = Some(crate::size_table::SizeTable::parse("10:1, rest:5").unwrap());
+        let err = backstop(PricerOutput::new(unit - top, mid), None, &p).unwrap_err();
+        assert_eq!(err.kind(), Some(UnusableKind::DeltaOverflow));
+        assert!(format!("{err}").contains("size_charges"), "{err}");
+        backstop(PricerOutput::new(unit - top - 1, mid), None, &p).expect("a hair under a unit");
+        p.size_table = None;
+        backstop(PricerOutput::new(unit - top, mid), None, &p)
+            .expect("without a table the delta alone is held below a unit");
     }
 
     #[test]

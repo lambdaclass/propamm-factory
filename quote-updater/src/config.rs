@@ -17,6 +17,7 @@ use url::Url;
 use crate::{
     breaker::{BreakerConfig, WindowConfig, percent},
     feed::{format_scaled, parse_decimal_scaled},
+    size_table::SizeTable,
     venue::VenueId,
 };
 
@@ -357,6 +358,10 @@ pub struct RawPair {
     pub min_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mid: Option<String>,
+    /// What a fill pays on top of `delta` for its size, as rows `percent:bps` of the vault:
+    /// `"10:0, 30:2, rest:5"`. See [`SizeTable`]. Blank: the contract's own fixed impact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_charges: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_deviation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,10 +812,13 @@ fn parse_feeds(raw: &RawPair, price_decimals: u32, at: &str) -> Result<Option<Fe
     }))
 }
 
-/// Refuses a pair whose `max_source_lag_ms` the file parser would refuse, with the same
-/// message: for the backoffice, which checks an edit before writing it. A pair not setting
-/// it is not looked at, so nothing else changes there.
+/// Refuses a pair whose `max_source_lag_ms`, `max_source_divergence` or `size_charges` the
+/// file parser would refuse, with the same message: for the backoffice, which checks an edit
+/// before writing it. A pair not setting them is not looked at, so nothing else changes there.
 pub(crate) fn check_source_keys(raw: &RawPair) -> Result<()> {
+    if let Some(text) = &raw.size_charges {
+        SizeTable::parse(text).wrap_err("this pair: invalid size_charges")?;
+    }
     if raw.max_source_lag_ms.is_none() && raw.max_source_divergence.is_none() {
         return Ok(());
     }
@@ -1026,6 +1034,9 @@ pub struct PairSpec {
     /// no `symbol`/`sources`, which only a kind that reads no market can price.
     pub feeds: Option<Feeds>,
     pub band: MidBand,
+    /// The pair's `size_charges`, published with every update; `None` leaves fills to the
+    /// contract's fixed impact, which is the default.
+    pub size_table: Option<SizeTable>,
     /// Trip/recovery settings for this pair's price circuit breaker; `None` leaves the
     /// pair unguarded, which is the default.
     pub breaker: Option<BreakerConfig>,
@@ -1336,6 +1347,14 @@ pub fn config_from_raw(
 
         let guards = parse_guards(raw_pair, &at)?;
 
+        let size_table = raw_pair
+            .size_charges
+            .as_deref()
+            .map(|text| {
+                SizeTable::parse(text).wrap_err_with(|| format!("{at}: invalid size_charges"))
+            })
+            .transpose()?;
+
         let spec = PairSpec {
             tokens,
             lane,
@@ -1343,6 +1362,7 @@ pub fn config_from_raw(
             pricing,
             feeds,
             band,
+            size_table,
             breaker,
             guards,
             key_env: raw_pair.key_env.clone(),
@@ -1407,6 +1427,8 @@ pub struct ResolvedPair {
     pub feeds: Option<Feeds>,
     /// The lane's orientation, which the feed it spawns and every kind's `PairShape` carry.
     pub invert: bool,
+    /// The pair's size charges, which its `ValueSource` carries to both send paths.
+    pub size_table: Option<SizeTable>,
     /// The settings a live breaker is built from, which the caller does exactly once.
     ///
     /// Deliberately here and not on [`Pair`]: `Pair` is cloned on every supervised restart,
@@ -1500,6 +1522,7 @@ pub fn resolve_pairs<F: Fn(&str) -> Option<String>>(
             pricing: spec.pricing,
             feeds: spec.feeds,
             invert: spec.invert,
+            size_table: spec.size_table,
             guards: spec.guards,
             breaker: spec.breaker,
         });
@@ -2084,6 +2107,43 @@ sources = [
             "{written}"
         );
         parse_config(&written, 18).expect("a rendered config must load");
+    }
+
+    /// `size_charges` is off unless set; set, it is the pair's table, which a reload sees
+    /// change, which is written back as written, and which the backoffice refuses before
+    /// writing with the parser's own message.
+    #[test]
+    fn size_charges_parse_into_the_pairs_table_and_refuse_a_bad_one() {
+        let plain = parse_config(&pair_with(""), 18).unwrap();
+        assert_eq!(plain.pairs[0].size_table, None);
+
+        let body = "size_charges = \"10:0, 30:2, rest:5\"\n";
+        let set = parse_config(&pair_with(body), 18).unwrap();
+        assert_eq!(
+            set.pairs[0].size_table,
+            Some(SizeTable::parse("10:0, 30:2, rest:5").unwrap())
+        );
+        assert_ne!(set.pairs, plain.pairs, "a reload sees the change");
+
+        let raw: RawConfig = toml::from_str(&pair_with(body)).unwrap();
+        let written = render_raw(&raw).unwrap();
+        assert!(written.contains(body.trim_end()), "{written}");
+        assert_eq!(parse_config(&written, 18).unwrap().pairs, set.pairs);
+        let raw_plain: RawConfig = toml::from_str(&pair_with("")).unwrap();
+        assert!(!render_raw(&raw_plain).unwrap().contains("size_charges"));
+
+        let bad = "size_charges = \"10:3, 30:2\"\n";
+        let err = format!(
+            "{:#}",
+            parse_config(&pair_with(bad), 18).map(|_| ()).unwrap_err()
+        );
+        assert!(err.contains("pair 1: invalid size_charges"), "{err}");
+        assert!(err.contains("charges less than the row before it"), "{err}");
+        let raw: RawConfig = toml::from_str(&pair_with(bad)).unwrap();
+        let err = format!("{:#}", check_source_keys(&raw.pairs[0]).unwrap_err());
+        assert!(err.contains("charges less than the row before it"), "{err}");
+        let raw: RawConfig = toml::from_str(&pair_with(body)).unwrap();
+        check_source_keys(&raw.pairs[0]).unwrap();
     }
 
     #[test]

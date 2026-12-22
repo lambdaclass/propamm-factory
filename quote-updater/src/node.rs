@@ -7,13 +7,13 @@ use std::time::SystemTime;
 use ethrex_common::{H256, U256, types::TxType};
 use ethrex_l2_sdk::{build_generic_tx, send_generic_transaction, wait_for_transaction_receipt};
 use ethrex_rpc::{
-    clients::eth::{EthClient, Overrides},
+    clients::eth::EthClient,
     types::block_identifier::{BlockIdentifier, BlockTag},
 };
 use eyre::{Result, WrapErr, ensure, eyre};
 
 use crate::{
-    UPDATE_GAS_LIMIT, feed,
+    feed,
     landing::{decode_latest_quote, latest_quote_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
@@ -61,11 +61,7 @@ pub(crate) async fn push_update(
     };
     let (delta, mid) = (priced.delta, priced.mid);
     let signer = &live.pair.signer;
-    let params = UpdateParams {
-        target: opts.target,
-        lane: live.pair.lane,
-        chain_id: opts.chain_id,
-    };
+    let params = live.update_params(opts.target, opts.chain_id);
 
     let parent = client
         .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
@@ -99,6 +95,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
+            update::update_gas_limit(live.values.size_table().as_deref()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -160,14 +157,12 @@ pub(crate) async fn push_update(
         params.target,
         signer.address(),
         calldata.into(),
-        Overrides {
-            gas_limit: Some(UPDATE_GAS_LIMIT),
-            nonce: Some(nonce),
-            max_fee_per_gas: Some(next_block_max_fee(parent_base_fee, priority_fee)),
-            max_priority_fee_per_gas: Some(priority_fee),
-            chain_id: Some(params.chain_id),
-            ..Default::default()
-        },
+        update::update_overrides(
+            &params,
+            nonce,
+            next_block_max_fee(parent_base_fee, priority_fee),
+            priority_fee,
+        ),
     )
     .await?;
     // Named rather than left to the pair label: this is the wrap that carries "insufficient
@@ -310,7 +305,12 @@ async fn confirm_and_verify(
         .ok_or_else(|| eyre!("latestQuote returned something other than (uint256, uint256[])"))?;
     // `meta`, and with it the quote id, is not stored: the quote is all there is to compare.
     let got = update::decode_quote(header, &ext);
-    let want = Some((stamp.block, delta, mid));
+    let want = Some(update::StoredQuote {
+        block: stamp.block,
+        delta,
+        mid,
+        table: params.size_table.as_deref().cloned(),
+    });
     if got != want {
         return Err(PostSendFailure {
             outcome: NodePush::Mismatch,
@@ -327,8 +327,11 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
+    let table = params.size_table.as_ref().map_or(String::new(), |table| {
+        format!(" size charges {}", table.describe())
+    });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{table}{id}",
         params.target,
         params.lane,
         stamp.block
@@ -413,6 +416,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
@@ -464,6 +468,77 @@ mod tests {
         );
     }
 
+    /// Node mode sends a pair with a size table at the gas limit its table needs, not the
+    /// default: the limit read back from the transaction it hands the node.
+    #[tokio::test]
+    async fn node_mode_sends_at_the_size_tables_gas_limit() {
+        use crate::{rpc_mock::MockRpc, size_table::SizeTable};
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+        let table = SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+        let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
+        let resolved = ResolvedPair {
+            pair: Pair {
+                tokens: (
+                    Address::from_slice(&[0xa0; 20]),
+                    Address::from_slice(&[0xda; 20]),
+                ),
+                lane: U256::from(9),
+                signer: Signer::from(LocalSigner::new(secret)),
+                label: "NODE/TABLE".to_owned(),
+                band: config::MidBand {
+                    min: None,
+                    max: None,
+                },
+            },
+            pricing: PricingSpec::fixed_for_tests("1", "0.0001"),
+            feeds: None,
+            invert: false,
+            size_table: Some(table.clone()),
+            breaker: None,
+            guards: Vec::new(),
+        };
+        let metrics = metrics::Metrics::new().unwrap();
+        let live = build_live(
+            resolved,
+            &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+            18,
+            &metrics,
+            (&client, Address::zero()),
+            &volatile::Histories::default(),
+            &crate::vault::InventoryReaders::default(),
+            None,
+            &crate::kinds::Kinds::shipped(),
+        )
+        .await
+        .unwrap()
+        .live;
+        let opts = SendOpts {
+            target: Address::from_slice(&[0x77; 20]),
+            chain_id: 1,
+            no_pin: false,
+            mine: false,
+            once: true,
+            requote_ms: 50,
+            disable_cross_region: false,
+            price_decimals: 18,
+            recorder: None,
+            quote_id: true,
+        };
+        // Sent, then stopped waiting for a receipt the mock does not serve.
+        let err = push_update(&client, &live, &opts, false)
+            .await
+            .expect_err("no receipt");
+        let sent = rpc.raw_transactions();
+        assert_eq!(sent.len(), 1, "{err:#}");
+        let stamped = update::stamped(&sent[0]);
+        assert_eq!(stamped.gas_limit, update::update_gas_limit(Some(&table)));
+        assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
+        assert_eq!(stamped.table, Some(table));
+    }
+
     #[tokio::test]
     async fn node_mode_records_an_unusable_price_before_it_gives_up() {
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
@@ -491,6 +566,7 @@ mod tests {
             pricing: PricingSpec::for_tests("low", &[]),
             feeds: None,
             invert: false,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
