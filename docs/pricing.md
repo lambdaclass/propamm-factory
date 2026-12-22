@@ -111,6 +111,10 @@ Inside `price`, from the tick:
   number; `market.scaled_fraction(x)` turns a fraction into a half-spread the contract
   understands; `market.shift(x)` moves the mid by a fraction (positive shifts it below the
   market), which you keep within the half-spread, as above.
+- `tick.size_tables()` and `tick.size_charges(..)`: the pair's size charges, to publish others
+  computed from them on this tick with `PricerOutput::with_size_charges`.
+  [`quote-updater/examples/capped.rs`](../quote-updater/examples/capped.rs) ends the cheap row
+  where the vault reaches a cap on what it holds.
 - `Refusal::new(handle, "why")`: do not quote this block. The reason is counted in the
   metrics under the name you declared.
 

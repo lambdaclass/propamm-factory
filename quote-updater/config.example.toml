@@ -380,7 +380,8 @@ max_deviation = "0.002"
 # update. Without it the
 # contract charges its fixed impact, 1 bp for a fill of the whole vault. Needs a PropAMM that
 # reads size tables, which `--check` asks.
-# See "Size charges" in docs/manual.md.
+# See "Size charges" in docs/manual.md. A pricing kind of your own can compute the table on every
+# tick from this one; the pair still has to state it.
 # size_charges = "10:0, 30:2, rest:5"
 #
 # Optional: a table for one side only, in place of `size_charges` there. With the first key

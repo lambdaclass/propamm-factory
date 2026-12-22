@@ -80,6 +80,19 @@ What to know:
   bound. The `volatile` kind caps its tilt this way, and so do `examples/custom_pricer.rs`,
   `examples/tilted.rs` and `example/`'s `inventory_skew`. A model that widens one side
   instead of moving both (the `volatile` kind's inventory charge) cannot cross it at all.
+- **Size charges can be computed.** `PricerOutput::new(delta, mid)` publishes the pair's own
+  `size_charges`; `.with_size_charges(table)` publishes `table` in their place, for this tick.
+  `tick.size_tables()?` is the pair's two tables, takers selling the base first, and
+  `tick.size_charges(&selling_base, &buying_base)?` puts two back together in the order the
+  contract reads them, whichever way up the lane is. A `SizeTable` comes from
+  `SizeTable::from_rows([(share, charge), ..], rest)`, in fractions, or from another with
+  `table.capped(room, over)?`, its own charges up to `room` and at least `over` past it.
+  Rounding goes against the taker. The core refuses a computed table on a pair whose file states
+  none, so check `pair.size_table` in `validate`; and a kind that cannot compute its table (a
+  stale vault reading) refuses the tick, since the file's table knows nothing of the bound it
+  was computing. Both sides share three words of six rows, and a cap can add a row to its
+  side: leave one spare in the file. `examples/capped.rs` is a whole one, and "A table computed
+  every tick" in [the manual](manual.md) is what it does and does not promise.
 - **Builds do not block.** A `pricer_fn` closure runs synchronously inside the lane's build,
   so a fetch there stalls startup or the reload, and the 30s build limit cannot interrupt
   it. A pricer that must fetch before it can price, or whose stanza needs checking against

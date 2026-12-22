@@ -481,6 +481,48 @@ update carries the second side's table after the first under `FLAG_ASYM_TABLE`, 
 selling token1 reads one storage slot more to find where its table starts: a cold `quote` on
 that side costs about 2,550 gas more than on the other.
 
+#### A table computed every tick
+
+The table travels in every update, so a pricing kind can compute it from what it prices with,
+the vault's balances included, in place of publishing the one in the file. `fixed`, `feed` and
+`volatile` publish the file's; a kind that computes one is code of yours
+(`PricerOutput::with_size_charges`, see [building-your-own.md](building-your-own.md)).
+`quote-updater/examples/capped.rs` is one: takers selling the base pay the file's charges up to
+where the vault would hold `max_base` of it, and `over` past that.
+
+```toml
+size_charges = "10:0, 30:2, rest:5"
+
+[pairs.pricing]
+kind        = "capped"
+half_spread = 0.0005
+max_base    = 45000.0   # in the quote token
+over        = 0.01      # 1%
+```
+
+A vault holding 40,000 of base and 100,000 of quote has room for 5,000, 5% of what it pays a
+taker selling the base with. That side's table is `5:0, rest:100`, and once a fill has taken
+the room it is `rest:100`.
+
+- **The pair states a table too.** A computed one is refused, under `delta_overflow`, on a pair
+  with no `size_charges`. That key is what `--check` asks the PropAMM about, and a table sent to
+  one that does not read them reverts every update.
+- **It is a price, not a limit.** No table refuses a fill. A taker who pays `over` takes the
+  vault past the cap.
+- **It is as old as the reading behind it.** The vault is read every 12 seconds, and a fill
+  or a transfer since then is not in the table. Nor does a new reading publish by itself: the
+  next market move or block does. Inside one block the contract carries the table on
+  from fill to fill, so a second fill does not get the cheap row again.
+- **A new table is a new update.** A table that changes is signed and sent even when the mid
+  and spread did not move, and each of its words that changed costs about 2,800 gas more than one
+  that did not (49,881 for the whole update against 47,069, measured on anvil with the example).
+
+What was published is in the log beside the mid and spread (`size charges takers selling token0
+5:0, rest:100; selling token1 10:0, 30:2, rest:5`), under the pair's price in `--check`, and in
+`feed.quotes` (`size_charges0`, `size_charges1`) when the feed is recorded. The runway
+`--check` and startup print is for the gas limit of the file's table; once running, it is for
+the last table signed.
+
 ### Volatile pairs: a computed spread
 
 A fixed `delta` is right for USDC/USDT and wrong for WETH/USDC: the pool is stuck holding
@@ -1654,7 +1696,9 @@ case four of the alert rules depend on. Point a Prometheus at it, or run the sta
 
 With `RECORD_DB_URL` set (a Postgres URL; `.env` on the server, see `.env.example`), the
 updater writes into a database what nothing on chain has: the working behind every update
-it publishes (`feed.quotes`: the feed mid, the published mid and spread, the pricing kind's
+it publishes (`feed.quotes`: the feed mid, the published mid, spread and size charges
+(`size_charges0` for takers selling token0, `size_charges1` for those selling token1, written
+as the config writes them, null without a table), the pricing kind's
 declared diagnostics as one `terms` jsonb map by name, which for a volatile pair is its σ,
 terms, skew and inventory, and the vault holdings and Binance mid at that moment), every
 configuration it has run (`feed.config_changes`, secrets redacted: builder keys, a pricing
