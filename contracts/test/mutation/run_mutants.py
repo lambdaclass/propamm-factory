@@ -38,6 +38,7 @@ CONTRACTS = pathlib.Path(__file__).resolve().parents[2]
 PROPAMM = "src/PropAMM.sol"
 FACTORY = "src/PropAMMFactory.sol"
 FACILITATOR = "src/Facilitator.sol"
+SIZE_TABLE = "src/SizeTable.sol"
 
 
 def drop(text):
@@ -58,6 +59,7 @@ def open_to_anyone(signature):
 I4 = " " * 4
 I8 = " " * 8
 I12 = " " * 12
+I16 = " " * 16
 
 NOT_ATTESTED = "return (false, signer, account, nonce, label);"
 UNSPENT = "$.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0"
@@ -290,6 +292,19 @@ MUTANTS = [
         "retail: every swap fills at the retail delta",
         PROPAMM,
         ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), true);"),
+    ),
+    (
+        "retail: swapPull fills at the retail delta",
+        PROPAMM,
+        ("recipient, deadline, msg.sender, false);", "recipient, deadline, msg.sender, true);"),
+    ),
+    (
+        "retail: swapPull spends an attestation",
+        PROPAMM,
+        (
+            "recipient, deadline, msg.sender, false);",
+            "recipient, deadline, msg.sender, _spendAttestation(tokenIn, tokenOut, amountIn, recipient));",
+        ),
     ),
     (
         "retail: quote prices a retail swap at delta",
@@ -840,9 +855,8 @@ MUTANTS = [
         "update: reads past the end of ext",
         PROPAMM,
         (
-            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n"
-            f"{I12}uint256 wideMid = ext[cursor];\n",
-            f"{I12}uint256 wideMid = ext[cursor];\n",
+            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I12}uint256 wideMid",
+            f"{I12}uint256 wideMid",
         ),
     ),
     ("update: a wide mid is not stored", PROPAMM, drop(f"{I12}q.inlineExt[0] = wideMid;\n")),
@@ -851,8 +865,8 @@ MUTANTS = [
         "update: the retail flag is refused",
         PROPAMM,
         (
-            "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_RETAIL_DELTA;",
-            "SUPPORTED_FLAGS = FLAG_WIDE_MID;",
+            "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA;",
+            "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE;",
         ),
     ),
     (
@@ -870,22 +884,37 @@ MUTANTS = [
         drop(f"{I12}require(retailDelta <= delta, RetailDeltaAboveDelta(retailDelta, delta));\n"),
     ),
     (
-        "update: a retail delta overwrites a wide mid",
+        "update: a retail delta overwrites the quote's first word",
         PROPAMM,
-        ("q.inlineExt[flags & FLAG_WIDE_MID] = retailDelta;", "q.inlineExt[0] = retailDelta;"),
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, 0, retailDelta);"),
     ),
     (
-        "update: the retail word is the wide mid's",
+        "update: a retail delta overwrites the size table",
+        PROPAMM,
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, flags & FLAG_WIDE_MID, retailDelta);"),
+    ),
+    (
+        "update: a retail delta is stored at its place in the batch's ext",
+        PROPAMM,
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, cursor, retailDelta);"),
+    ),
+    (
+        "update: the retail word is not counted as read",
         PROPAMM,
         (
-            f"{I12}q.inlineExt[flags & FLAG_WIDE_MID] = retailDelta;\n{I12}cursor++;\n",
-            f"{I12}q.inlineExt[flags & FLAG_WIDE_MID] = retailDelta;\n",
+            f"{I12}_setExt(q, cursor - first, retailDelta);\n{I12}cursor++;\n",
+            f"{I12}_setExt(q, cursor - first, retailDelta);\n",
         ),
     ),
     (
         "latestQuote: leaves the retail delta out",
         PROPAMM,
-        (" + (flags & FLAG_RETAIL_DELTA != 0 ? 1 : 0);", ";"),
+        ("bool hasRetail = uint8(header >> 192) & FLAG_RETAIL_DELTA != 0;", "bool hasRetail = false;"),
+    ),
+    (
+        "latestQuote: reads the retail delta from the size table",
+        PROPAMM,
+        ("= _ext(q, wide + table.length);", "= _ext(q, wide);"),
     ),
     (
         "retail: everyone is priced at the retail delta",
@@ -898,9 +927,14 @@ MUTANTS = [
         ("if (retail && flags & FLAG_RETAIL_DELTA != 0)", "if (retail)"),
     ),
     (
-        "retail: the retail delta is read from the wide mid's word",
+        "retail: the retail delta is read as if there were no wide mid",
         PROPAMM,
-        ("delta = q.inlineExt[flags & FLAG_WIDE_MID];", "delta = q.inlineExt[0];"),
+        ("delta = _ext(q, (flags & FLAG_WIDE_MID) + table.length);", "delta = _ext(q, table.length);"),
+    ),
+    (
+        "retail: the retail delta is read from the size table",
+        PROPAMM,
+        ("delta = _ext(q, (flags & FLAG_WIDE_MID) + table.length);", "delta = _ext(q, flags & FLAG_WIDE_MID);"),
     ),
     (
         "update: takes ext the flags do not call for",
@@ -944,11 +978,230 @@ MUTANTS = [
             f"{I12}used = _store(pairKeys[i], headers[i], ext, used);\n{I8}}}\n",
         ),
     ),
+    ("latestQuote: omits a wide mid", PROPAMM, drop(f"{I8}if (wide != 0) ext[0] = q.inlineExt[0];\n")),
     (
-        "latestQuote: omits a wide mid",
+        "latestQuote: omits the size table",
         PROPAMM,
-        ("uint256 words = (flags & FLAG_WIDE_MID != 0 ? 1 : 0)", "uint256 words = 0"),
+        ("uint256[] memory table = _tableOf(q, header);", "uint256[] memory table = new uint256[](0);"),
     ),
+    # Size tables: what `update` stores, and how a stored table prices.
+    (
+        "size table: reads a first word past the end of ext",
+        PROPAMM,
+        (
+            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n{I12}(uint256 n,",
+            f"{I12}(uint256 n,",
+        ),
+    ),
+    (
+        "size table: reads its words past the end of ext",
+        PROPAMM,
+        drop(f"{I12}require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));\n"),
+    ),
+    (
+        "size table: the last row may take the whole spread",
+        PROPAMM,
+        drop(f"{I12}require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));\n"),
+    ),
+    ("size table: the first row's charge is checked, not the last's", SIZE_TABLE, ("return prevCharge * UNIT;", "return (w[0] & FIELD_MASK) * UNIT;")),
+    (
+        "size table: stored over a wide mid",
+        PROPAMM,
+        ("uint256 from = flags & FLAG_WIDE_MID;", "uint256 from = 0;"),
+    ),
+    (
+        "size table: read from under a wide mid",
+        PROPAMM,
+        ("uint256 from = uint8(header >> 192) & FLAG_WIDE_MID;", "uint256 from = 0;"),
+    ),
+    (
+        "size table: words past the fourth read as zero",
+        PROPAMM,
+        ("return i < 4 ? q.inlineExt[i] : q.overflowExt[i];", "return i < 4 ? q.inlineExt[i] : 0;"),
+    ),
+    ("size table: words past the fourth are not stored", PROPAMM, drop(f"{I8}else q.overflowExt[i] = word;\n")),
+    ("size table: priced with the fixed impact", PROPAMM, ("        if (p.table.length != 0) {\n            uint256 counted", "        if (false) {\n            uint256 counted")),
+    (
+        "size table: quoteFillable sized by the closed form",
+        PROPAMM,
+        ("if (p.table.length == 0) {\n            fillableAmountIn = _mostWorth(", "if (true) {\n            fillableAmountIn = _mostWorth("),
+    ),
+    (
+        "size table: quoteFillable offers a fill the count cannot hold",
+        PROPAMM,
+        (
+            "Math.min(_mostPaying(p, amountIn, cap, per), _mostWorth(p, amountIn, FILL_MASK - p.filled))",
+            "_mostPaying(p, amountIn, cap, per)",
+        ),
+    ),
+    (
+        "size table: quoteFillable forgets the block's earlier fills in the count",
+        PROPAMM,
+        ("_mostWorth(p, amountIn, FILL_MASK - p.filled)", "_mostWorth(p, amountIn, FILL_MASK)"),
+    ),
+    (
+        "quoteFillable: an order's fraction of a unit is not compared",
+        PROPAMM,
+        ("whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap", "whole * per <= cap"),
+    ),
+    (
+        "quoteFillable: an order's fraction of a unit rounds up against it",
+        PROPAMM,
+        ("mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap", "mulmod(amountIn, p.midNum, p.midDen), per, p.midDen, Math.Rounding.Ceil) <= cap"),
+    ),
+    ("quoteFillable: an order worth past the cap multiplies by the rate unchecked", PROPAMM, ("if (whole <= cap && whole * per", "if (whole * per")),
+    ("quoteFillable: an order worth more than a word is compared", PROPAMM, ("        if (high < p.midDen) {\n            uint256 whole", "        if (true) {\n            uint256 whole")),
+    (
+        "quoteFillable: the cap converts back a unit of tokenIn short",
+        PROPAMM,
+        ("return Math.mulDiv(cap + 1, p.midDen, den, Math.Rounding.Ceil) - 1;", "return Math.mulDiv(cap, p.midDen, den);"),
+    ),
+    (
+        "quoteFillable: a cap past a word rounds down over midNum",
+        PROPAMM,
+        (
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum), per) - 1;",
+        ),
+    ),
+    (
+        "quoteFillable: a cap past a word rounds down over the rate",
+        PROPAMM,
+        (
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil) / per;",
+        ),
+    ),
+    (
+        "quoteFillable: a cap past a word converts without its rate",
+        PROPAMM,
+        (
+            "return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;",
+            "return Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil) - 1;",
+        ),
+    ),
+    ("size table: quoteFillable drops the fraction of a unit the budget leaves", SIZE_TABLE, ("return (worth * rate + budget, rate);", "return (worth + budget / rate, 1);")),
+    ("size table: the earlier rows' lower charges are not given back", PROPAMM, ("c, SPREAD_SCALE) + refund +", "c, SPREAD_SCALE) +")),
+    (
+        "size table: a fill counts for its worth floored",
+        PROPAMM,
+        (
+            "return Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil);\n    }\n\n    /// @notice Adds",
+            "return Math.mulDiv(amountIn, p.midNum, p.midDen);\n    }\n\n    /// @notice Adds",
+        ),
+    ),
+    ("size table: a fill is not counted", PROPAMM, drop(f"{I8}if (p.table.length != 0) _recordFill(p, amountIn);\n")),
+    (
+        "size table: every token a vault pays out shares a count",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[p.vault][address(0)];"),
+            ("fills[p.vault][p.tokenOut] = (block.number", "fills[p.vault][address(0)] = (block.number"),
+        ],
+    ),
+    (
+        "size table: a count outlives its block",
+        PROPAMM,
+        ("if (f >> 208 == block.number && f != 0) {", "if (f != 0) {"),
+    ),
+    (
+        "size table: an unwritten count passes for block zero's",
+        PROPAMM,
+        ("if (f >> 208 == block.number && f != 0) {", "if (f >> 208 == block.number) {"),
+    ),
+    (
+        "size table: a vault too large to count is priced",
+        PROPAMM,
+        drop(f"{I12}require(p.vaultBalance <= FILL_MASK, FilledOverflow(p.vaultBalance));\n"),
+    ),
+    (
+        "size table: a count past its bits is stored",
+        PROPAMM,
+        drop(f"{I12}require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));\n"),
+    ),
+    (
+        "size table: one vault's fills count for another's",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[address(0)][tokenOut];"),
+            ("fills[p.vault][p.tokenOut] = (block.number", "fills[address(0)][p.tokenOut] = (block.number"),
+        ],
+    ),
+    (
+        "size table: a later fill selling the higher-sorting token goes uncounted",
+        PROPAMM,
+        (
+            "uint256 f = fills[p.vault][tokenOut];",
+            "uint256 f = fills[p.vault][tokenOut];\n            if (tokenIn > tokenOut && f != 0) p.tokenOut = address(1);",
+        ),
+    ),
+    (
+        "size table: a fill without a table after the first shrinks the count's balance",
+        PROPAMM,
+        (
+            "p.ref = (f >> 104) & FILL_MASK;",
+            "p.ref = Math.min((f >> 104) & FILL_MASK, p.vaultBalance + p.filled);",
+        ),
+    ),
+    (
+        "size table: a fill without a table after the first resets the count",
+        PROPAMM,
+        (
+            "p.ref = (f >> 104) & FILL_MASK;",
+            "p.ref = (f >> 104) & FILL_MASK;\n                if (p.vaultBalance + p.filled < p.ref) p.filled = 0;",
+        ),
+    ),
+    (
+        "size table: quoteFillable ignores the count on a pair sorted the other way",
+        PROPAMM,
+        (
+            "_mostWorth(p, amountIn, FILL_MASK - p.filled)",
+            "_mostWorth(p, amountIn, tokenIn > tokenOut ? FILL_MASK : FILL_MASK - p.filled)",
+        ),
+    ),
+    (
+        "size table: each pair counts apart",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[address(uint160(p.pairKey))][tokenOut];"),
+            (
+                "fills[p.vault][p.tokenOut] = (block.number",
+                "fills[address(uint160(p.pairKey))][p.tokenOut] = (block.number",
+            ),
+        ],
+    ),
+    (
+        "size table: a fill is recorded at its worth floored",
+        PROPAMM,
+        ("(p.filled + _counted(p, amountIn));", "(p.filled + Math.mulDiv(amountIn, p.midNum, p.midDen));"),
+    ),
+    (
+        "size table: a count of no rows is taken",
+        SIZE_TABLE,
+        ("require(n != 0 && n <= MAX_ROWS, MalformedSizeTable(0));", "require(n <= MAX_ROWS, MalformedSizeTable(0));"),
+    ),
+    ("size table: the largest count is refused", SIZE_TABLE, ("uint256 private constant MAX_ROWS = 255;", "uint256 private constant MAX_ROWS = 254;")),
+    (
+        "size table: bits outside the rows are taken",
+        SIZE_TABLE,
+        drop(f"{I12}require(word >> (ROW_BITS * here) == 0, MalformedSizeTable(k));\n"),
+    ),
+    (
+        "size table: the count is read as a row",
+        SIZE_TABLE,
+        ("uint256 word = k == 0 ? w[0] ^ (n << COUNT_SHIFT) : w[k];", "uint256 word = w[k];"),
+    ),
+    ("size table: charges may fall", SIZE_TABLE, ("require(c >= prevCharge && (", "require(true && (")),
+    ("size table: ends need not rise", SIZE_TABLE, ("end == 0 : end > prevEnd)", "end == 0 : true)")),
+    ("size table: the last row may end", SIZE_TABLE, ("i + 1 == n ? end == 0 : end > prevEnd", "end > prevEnd || i + 1 == n")),
+    ("size table: a fill pays the row its first unit falls in", SIZE_TABLE, ("uint256 edge = filled + (counted == 0 ? 1 : counted);", "uint256 edge = filled + 1;")),
+    ("size table: a fill ending on a row's end pays the next row", SIZE_TABLE, ("if (endAt >= edge) return", "if (endAt > edge) return")),
+    ("size table: a row before the count is refunded", SIZE_TABLE, ("            if (endAt > filled) {\n                uint256 part", "            if (true) {\n                uint256 part")),
+    ("size table: a row ends at its share rounded up", SIZE_TABLE, ("return end * ref / MILLION;", "return (end * ref + MILLION - 1) / MILLION;")),
+    ("size table: quoteFillable spends nothing on a row", SIZE_TABLE, drop(f"{I16}budget -= (endAt - pos) * rate;\n")),
+    ("size table: quoteFillable starts from no fills", SIZE_TABLE, ("uint256 pos = filled;", "uint256 pos = 0;")),
+    ("size table: quoteFillable stops at a row it fills exactly", SIZE_TABLE, ("if (budget / rate < endAt - pos) return", "if (budget / rate <= endAt - pos) return")),
+    ("size table: quoteFillable offers a unit past the budget", SIZE_TABLE, ("if (budget / rate < endAt - pos) return (worth * rate + budget, rate);", "if (budget / rate < endAt - pos) return (worth * rate + budget + rate, rate);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (
@@ -959,6 +1212,18 @@ MUTANTS = [
             (
                 f"{I4}address private __DEPRECATED_oracle;\n",
                 f"{I4}TokenPair[] public tokenPairs;\n{I4}address private __DEPRECATED_oracle;\n",
+            ),
+        ],
+    ),
+    (
+        "layout: the fills take the quotes' slot",
+        PROPAMM,
+        [
+            drop(f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n"),
+            (
+                f"{I4}mapping(address vault => mapping(address token => uint256)) public fills;\n",
+                f"{I4}mapping(address vault => mapping(address token => uint256)) public fills;\n"
+                f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n",
             ),
         ],
     ),
@@ -1116,14 +1381,35 @@ def copy_of_the_contracts(into):
     os.symlink(CONTRACTS / "lib", into / "lib", target_is_directory=True)
 
 
+def mutate(edit, file, source):
+    """`source` with a mutant's edits applied in turn, each to text found once in what the edits
+    before it left, and `None`; or `None` and why it cannot be."""
+    pair = lambda e: isinstance(e, tuple) and len(e) == 2 and all(isinstance(t, str) for t in e)
+    edits = [edit] if pair(edit) else edit
+    if not isinstance(edits, (list, tuple)) or not edits:
+        return None, "it makes no edit"
+    mutated = source
+    for e in edits:
+        if not pair(e):
+            return None, f"its edit {e!r} is not an (old, new) pair of texts"
+        old, new = e
+        if old == new:
+            return None, f"its edit of {old!r} changes nothing"
+        if mutated.count(old) != 1:
+            return None, f"its text occurs {mutated.count(old)} times in {file}, not once"
+        mutated = mutated.replace(old, new)
+    if mutated == source:
+        return None, "its edits change nothing"
+    return mutated, None
+
+
 def run_mutant(mutant, workdir, pristine, baseline):
     """Applies one mutant to the copy in `workdir`, judges it, and puts the file back."""
     name, file, edit = mutant
-    source = mutated = pristine[file]
-    for old, new in [edit] if isinstance(edit, tuple) else edit:
-        if source.count(old) != 1:
-            return name, "error", f"its text occurs {source.count(old)} times in {file}, not once"
-        mutated = mutated.replace(old, new)
+    source = pristine[file]
+    mutated, refused = mutate(edit, file, source)
+    if refused:
+        return name, "error", refused
     target = workdir / file
     target.write_text(mutated)
     try:
@@ -1157,7 +1443,7 @@ def main(argv):
         print(f"no mutant matches {' '.join(wanted)!r}", file=sys.stderr)
         return 2
 
-    pristine = {file: (CONTRACTS / file).read_text() for file in (PROPAMM, FACTORY, FACILITATOR)}
+    pristine = {file: (CONTRACTS / file).read_text() for _, file, _ in mutants}
     jobs = max(1, min(len(mutants), os.cpu_count() or 1, 4))
 
     with tempfile.TemporaryDirectory(prefix="propamm-mutants-") as tmp:

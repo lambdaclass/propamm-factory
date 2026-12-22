@@ -22,10 +22,10 @@ interface IFacilitator {
     /// the order goes through, so it is good through that Facilitator and on that chain only.
     /// @param account The account the attestation is for: the caller of the Facilitator, or the
     /// recipient of the swap's output. It ties the attestation to someone, so a copy lifted from
-    /// the mempool is of no use to anyone else: sent by another caller it does not hold, and
-    /// with the account named as recipient it pays the account the output of a swap the copier
-    /// funded. Never a contract anyone can call: every swap made through one would pass as that
-    /// account.
+    /// the mempool gets nobody else the retail price: sent by another caller it does not hold,
+    /// and with the account named as recipient it pays the account the output of a swap the
+    /// copier funded, though that spends the attestation. Never a contract anyone can call:
+    /// every swap made through one would pass as that account.
     /// @param tokenIn The token the order sells.
     /// @param tokenOut The token the order buys.
     /// @param maxAmountIn The most `tokenIn` the order may sell. A maximum, not the amount.

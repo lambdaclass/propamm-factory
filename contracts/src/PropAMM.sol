@@ -16,6 +16,7 @@ import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
 import {IPropAMMPullPayment} from "./interfaces/IPropAMMPullPayment.sol";
 import {IPropAMMOracle} from "./interfaces/IPropAMMOracle.sol";
 import {IFacilitator} from "./interfaces/IFacilitator.sol";
+import {SizeTable} from "./SizeTable.sol";
 
 error Expired();
 error InsufficientOutput(uint256 expectedOutput, uint256 receivedAmount);
@@ -93,6 +94,9 @@ error InvalidFacilitator(address facilitator);
 error FacilitatorUnchanged(address facilitator);
 /// An update whose retail delta is above its `delta`: retail flow never pays more than the rest.
 error RetailDeltaAboveDelta(uint256 retailDelta, uint256 delta);
+/// Under a size table: a vault's tokenOut balance, or what a block's fills paying it out are
+/// worth, past the 104 bits `fills` keeps them in.
+error FilledOverflow(uint256 amount);
 
 /// @notice Push payment (see `IPropAMM`) is atomic only inside the caller's transaction: tokens
 /// left on an instance between transactions can be swapped by anyone, and `withdrawERC20`
@@ -124,11 +128,19 @@ contract PropAMM is
     }
 
     /// @notice One pair's last stored quote.
-    /// @dev `inlineExt` holds the first four `ext` words at fixed slots (no length slot, no
-    /// hash), since the header's `flags` say how many there are; `overflowExt` holds any past
-    /// four, for features that need them. Words a feature stops sending are left in place: they
-    /// are never read without the flag that wrote them, and leaving them nonzero makes turning
-    /// the feature back on cheaper.
+    /// @dev Word `i` of the quote's `ext` is stored at index `i`: `inlineExt[i]` for the first
+    /// four, at fixed slots (no length slot, no hash), and `overflowExt[i]` past them (`_ext`,
+    /// `_setExt`). The words follow each other in flag-bit order with no gaps, so where one sits
+    /// depends on the flags below its own:
+    ///
+    ///     the full `mid`  (FLAG_WIDE_MID, 0x01)      1 word,          from index 0
+    ///     the size table  (FLAG_SIZE_TABLE, 0x02)    ceil(n/6) words, after the wide `mid`
+    ///     the retail delta (FLAG_RETAIL_DELTA, 0x04) 1 word,          after the size table
+    ///
+    /// Every update writes all the words its flags call for, so an index that changes meaning
+    /// from one quote to the next is always rewritten before it is read under the new one.
+    /// Words a feature stops sending are left in place: they are never read without the flag
+    /// that wrote them, and leaving them nonzero makes turning the feature back on cheaper.
     struct PairQuote {
         uint256 header;
         uint256[4] inlineExt;
@@ -136,13 +148,25 @@ contract PropAMM is
     }
 
     /// @notice What `_pricing` reads for one pair in one direction, for `_amountOut` to price with.
-    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`.
+    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`. The last
+    /// four fields are set only when the quote carries a size table.
     struct Pricing {
         address vault;
         uint256 vaultBalance;
         uint256 delta;
         uint256 midNum;
         uint256 midDen;
+        uint256 pairKey;
+        /// The quote's size table (see `SizeTable`); empty when it has none.
+        uint256[] table;
+        /// The token the fill pays out: the vault's count of it in `fills` is this fill's.
+        address tokenOut;
+        /// What the block's fills priced under a size table have paid out of the vault in
+        /// tokenOut, on every pair the vault fills, worth at mid.
+        uint256 filled;
+        /// The vault's tokenOut balance at the first of them, which the table's shares are of;
+        /// the balance now when there has been none.
+        uint256 ref;
     }
 
     /// @dev Every pair mutation announces itself, in canonical token order, so pair and vault
@@ -188,12 +212,18 @@ contract PropAMM is
     /// @dev Header flag: `mid` is too wide for the header's 128 bits, so the header carries zero
     /// there and the quote's first `ext` word is the full `mid`.
     uint256 constant FLAG_WIDE_MID = 0x01;
-    /// @dev Header flag: the quote carries a retail delta, at 1e18 like `delta`, in its next `ext`
-    /// word. Retail flow fills at it in place of `delta`; without it, retail flow fills at `delta`.
+    /// @dev Header flag: the quote carries a size table (see `SizeTable`), in `ext` after the
+    /// wide `mid` if there is one, which prices a fill in place of the fixed impact.
+    uint256 constant FLAG_SIZE_TABLE = 0x02;
+    /// @dev Header flag: the quote carries a retail delta, at 1e18 like `delta`, in the `ext` word
+    /// after the wide `mid` and the size table, whichever of them it has. Retail flow fills at it
+    /// in place of `delta`; without it, retail flow fills at `delta`.
     uint256 constant FLAG_RETAIL_DELTA = 0x04;
     /// @dev Every flag this implementation understands. An update with any other bit reverts,
     /// so a feature this implementation cannot price is never stored.
-    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_RETAIL_DELTA;
+    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA;
+    /// @dev The width of each amount in a `fills` word.
+    uint256 constant FILL_MASK = (1 << 104) - 1;
 
     TokenPair[] public tokenPairs;
 
@@ -214,6 +244,12 @@ contract PropAMM is
     mapping(address account => bool) public override isUpdater;
     /// @dev Each pair's last stored quote, by pair key.
     mapping(uint256 pairKey => PairQuote) internal pairQuotes;
+    /// @notice Per vault and token it pays out, what the block's fills priced under a size table
+    /// add up to, on every pair the vault fills: bits 0..103 their worth at mid in that token,
+    /// bits 104..207 the vault's balance of it at the first of them, bits 208..255 the block's
+    /// number. A word from another block reads as nothing filled. Fills on a pair without a table
+    /// add nothing.
+    mapping(address vault => mapping(address token => uint256)) public fills;
 
     /// @dev Retail flow's state, namespaced (ERC-7201) so it does not depend on the order of the
     /// variables above. Read through `retailSigners`, `retailNonces` and `retailFacilitator`.
@@ -499,9 +535,13 @@ contract PropAMM is
             amountIn = IERC20(tokenIn).balanceOf(vault) - held;
         }
 
-        uint256 realAmountOut = _quote(tokenIn, tokenOut, amountIn, retail);
+        Pricing memory p = _pricing(tokenIn, tokenOut, retail);
+        uint256 realAmountOut = _amountOut(p, tokenOut, amountIn);
         require(realAmountOut != 0, ZeroAmountOut());
         require(realAmountOut >= minAmountOut, InsufficientOutput(minAmountOut, realAmountOut));
+        // Counted before the output leaves, so the block's next fill continues the table from
+        // where this one stopped.
+        if (p.table.length != 0) _recordFill(p, amountIn);
 
         // What `recipient` holds before, so the output is measured, not assumed: a token that
         // charges a fee on transfer delivers less than `realAmountOut`.
@@ -524,6 +564,10 @@ contract PropAMM is
     /// balance and its allowance to this instance. `quote` checks only the balance. Here the
     /// allowance counts too, because the router builds a leg around the answer, and a leg that
     /// reverts sends its input to the Uniswap remainder, which has no minimum output of its own.
+    ///
+    /// Under a size table the fill is found by walking its rows (`SizeTable.fillable`) from where
+    /// the block's earlier fills of tokenOut from the vault left off; without one, by the closed
+    /// form in `_midCap`.
     ///
     /// Reverts wherever `quote` does for any reason but size (paused, unlisted pair, stale or
     /// no quote for this block, empty vault), and for a `delta` so close to one that even the
@@ -553,15 +597,15 @@ contract PropAMM is
     {
         Pricing memory p = _pricing(tokenIn, tokenOut, retail);
         uint256 capacity = Math.min(p.vaultBalance, IERC20(tokenOut).allowance(p.vault, address(this)));
-        uint256 midCap = _midCap(p, capacity);
-
-        // Compared at mid before converting the cap back to tokenIn. The conversion overflows for
-        // a vault worth more than 2^256 wei of tokenIn, which any order fits inside; past this
-        // comparison the cap is below `amountIn`, so it fits a word. Rounded up, so an order
-        // taken whole is worth at most `midCap` exactly, not just after flooring.
-        fillableAmountIn = Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil) <= midCap
-            ? amountIn
-            : Math.mulDiv(midCap, p.midDen, p.midNum);
+        if (p.table.length == 0) {
+            fillableAmountIn = _mostWorth(p, amountIn, _midCap(p, capacity));
+        } else {
+            (uint256 cap, uint256 per) = SizeTable.fillable(p.table, p.delta, p.filled, p.ref, capacity);
+            // A fill counts for its worth rounded up, so the count holds a worth of at most
+            // `FILL_MASK - filled`, a fraction past it included.
+            fillableAmountIn =
+                Math.min(_mostPaying(p, amountIn, cap, per), _mostWorth(p, amountIn, FILL_MASK - p.filled));
+        }
         amountOut = _amountOut(p, tokenOut, fillableAmountIn);
         if (amountOut == 0) fillableAmountIn = 0;
     }
@@ -626,22 +670,26 @@ contract PropAMM is
     function latestQuote(uint256 pairKey) external view override returns (uint256 header, uint256[] memory ext) {
         PairQuote storage q = pairQuotes[pairKey];
         header = q.header;
-        uint256 flags = uint8(header >> 192);
-        uint256 words = (flags & FLAG_WIDE_MID != 0 ? 1 : 0) + (flags & FLAG_RETAIL_DELTA != 0 ? 1 : 0);
-        ext = new uint256[](words);
-        for (uint256 i = 0; i < words; i++) {
-            ext[i] = q.inlineExt[i];
+        uint256 wide = uint8(header >> 192) & FLAG_WIDE_MID;
+        uint256[] memory table = _tableOf(q, header);
+        bool hasRetail = uint8(header >> 192) & FLAG_RETAIL_DELTA != 0;
+        ext = new uint256[](wide + table.length + (hasRetail ? 1 : 0));
+        if (wide != 0) ext[0] = q.inlineExt[0];
+        for (uint256 k = 0; k < table.length; k++) {
+            ext[wide + k] = table[k];
         }
+        if (hasRetail) ext[wide + table.length] = _ext(q, wide + table.length);
     }
 
     /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
     /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
     /// is always one it can price from: the version, no flag this implementation cannot price, a
-    /// `delta` below one, a nonzero `mid` and a retail delta no greater than `delta`. A wide `mid`
-    /// so large that `_pricing` overflows scaling it by a token's decimals is the exception:
-    /// telling would take the tokens' `decimals()`, an external call. The header is stored as
-    /// given, block number and version included, which is how `_quoteOf` tells this block's quote
-    /// from an older one.
+    /// `delta` below one, a nonzero `mid`, a well-formed size table whose last row's charge, with
+    /// `delta`, stays below one, so every row pays at a positive rate (`SizeTable.check`), and a
+    /// retail delta no greater than `delta`. A wide `mid` so large that `_pricing` overflows
+    /// scaling it by a token's decimals is the exception: telling would take the tokens'
+    /// `decimals()`, an external call. The header is stored as given, block number and version
+    /// included, which is how `_quoteOf` tells this block's quote from an older one.
     /// @return The cursor past this quote's `ext` words.
     function _store(uint256 pairKey, uint256 header, uint256[] calldata ext, uint256 cursor)
         internal
@@ -657,6 +705,7 @@ contract PropAMM is
         require(delta < SPREAD_SCALE, SpreadTooWide(delta));
 
         PairQuote storage q = pairQuotes[pairKey];
+        uint256 first = cursor;
         if (flags & FLAG_WIDE_MID != 0) {
             require(uint128(header) == 0, InvalidHeader(header));
             require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
@@ -667,16 +716,50 @@ contract PropAMM is
         } else {
             require(uint128(header) != 0, InvalidMid(pairKey));
         }
+        if (flags & FLAG_SIZE_TABLE != 0) {
+            require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+            (uint256 n, uint256 words) = SizeTable.size(ext[cursor]);
+            require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));
+            uint256 topCharge = SizeTable.check(ext[cursor:cursor + words], n);
+            require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));
+            uint256 from = flags & FLAG_WIDE_MID;
+            for (uint256 k = 0; k < words; k++) {
+                _setExt(q, from + k, ext[cursor + k]);
+            }
+            cursor += words;
+        }
         if (flags & FLAG_RETAIL_DELTA != 0) {
             require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
             uint256 retailDelta = ext[cursor];
             require(retailDelta <= delta, RetailDeltaAboveDelta(retailDelta, delta));
-            // After the wide mid when there is one: `inlineExt` keeps a quote's words in order.
-            q.inlineExt[flags & FLAG_WIDE_MID] = retailDelta;
+            _setExt(q, cursor - first, retailDelta);
             cursor++;
         }
         q.header = header;
         return cursor;
+    }
+
+    /// @notice A stored quote's size table, empty when its header has none.
+    function _tableOf(PairQuote storage q, uint256 header) internal view returns (uint256[] memory table) {
+        if (uint8(header >> 192) & FLAG_SIZE_TABLE == 0) return table;
+        uint256 from = uint8(header >> 192) & FLAG_WIDE_MID;
+        uint256 first = _ext(q, from);
+        (, uint256 words) = SizeTable.size(first);
+        table = new uint256[](words);
+        table[0] = first;
+        for (uint256 k = 1; k < words; k++) {
+            table[k] = _ext(q, from + k);
+        }
+    }
+
+    /// @notice Word `i` of a stored quote's `ext`.
+    function _ext(PairQuote storage q, uint256 i) internal view returns (uint256) {
+        return i < 4 ? q.inlineExt[i] : q.overflowExt[i];
+    }
+
+    function _setExt(PairQuote storage q, uint256 i, uint256 word) internal {
+        if (i < 4) q.inlineExt[i] = word;
+        else q.overflowExt[i] = word;
     }
 
     /// @notice The vault a pair fills from.
@@ -749,22 +832,37 @@ contract PropAMM is
     /// decimals into one tokenIn-to-tokenOut conversion.
     /// @dev Kept apart from `_amountOut` so `quoteFillable` can price two sizes off one read.
     ///
+    /// With a size table it also reads the table and the vault's count of tokenOut in `fills`,
+    /// which a count from another block leaves at nothing filled, against the balance now.
+    ///
     /// Both tokens' `decimals()` are read on every call rather than stored at listing, so a
     /// token that changes its decimals and rescales its balances to match is still priced
     /// correctly. A token that reports decimals its balances do not follow is priced wrong by
     /// the matching power of ten. Nothing here can tell the two apart: listing a token means
     /// trusting it, its `decimals()` included.
     function _pricing(address tokenIn, address tokenOut, bool retail) internal view returns (Pricing memory p) {
-        uint256 pairKey;
-        (p.vault, pairKey) = _vaultFor(tokenIn, tokenOut);
+        (p.vault, p.pairKey) = _vaultFor(tokenIn, tokenOut);
         uint256 mid;
-        (p.delta, mid) = _quoteOf(pairKey, retail);
+        (p.delta, mid, p.table) = _quoteOf(p.pairKey, retail);
 
         uint256 decimalsMultiplierIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 decimalsMultiplierOut = 10 ** IERC20Metadata(tokenOut).decimals();
 
         p.vaultBalance = IERC20(tokenOut).balanceOf(p.vault);
         require(p.vaultBalance != 0, EmptyVault(tokenOut));
+        if (p.table.length != 0) {
+            require(p.vaultBalance <= FILL_MASK, FilledOverflow(p.vaultBalance));
+            p.tokenOut = tokenOut;
+            uint256 f = fills[p.vault][tokenOut];
+            // A word `_recordFill` wrote is never zero, since its balance is not; an unwritten
+            // one is, and would otherwise pass for block zero's.
+            if (f >> 208 == block.number && f != 0) {
+                p.filled = f & FILL_MASK;
+                p.ref = (f >> 104) & FILL_MASK;
+            } else {
+                p.ref = p.vaultBalance;
+            }
+        }
 
         // `mid` prices one whole token0 in whole token1, so selling token0 multiplies by it and
         // buying token0 divides by it.
@@ -773,20 +871,26 @@ contract PropAMM is
             : (PRICE_SCALE * decimalsMultiplierOut, mid * decimalsMultiplierIn);
     }
 
-    /// @notice The pair's `delta` and `mid` for this block, from its quote. For `retail` flow,
-    /// the quote's retail delta in place of `delta` when it carries one.
+    /// @notice The pair's `delta`, `mid` and size table (empty for none) for this block, from its
+    /// quote. For `retail` flow, the quote's retail delta in place of `delta` when it carries one.
     /// @dev A price is good for one block: the quote is fresh when its header names this block.
     /// `update` checked the rest before storing it, so it is read with no further checks, at one
-    /// storage read, plus one for a wide `mid` and one for a retail read of a retail delta.
-    /// Reverts `StaleQuote` otherwise, naming the block the last quote was for.
-    function _quoteOf(uint256 pairKey, bool retail) internal view returns (uint256 delta, uint256 mid) {
+    /// storage read (two for a wide `mid`), plus one per word of a size table and one for a retail
+    /// read of a retail delta. Reverts `StaleQuote` otherwise, naming the block the last quote was
+    /// for.
+    function _quoteOf(uint256 pairKey, bool retail)
+        internal
+        view
+        returns (uint256 delta, uint256 mid, uint256[] memory table)
+    {
         PairQuote storage q = pairQuotes[pairKey];
         uint256 header = q.header;
         require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));
         delta = uint64(header >> 128);
         mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));
+        table = _tableOf(q, header);
         uint256 flags = uint8(header >> 192);
-        if (retail && flags & FLAG_RETAIL_DELTA != 0) delta = q.inlineExt[flags & FLAG_WIDE_MID];
+        if (retail && flags & FLAG_RETAIL_DELTA != 0) delta = _ext(q, (flags & FLAG_WIDE_MID) + table.length);
     }
 
     /// @notice The top 56 bits of a header `update` stored in this block: its block number and
@@ -807,7 +911,19 @@ contract PropAMM is
 
         // The taker pays the spread either way, as a fraction taken off the mid fill, so both
         // directions are discounted identically and a round trip costs exactly (1 - spread)^2.
-        uint256 spread = p.delta + _priceImpact(midAmountOut, p.vaultBalance);
+        // Under a size table the spread is the charge of the row the fill ends in, and `refund`
+        // gives back what the rows before it charge less, on their whole units.
+        uint256 spread = p.delta;
+        uint256 refund;
+        if (p.table.length != 0) {
+            uint256 counted = _counted(p, amountIn);
+            require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));
+            uint256 marginal;
+            (marginal, refund) = SizeTable.charge(p.table, p.ref, p.filled, counted);
+            spread += marginal;
+        } else {
+            spread += _priceImpact(midAmountOut, p.vaultBalance);
+        }
         require(spread < SPREAD_SCALE, SpreadTooWide(spread));
 
         // Rounded once: amountIn * midNum * (S - spread) / (midDen * S), floored, rather than
@@ -822,15 +938,61 @@ contract PropAMM is
         // for prices 1e18 times smaller than `_pricing` accepts. With amountIn * midNum =
         // midAmountOut * midDen + rem, the exact value is midAmountOut * c / S plus
         // rem * c / (midDen * S), and the second term, under c / S <= 1, adds one unit at most.
+        // A size table's `refund / S` is exact too, so the sum is floored once.
         uint256 c = SPREAD_SCALE - spread;
-        amountOut = Math.mulDiv(midAmountOut, c, SPREAD_SCALE);
         uint256 rem = mulmod(amountIn, p.midNum, p.midDen);
-        if (mulmod(midAmountOut, c, SPREAD_SCALE) + Math.mulDiv(rem, c, p.midDen) >= SPREAD_SCALE) amountOut += 1;
+        amountOut = Math.mulDiv(midAmountOut, c, SPREAD_SCALE)
+            + (mulmod(midAmountOut, c, SPREAD_SCALE) + refund + Math.mulDiv(rem, c, p.midDen)) / SPREAD_SCALE;
 
         require(amountOut <= p.vaultBalance, InsufficientVaultBalance(tokenOut, amountOut, p.vaultBalance));
     }
 
-    /// @notice Prices the impact a fill has, on top of the oracle's spread.
+    /// @notice `amountIn`, or the most tokenIn below it, worth at most `cap` units of tokenOut at
+    /// mid, compared exactly however large the order.
+    function _mostWorth(Pricing memory p, uint256 amountIn, uint256 cap) internal pure returns (uint256) {
+        (uint256 inHigh, uint256 inLow) = Math.mul512(amountIn, p.midNum);
+        (uint256 capHigh, uint256 capLow) = Math.mul512(cap, p.midDen);
+        if (inHigh < capHigh || (inHigh == capHigh && inLow <= capLow)) return amountIn;
+        // Below `amountIn`, so it fits a word.
+        return Math.mulDiv(cap, p.midDen, p.midNum);
+    }
+
+    /// @notice `amountIn`, or the most tokenIn below it, whose worth at mid `x` has
+    /// `floor(x * per) <= cap` (see `SizeTable.fillable`), compared exactly however large the
+    /// order. That is `x * per < cap + 1`, so the most is
+    /// `ceil((cap + 1) * midDen / (midNum * per)) - 1`.
+    function _mostPaying(Pricing memory p, uint256 amountIn, uint256 cap, uint256 per) internal pure returns (uint256) {
+        (uint256 high,) = Math.mul512(amountIn, p.midNum);
+        if (high < p.midDen) {
+            uint256 whole = Math.mulDiv(amountIn, p.midNum, p.midDen);
+            // `cap` is below 2^165 and `per` at most SCALE, so past `whole <= cap` nothing
+            // overflows.
+            if (whole <= cap && whole * per + Math.mulDiv(mulmod(amountIn, p.midNum, p.midDen), per, p.midDen) <= cap) {
+                return amountIn;
+            }
+        }
+        // Below `amountIn` from here, so it fits a word.
+        (uint256 wide, uint256 den) = Math.mul512(p.midNum, per);
+        if (wide == 0) return Math.mulDiv(cap + 1, p.midDen, den, Math.Rounding.Ceil) - 1;
+        // `midNum * per` past a word puts `(cap + 1) * midDen / midNum` below 2^225, and the
+        // ceiling of a ceiling divided again is the ceiling of the whole.
+        return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;
+    }
+
+    /// @notice What a fill of `amountIn` counts for in the vault's count of tokenOut: its worth at
+    /// mid, rounded up to a whole unit, so fills split finer never count for less.
+    function _counted(Pricing memory p, uint256 amountIn) internal pure returns (uint256) {
+        return Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil);
+    }
+
+    /// @notice Adds a fill to the vault's count of tokenOut for this block. `_amountOut` refused a count
+    /// past `FILL_MASK`.
+    function _recordFill(Pricing memory p, uint256 amountIn) internal {
+        fills[p.vault][p.tokenOut] = (block.number << 208) | (p.ref << 104) | (p.filled + _counted(p, amountIn));
+    }
+
+    /// @notice Prices the impact a fill has, on top of the oracle's spread, when the quote carries
+    /// no size table.
     /// @dev Linear in the share of the vault's `tokenOut` balance the fill consumes: a fill that
     /// would take the whole balance is charged `IMPACT_FACTOR`, half the balance half of it.
     /// Both arguments are in `tokenOut` units, so the share is what carries the mid price and

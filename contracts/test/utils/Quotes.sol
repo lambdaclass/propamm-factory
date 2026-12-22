@@ -10,6 +10,7 @@ import {PropAMM} from "../../src/PropAMM.sol";
 abstract contract Quotes is Test {
     uint256 internal constant UPDATE_VERSION = 1;
     uint256 internal constant FLAG_WIDE_MID = 0x01;
+    uint256 internal constant FLAG_SIZE_TABLE = 0x02;
     uint256 internal constant FLAG_RETAIL_DELTA = 0x04;
 
     /// A quote header from its fields, with no range checks, so tests can build bad ones.
@@ -40,12 +41,32 @@ abstract contract Quotes is Test {
         view
         returns (uint256 header, uint256[] memory ext)
     {
-        uint256[] memory midExt;
-        (header, midExt) = _quote(delta, mid);
-        header |= FLAG_RETAIL_DELTA << 192;
-        ext = new uint256[](midExt.length + 1);
-        if (midExt.length != 0) ext[0] = midExt[0];
-        ext[midExt.length] = retailDelta;
+        (header, ext) = _quote(delta, mid);
+        return _withRetail(header, ext, retailDelta);
+    }
+
+    /// `_quoteWithTable` with a retail delta: its word is the last, after the table's.
+    function _quoteWithTableAndRetail(uint256 delta, uint256 retailDelta, uint256 mid, uint256[] memory rows)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        (header, ext) = _quoteWithTable(delta, mid, rows);
+        return _withRetail(header, ext, retailDelta);
+    }
+
+    /// A quote with a retail delta added as its last word.
+    function _withRetail(uint256 header, uint256[] memory base, uint256 retailDelta)
+        internal
+        pure
+        returns (uint256, uint256[] memory ext)
+    {
+        ext = new uint256[](base.length + 1);
+        for (uint256 i = 0; i < base.length; i++) {
+            ext[i] = base[i];
+        }
+        ext[base.length] = retailDelta;
+        return (header | (FLAG_RETAIL_DELTA << 192), ext);
     }
 
     /// One pair's quote for this block with a retail delta, sent by `updater`.
@@ -61,6 +82,41 @@ abstract contract Quotes is Test {
         (uint256 header, uint256[] memory ext) = _quoteWithRetail(delta, retailDelta, mid);
         vm.prank(updater);
         amm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
+    }
+
+    /// One size-table row: where it ends, in millionths of the vault (0 on the last row), and what
+    /// it charges, in millionths (0.01 bp).
+    function _row(uint256 end, uint256 charge) internal pure returns (uint256) {
+        return (end << 20) | charge;
+    }
+
+    /// A size table's words as the updater packs them: the row count in bits 240..247 of the
+    /// first, then six 40-bit rows to a word.
+    function _tableWords(uint256[] memory rows) internal pure returns (uint256[] memory words) {
+        words = new uint256[]((rows.length + 5) / 6);
+        words[0] = rows.length << 240;
+        for (uint256 i = 0; i < rows.length; i++) {
+            words[i / 6] |= rows[i] << (40 * (i % 6));
+        }
+    }
+
+    /// `_quote` with a size table: `FLAG_SIZE_TABLE` set and the table's words after any wide `mid`.
+    function _quoteWithTable(uint256 delta, uint256 mid, uint256[] memory rows)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        uint256[] memory base;
+        (header, base) = _quote(delta, mid);
+        header |= FLAG_SIZE_TABLE << 192;
+        uint256[] memory table = _tableWords(rows);
+        ext = new uint256[](base.length + table.length);
+        for (uint256 i = 0; i < base.length; i++) {
+            ext[i] = base[i];
+        }
+        for (uint256 i = 0; i < table.length; i++) {
+            ext[base.length + i] = table[i];
+        }
     }
 
     function _keyOf(address tokenX, address tokenY) internal pure returns (uint256) {

@@ -344,10 +344,11 @@ contract PropAMMOracleTest is Quotes {
         }
     }
 
-    /// Every flag but the wide `mid` belongs to a feature this implementation cannot price, so
-    /// a quote using one is refused before it is stored, whatever `ext` it carries.
+    /// Every flag but the wide `mid`, the size table and the retail delta belongs to a feature
+    /// this implementation cannot price, so a quote using one is refused before it is stored,
+    /// whatever `ext` it carries.
     function test_update_refusesAnUnknownFlag() public {
-        uint256[4] memory flagSets = [uint256(0x02), 0x03, 0x06, 0x80];
+        uint256[4] memory flagSets = [uint256(0x08), 0x09, 0x0e, 0x80];
         for (uint256 i = 0; i < flagSets.length; i++) {
             uint256 header = _header(vm.getBlockNumber(), 1, flagSets[i], 5e14, 1600e18);
             vm.prank(updater);
@@ -617,14 +618,14 @@ contract PropAMMOracleTest is Quotes {
         uint256[5] memory bad = [
             _header(vm.getBlockNumber() + 1, 1, 0, 5e14, 1600e18),
             _header(vm.getBlockNumber(), 2, 0, 5e14, 1600e18),
-            _header(vm.getBlockNumber(), 1, 0x02, 5e14, 1600e18),
+            _header(vm.getBlockNumber(), 1, 0x08, 5e14, 1600e18),
             _header(vm.getBlockNumber(), 1, 0, 5e14, 0),
             _header(vm.getBlockNumber(), 1, FLAG_WIDE_MID, 5e14, 1600e18)
         ];
         bytes[5] memory reasons = [
             abi.encodeWithSelector(WrongBlock.selector, vm.getBlockNumber() + 1, vm.getBlockNumber()),
             abi.encodeWithSelector(UnsupportedUpdateVersion.selector, 2),
-            abi.encodeWithSelector(UnsupportedUpdateFlags.selector, 0x02),
+            abi.encodeWithSelector(UnsupportedUpdateFlags.selector, 0x08),
             abi.encodeWithSelector(InvalidMid.selector, wethUsdc),
             abi.encodeWithSelector(InvalidHeader.selector, bad[4])
         ];
@@ -741,24 +742,20 @@ contract PropAMMOracleTest is Quotes {
         assertEq(stored[0], 1e40);
     }
 
-    /// The future size table (`flags = 0x02`) and size table plus retail delta (`0x06`) are
-    /// refused by this implementation.
-    function test_vectors_futureFlagsAreRefused() public {
+    /// The size table's vector (`flags = 0x02`) is in `PropAMMSizeTable.t.sol` and the retail
+    /// delta's (`0x04`) in `PropAMMRetail.t.sol`. This is both (`0x06`), the table's word first,
+    /// byte for byte as `quote-updater/src/update.rs` encodes it.
+    function test_vectors_sizeTableThenRetailDelta() public {
         vm.roll(VECTOR_BLOCK);
-        uint256 table = 0x0000016e360001020001c6bf526340000000000000000056bc75e2d631000000;
-        uint256[] memory tableExt = new uint256[](1);
-        tableExt[0] = 0x000300000000000000000000000000000000000001f4493e0000c8186a000000;
-        vm.prank(updater);
-        vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, 0x02));
-        propAmm.update(wethUsdt, table, _now(), tableExt, "");
-
         uint256 tableAndRetail = 0x0000016e360001060001c6bf526340000000000000000056bc75e2d631000000;
         uint256[] memory both = new uint256[](2);
-        both[0] = tableExt[0];
+        both[0] = 0x000300000000000000000000000000000000000001f4493e0000c8186a000000;
         both[1] = 0x00000000000000000000000000000000000000000000000000005af3107a4000;
         vm.prank(updater);
-        vm.expectRevert(abi.encodeWithSelector(UnsupportedUpdateFlags.selector, 0x06));
         propAmm.update(wethUsdt, tableAndRetail, _now(), both, "");
+        (uint256 header, uint256[] memory stored) = propAmm.latestQuote(wethUsdt);
+        assertEq(header, tableAndRetail);
+        assertEq(stored, both);
     }
 
     //------------------------------

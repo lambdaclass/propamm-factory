@@ -537,6 +537,7 @@ impl Kinds {
                     min_mid: spec.band.min,
                     max_mid: spec.band.max,
                     max_source_divergence: None,
+                    size_table: spec.size_table.clone(),
                 };
                 guarded(kind, "validating", || factory.validate(table, &shape))
                     .wrap_err_with(|| format!("{at} (halted): [pairs.pricing] `{kind}`"))?;

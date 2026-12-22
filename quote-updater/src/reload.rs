@@ -136,6 +136,7 @@ mod tests {
             feeds: Some(crate::config::Feeds::single_binance("ETHUSDC")),
             band: MidBand::default(),
             retail_delta: None,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
             key_env: format!("UPDATER_KEY_{lane_id}"),

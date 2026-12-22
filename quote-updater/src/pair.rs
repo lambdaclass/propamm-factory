@@ -18,7 +18,7 @@ use crate::{
     pricing::{BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, TickCtx},
     record,
     tasks::Tasks,
-    update::{Bound, ValueSource},
+    update::{Bound, UpdateParams, ValueSource},
     vault, venue, volatile,
 };
 
@@ -227,6 +227,20 @@ pub(crate) struct Live {
     pub(crate) observers: crate::observe::Observers,
 }
 
+impl Live {
+    /// What every update this pair sends to `target` is signed with: its lane, its size table
+    /// and its retail delta, which both send paths take from here.
+    pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
+        UpdateParams {
+            target,
+            lane: self.pair.lane,
+            chain_id,
+            size_table: self.values.size_table(),
+            retail_delta: self.values.retail_delta(),
+        }
+    }
+}
+
 /// What a pricer is told about the pair it prices, from the resolved pair.
 pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Address) -> PairShape {
     PairShape {
@@ -244,6 +258,7 @@ pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Add
             .feeds
             .as_ref()
             .and_then(|feeds| feeds.checks.max_divergence),
+        size_table: resolved.size_table.clone(),
     }
 }
 
@@ -605,9 +620,17 @@ pub(crate) async fn build_live(
             retail.describe()
         );
     }
+    if let Some(table) = &resolved.size_table {
+        tracing::info!(
+            "[{}] size charges, as percent of the vault to bp: {}",
+            resolved.pair.label,
+            table.describe()
+        );
+    }
     let values = values
         .with_guards(latch.clone(), quote_guards)
-        .with_retail_delta(resolved.retail_delta);
+        .with_retail_delta(resolved.retail_delta)
+        .with_size_table(resolved.size_table.clone().map(Arc::new));
     Ok(Built {
         live: Live {
             halt: Default::default(),
@@ -835,6 +858,7 @@ pub(crate) async fn collect_prices(
                     .feeds
                     .as_ref()
                     .and_then(|feeds| feeds.checks.max_divergence),
+                size_table: spec.size_table.clone(),
             };
             let mut venues = Vec::new();
             // The diagnostics the pair's pricer declared in its build, for its quote guards
@@ -1390,6 +1414,77 @@ mod tests {
         );
     }
 
+    /// A pair's `size_charges` reach both send paths through its value source, and its
+    /// pricer's shape: the core withdraws a `delta` the table's first row would bring to a
+    /// whole unit, which PropAMM would refuse, and publishes the same `delta` without it.
+    #[tokio::test]
+    async fn a_pairs_size_table_reaches_its_value_source_and_its_backstop() {
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+
+        let build = |size_table: Option<crate::size_table::SizeTable>| async move {
+            let secret = secp256k1::SecretKey::from_slice(&[0x12; 32]).unwrap();
+            let resolved = ResolvedPair {
+                pair: Pair {
+                    tokens: (
+                        Address::from_slice(&[0xa0; 20]),
+                        Address::from_slice(&[0xda; 20]),
+                    ),
+                    lane: U256::from(7),
+                    signer: Signer::from(LocalSigner::new(secret)),
+                    label: "TABLE/TEST".to_owned(),
+                    band: config::MidBand {
+                        min: None,
+                        max: None,
+                    },
+                },
+                pricing: config::PricingSpec::fixed_for_tests("1", "0.99995"),
+                feeds: None,
+                invert: false,
+                retail_delta: None,
+                size_table,
+                breaker: None,
+                guards: Vec::new(),
+            };
+            let metrics = metrics::Metrics::new().unwrap();
+            let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
+            build_live(
+                resolved,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &volatile::Histories::default(),
+                &vault::InventoryReaders::default(),
+                None,
+                &crate::kinds::Kinds::shipped(),
+            )
+            .await
+            .unwrap()
+            .live
+        };
+        let table = crate::size_table::SizeTable::parse("10:1, rest:5").unwrap();
+
+        let with = build(Some(table.clone())).await;
+        assert_eq!(with.values.size_table().as_deref(), Some(&table));
+        let err = with.values.current_detailed(&with.pair.band).unwrap_err();
+        assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
+
+        let params = with.update_params(Address::repeat_byte(9), 5);
+        assert_eq!(params.size_table.as_deref(), Some(&table));
+        assert_eq!(
+            (params.target, params.lane, params.chain_id),
+            (Address::repeat_byte(9), U256::from(7), 5)
+        );
+
+        let without = build(None).await;
+        assert_eq!(without.values.size_table(), None);
+        assert_eq!(without.update_params(Address::zero(), 1).size_table, None);
+        without
+            .values
+            .current_detailed(&without.pair.band)
+            .expect("the same delta without a table is below a unit");
+    }
+
     /// The C1 regression test: a `Static`-source pair has no feed task and never runs
     /// `drive`'s runway check, so before this fix `signer_runway_updates` and the three
     /// `feed_*` gauges would sit at the `0` `for_pair` pre-bound them to forever — a value
@@ -1428,6 +1523,7 @@ mod tests {
             feeds: None,
             invert: false,
             retail_delta: None,
+            size_table: None,
             breaker: None,
             guards: Vec::new(),
         };
@@ -1522,6 +1618,7 @@ mod tests {
             min_mid: None,
             max_mid: None,
             max_source_divergence: None,
+            size_table: None,
         };
         let sample = feed::PriceSample {
             mid: U256::from(4000u64) * U256::exp10(18),
@@ -1552,6 +1649,7 @@ mod tests {
             min_mid: Some(U256::from(995_000_000_000_000_000u64)),
             max_mid: Some(U256::from(1_005_000_000_000_000_000u64)),
             max_source_divergence: None,
+            size_table: None,
         };
         let market = |mid: U256| feed::PriceSample {
             mid,
@@ -1614,6 +1712,7 @@ mod tests {
                 inverted: false,
                 price_decimals: 18,
                 target: Address::repeat_byte(3),
+                size_table: None,
             }
         }
 
@@ -2201,6 +2300,45 @@ mod tests {
                 err.contains("inverted_only") && err.contains("inverted lanes only"),
                 "{err}"
             );
+            assert!(!preflight::prices_ok(&rows));
+        }
+
+        /// `--check` holds a pair's price to the spread its size charges leave, as the run's
+        /// backstop does: a 1 bp fixed spread under a top row charging 9999.99 bp leaves a
+        /// fill in that row nothing, so the row is refused rather than shown as publishable.
+        #[tokio::test]
+        async fn the_check_holds_a_price_to_the_spread_its_size_charges_leave() {
+            let toml = "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\n\
+                        [[pairs]]\n\
+                        tokens = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+                        \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+                        key_env = \"K\"\nsize_charges = \"10:0, rest:9999.99\"\n\
+                        pricing = { kind = \"fixed\", mid = \"1.0001\", delta = \"0.0001\", unguarded = true }\n";
+            let config = crate::config::parse_config(toml, 18).unwrap();
+            let metrics = metrics::Metrics::new().unwrap();
+            let client = EthClient::new(Url::parse("http://127.0.0.1:1").unwrap()).unwrap();
+            let report = preflight::Report {
+                target: Address::zero(),
+                base_fee: None,
+                warnings: Vec::new(),
+                failures: Vec::new(),
+                rows: Vec::new(),
+            };
+            let rows = collect_prices(
+                &config,
+                &report,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &Kinds::shipped(),
+            )
+            .await;
+            let refused = rows[0]
+                .sample
+                .as_ref()
+                .expect_err("the run's backstop withdraws this price");
+            assert!(refused.contains("size_charges"), "{refused}");
             assert!(!preflight::prices_ok(&rows));
         }
 

@@ -367,7 +367,7 @@ mod tests {
             // The drain is priced at that same 1 gwei, so the balance and the runway stay
             // consistent with each other the way preflight derives them.
             const LANDED_PER_SEC: f64 = 87.0 / 90.0;
-            const PER_UPDATE_WEI: f64 = crate::UPDATE_GAS_LIMIT as f64 * 1e9;
+            const PER_UPDATE_WEI: f64 = crate::update::UPDATE_GAS_LIMIT as f64 * 1e9;
             const HALF_WEEK_SECS: f64 = 7.0 * 24.0 * 3600.0 / 2.0;
             let runway = (LANDED_PER_SEC * (HALF_WEEK_SECS + 3600.0 - t as f64)).max(0.0);
             self.m.signer_runway_updates.set(runway);

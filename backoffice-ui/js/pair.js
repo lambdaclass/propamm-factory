@@ -50,6 +50,15 @@ const SOURCE_FIELDS = [
       "spread itself. Blank is off: retail pays the same; needs a PropAMM that prices retail " +
       "flow",
   ],
+  [
+    "size_charges",
+    "10:0, 30:2, rest:5",
+    "what a fill pays on top of the spread for its size, as percent:bps rows of the vault: up " +
+      "to 10% of it at no charge, up to 30% at 2 bp, the rest at 5 bp. A block's fills paying " +
+      "out one token from the vault, on any of its pairs, continue the table from where the last " +
+      "one stopped. Blank leaves the " +
+      "contract's fixed impact; needs a PropAMM that reads size tables",
+  ],
 ];
 
 const MIN_SOURCES_HINT =

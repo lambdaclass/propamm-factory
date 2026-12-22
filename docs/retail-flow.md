@@ -150,10 +150,11 @@ RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAm
 | `label` | Anything the signer wants recorded with the fill. See below. |
 
 **Why it names an account.** A signature travels in the transaction, so anyone watching
-pending transactions can copy it. Tied to an account, the copy is useless: sent by another
-caller it does not hold, and the swap fills at `delta`. The only other thing a copier can do
-is name the account as recipient, which pays the account the output of a swap the copier
-paid for.
+pending transactions can copy it. Tied to an account, the copy gets nobody else the retail
+price: sent by another caller it does not hold, and the swap fills at `delta`. The only other
+thing a copier can do is name the account as recipient, which pays the account the output of a
+swap the copier paid for, and spends the attestation (see
+[Known limitations](#known-limitations)).
 
 **Why it is good once.** The nonce is spent by the swap that uses it, whatever part of
 `maxAmountIn` it filled. A venue that vouches for one order has vouched for one fill on each
@@ -198,13 +199,15 @@ Gas, measured with mock tokens:
 
 ## Setting it up
 
+A PropAMM created before retail flow has to be upgraded first (see [production.md](production.md)), and only then given a Facilitator. Set `retail_delta` last: an earlier implementation refuses updates that carry it. Factories already deployed keep creating PropAMMs without retail flow.
+
 The Facilitator, once per chain. `FACILITATOR_OWNER` manages its trusted signers and defaults to the deployer:
 
 ```bash
 make deploy-facilitator DEPLOY_RPC_URL=https://... PRIVATE_KEY=0x... FACILITATOR_OWNER=0x...
 ```
 
-The maker, once per PropAMM, and optionally its own signers (with none, the Facilitator's list counts):
+The maker, once per PropAMM, and optionally its own signers (with none, the Facilitator's list counts). If the owner is a multisig, batch these calls into one transaction:
 
 ```bash
 cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
@@ -225,8 +228,9 @@ retail_delta = "0.0002"
 
 The venue, per order: sign a `RetailAttestation` for the user, then have the user call one of the Facilitator's quotes (simulated) and the matching swap with it.
 
-## Limits, and what comes later
+## Known limitations
 
+- **A copied attestation can be spent by someone else.** No funds are lost, but the user's swap then fills at `delta`, or reverts if that does not meet its `minAmountOut`. An attestation is good for one swap per PropAMM, whatever the amount, so anyone who sees it in a pending transaction can spend it first on a tiny swap that pays the attested account.
 - **The user has to be the Facilitator's caller, or the recipient.** A contract that sits in
   front of the Facilitator and also keeps the output, to take a fee from it, is neither. Two
   ways to serve that case are planned: a list of front contracts trusted to say who the user

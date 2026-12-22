@@ -471,6 +471,136 @@ contract PropAMMRetailTest is Quotes {
         assertEq(retail, amm.quote(WETH, USDT, 1000));
     }
 
+    // ------------------------------------------------------------------
+    // Beside a size table: where each `ext` word is stored
+    // ------------------------------------------------------------------
+
+    /// Every mix of the three features, with tables of one to six words: each word of `ext` is
+    /// stored at its own index, the first four in `inlineExt` and the rest in `overflowExt`, none
+    /// over another, and both prices come from the right ones.
+    function test_aRetailDeltaIsStoredAfterTheSizeTableAndNothingOverlaps() public {
+        uint256[2] memory mids = [MID, uint256(type(uint128).max) + 1];
+        uint256[5] memory rowCounts = [uint256(1), 6, 18, 24, 36];
+        for (uint256 m = 0; m < mids.length; m++) {
+            for (uint256 r = 0; r < rowCounts.length; r++) {
+                _checkLayout(mids[m], _rows(rowCounts[r]));
+            }
+        }
+    }
+
+    function _checkLayout(uint256 mid, uint256[] memory rows) internal {
+        uint256 wide = mid > type(uint128).max ? 1 : 0;
+        // About a tenth of the vault either way, so the fill spans the table's rows.
+        uint256 amountIn = wide == 1 ? 18_000 : 4_000e18;
+
+        // What each side should pay: the same table under `delta` alone, and under the retail
+        // delta alone.
+        _send(DELTA, mid, rows);
+        uint256 plain = amm.quote(WETH, USDT, amountIn);
+        _send(RETAIL, mid, rows);
+        uint256 retail = amm.quote(WETH, USDT, amountIn);
+
+        (uint256 header, uint256[] memory ext) = _quoteWithTableAndRetail(DELTA, RETAIL, mid, rows);
+        uint256 tableWords = (rows.length + 5) / 6;
+        assertEq(ext.length, wide + tableWords + 1);
+        assertEq(ext[ext.length - 1], RETAIL);
+        _send(header, ext);
+
+        for (uint256 i = 0; i < ext.length; i++) {
+            assertEq(_storedExt(i), ext[i], "stored word");
+        }
+        (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(storedHeader, header);
+        assertEq(stored, ext);
+        assertEq(amm.quote(WETH, USDT, amountIn), plain, "the rest");
+        assertEq(_retailQuote(WETH, USDT, amountIn), retail, "retail");
+    }
+
+    /// The retail delta moves when the table before it changes size. Each quote is read by its own
+    /// flags, never by what an earlier one left behind.
+    function test_aRetailDeltaIsReadFromItsNewPlaceWhenTheTableChanges() public {
+        uint256[4] memory rowCounts = [uint256(30), 1, 12, 1];
+        for (uint256 i = 0; i < rowCounts.length; i++) {
+            uint256[] memory rows = _rows(rowCounts[i]);
+            uint256 retailDelta = RETAIL + i;
+            _send(retailDelta, MID, rows);
+            uint256 expected = amm.quote(WETH, USDT, 4_000e18);
+            (uint256 header, uint256[] memory ext) = _quoteWithTableAndRetail(DELTA, retailDelta, MID, rows);
+            _send(header, ext);
+            assertEq(_retailQuote(WETH, USDT, 4_000e18), expected);
+        }
+
+        // Without a table the retail delta is the first word again, over the table's old one.
+        _publish(DELTA, RETAIL);
+        assertEq(_retailQuote(WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
+        // With a table and no retail delta, retail pays `delta`, not a word left from before.
+        _send(DELTA, MID, _rows(1));
+        assertEq(_retailQuote(WETH, USDT, 4_000e18), amm.quote(WETH, USDT, 4_000e18));
+    }
+
+    /// In a batch each quote's words are stored by their place in that quote, not in the batch.
+    function test_updateManyStoresEachQuotesWordsByTheirPlaceInThatQuote() public {
+        (uint256 first, uint256[] memory firstExt) = _quoteWithTableAndRetail(DELTA, RETAIL, MID, _rows(30));
+        (uint256 second, uint256[] memory secondExt) = _quoteWithTableAndRetail(DELTA, RETAIL + 1, MID, _rows(7));
+        uint256[] memory pairKeys = new uint256[](2);
+        uint256[] memory headers = new uint256[](2);
+        // The first pair is not listed, which `update` stores all the same.
+        (pairKeys[0], pairKeys[1]) = (1, _keyOf(WETH, USDT));
+        (headers[0], headers[1]) = (first, second);
+        uint256[] memory ext = new uint256[](firstExt.length + secondExt.length);
+        for (uint256 i = 0; i < ext.length; i++) {
+            ext[i] = i < firstExt.length ? firstExt[i] : secondExt[i - firstExt.length];
+        }
+        vm.prank(updater);
+        amm.updateMany(pairKeys, headers, uint64(vm.getBlockTimestamp()), ext, "");
+
+        (, uint256[] memory stored) = amm.latestQuote(1);
+        assertEq(stored, firstExt);
+        (, stored) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(stored, secondExt);
+    }
+
+    /// Retail flow's state sits in its ERC-7201 namespace, clear of the numbered slots.
+    function test_storage_retailSitsInItsNamespace() public {
+        uint256 root = uint256(keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1))) & ~uint256(0xff);
+        assertEq(vm.load(address(amm), keccak256(abi.encode(signer, root))), bytes32(uint256(1)));
+        assertEq(vm.load(address(amm), bytes32(root + 2)), bytes32(uint256(uint160(address(fac)))));
+        assertEq(vm.load(address(amm), bytes32(root + 3)), bytes32(uint256(1)));
+
+        // Nonce 258 is bit 2 of word 1.
+        _publish(DELTA, RETAIL);
+        _retail(1e18, _attestation(user, 258));
+        bytes32 word = keccak256(abi.encode(uint256(1), keccak256(abi.encode(signer, root + 1))));
+        assertEq(vm.load(address(amm), word), bytes32(uint256(1 << 2)));
+    }
+
+    /// `n` rows ending every half percent of the vault, each charging 0.1 bp more than the last.
+    function _rows(uint256 n) internal pure returns (uint256[] memory rows) {
+        rows = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 5_000, i * 10);
+        }
+    }
+
+    /// This block's quote for the pair with a size table and no retail delta.
+    function _send(uint256 delta, uint256 mid, uint256[] memory rows) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(delta, mid, rows);
+        _send(header, ext);
+    }
+
+    function _send(uint256 header, uint256[] memory ext) internal {
+        vm.prank(updater);
+        amm.update(_keyOf(WETH, USDT), header, uint64(vm.getBlockTimestamp()), ext, "");
+    }
+
+    /// Word `i` of the pair's stored `ext`, straight from storage: `pairQuotes` is slot 5, and a
+    /// `PairQuote` is its header, four inline words and the overflow mapping.
+    function _storedExt(uint256 i) internal view returns (uint256) {
+        uint256 base = uint256(keccak256(abi.encode(_keyOf(WETH, USDT), uint256(5))));
+        bytes32 slot = i < 4 ? bytes32(base + 1 + i) : keccak256(abi.encode(i, base + 5));
+        return uint256(vm.load(address(amm), slot));
+    }
+
     /// The flag without its `ext` word is refused.
     function test_aRetailFlagWithoutItsWordIsRefused() public {
         (uint256 header,) = _quoteWithRetail(DELTA, RETAIL, MID);
@@ -1160,6 +1290,20 @@ contract PropAMMRetailTest is Quotes {
         vm.recordLogs();
         assertEq(stub.swap(amm, WETH, USDT, 4e18, recipient), plain);
         assertEq(_logsFrom(address(amm)), 1);
+        assertFalse(amm.retailNonceUsed(signer, 9));
+    }
+
+    /// `swapPull` has no retail price: it fills at `delta` and spends nothing, even called by a
+    /// Facilitator with an attestation `swap` would take.
+    function test_swapPullFillsAtDelta() public {
+        StubFacilitator stub = _stub();
+        stub.set(_answer(user, signer, 9), false);
+        MockToken(WETH).mint(address(stub), 4e18);
+
+        vm.startPrank(address(stub));
+        MockToken(WETH).approve(address(amm), 4e18);
+        assertEq(amm.swapPull(WETH, USDT, 4e18, 0, recipient, block.timestamp), _usdt(4, DELTA + _impact(4)));
+        vm.stopPrank();
         assertFalse(amm.retailNonceUsed(signer, 9));
     }
 
