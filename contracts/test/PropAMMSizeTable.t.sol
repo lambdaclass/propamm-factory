@@ -454,7 +454,10 @@ contract PropAMMSizeTableTest is Quotes {
         // and the same 4,000 WETH reach the second row.
         _swap(USDT, WETH, 32_000_000e6);
         assertEq(amm.fills(vault, WETH), 0, "nothing is counted");
-        assertLt(amm.quote(USDC, WETH, 6_400_000e6), free, "rows of the rest");
+        // The first row ends at 10% of what is left; the rest of the 4,000 pays the second's 2 bp.
+        uint256 firstRow = MockToken(WETH).balanceOf(vault) / 10;
+        uint256 shrunk = (4_000e18 * (SPREAD_SCALE - DELTA - 2e14) + firstRow * 2e14) / 1e18;
+        assertApproxEqAbs(amm.quote(USDC, WETH, 6_400_000e6), shrunk, 1, "rows of the rest");
 
         // After: the count and its balance are taken first, and the untabled fill leaves both.
         vm.revertToState(before);
@@ -462,7 +465,8 @@ contract PropAMMSizeTableTest is Quotes {
         uint256 counted = amm.fills(vault, WETH);
         _swap(USDT, WETH, 32_000_000e6);
         assertEq(amm.fills(vault, WETH), counted, "the count stands");
-        assertEq(amm.quote(USDC, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA) / 1e18, "still the first row");
+        // The first row still ends at 10% of the whole vault: 3,999 WETH more fill it exactly.
+        assertEq(amm.quote(USDC, WETH, 6_398_400e6), 3_999e18 * (SPREAD_SCALE - DELTA) / 1e18, "rows of the whole");
     }
 
     /// The count is the vault's: a pair filling from another vault starts its own.

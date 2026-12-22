@@ -81,12 +81,16 @@ class Verdicts(unittest.TestCase):
 
 class Catalogue(unittest.TestCase):
     def test_every_mutant_finds_its_text_once_in_the_contracts(self):
+        self.assertTrue(run_mutants.MUTANTS)
         for name, file, edit in run_mutants.MUTANTS:
-            source = (run_mutants.CONTRACTS / file).read_text()
-            for old, new in [edit] if isinstance(edit, tuple) else edit:
-                with self.subTest(name):
-                    self.assertEqual(source.count(old), 1)
-                    self.assertNotEqual(old, new)
+            mutated = source = (run_mutants.CONTRACTS / file).read_text()
+            edits = [edit] if isinstance(edit, tuple) else edit
+            with self.subTest(name):
+                self.assertTrue(edits)
+                for old, new in edits:
+                    self.assertEqual(mutated.count(old), 1)
+                    mutated = mutated.replace(old, new)
+                self.assertNotEqual(mutated, source)
 
 
 if __name__ == "__main__":

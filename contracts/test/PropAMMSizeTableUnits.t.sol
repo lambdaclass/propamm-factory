@@ -272,6 +272,29 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         assertEq(amm.fills(vault, B) & FILL_MASK, FILL_MASK);
     }
 
+    /// The room is the vault's: after a fill on A/B, a fill paying out B on B/C, where B sorts
+    /// first, is offered no more than the rest of the count either.
+    function test_quoteFillableLeavesRoomForAnotherPairsFills() public {
+        address c = address(uint160(0xC0000));
+        _deployToken(c);
+        vm.prank(owner);
+        amm.addPair(B, c, vault);
+        _vault(FILL_MASK, type(uint256).max);
+        uint256[] memory one = new uint256[](1);
+        one[0] = _row(0, 500_000);
+        _publish(ONE, 0, one);
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(0, ONE, one);
+        vm.prank(updater);
+        amm.update(_keyOf(B, c), header, _now(), ext, "");
+
+        _swap(1000);
+        (uint256 fillable, uint256 out) = amm.quoteFillable(c, B, FILL_MASK);
+        assertEq(fillable, FILL_MASK - 1000);
+        MockToken(c).mint(address(amm), fillable);
+        assertEq(amm.swap(c, B, fillable, 0, recipient, block.timestamp), out);
+        assertEq(amm.fills(vault, B) & FILL_MASK, FILL_MASK);
+    }
+
     /// The largest table prices exactly, row by row: a fill reaching into the 255th row pays
     /// each row's charge on its part, against a sum taken here row by row.
     function test_theLargestTablePricesEveryRow() public {

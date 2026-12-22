@@ -654,6 +654,22 @@ MUTANTS = [
         ),
     ),
     (
+        "size table: a fill without a table after the first shrinks the count's balance",
+        PROPAMM,
+        (
+            "p.ref = (f >> 104) & FILL_MASK;",
+            "p.ref = Math.min((f >> 104) & FILL_MASK, p.vaultBalance + p.filled);",
+        ),
+    ),
+    (
+        "size table: quoteFillable ignores the count on a pair sorted the other way",
+        PROPAMM,
+        (
+            "_mostWorth(p, amountIn, FILL_MASK - p.filled)",
+            "_mostWorth(p, amountIn, tokenIn > tokenOut ? FILL_MASK : FILL_MASK - p.filled)",
+        ),
+    ),
+    (
         "size table: each pair counts apart",
         PROPAMM,
         [
@@ -879,9 +895,12 @@ def run_mutant(mutant, workdir, pristine, baseline):
     """Applies one mutant to the copy in `workdir`, judges it, and puts the file back."""
     name, file, edit = mutant
     source = mutated = pristine[file]
-    for old, new in [edit] if isinstance(edit, tuple) else edit:
-        if source.count(old) != 1:
-            return name, "error", f"its text occurs {source.count(old)} times in {file}, not once"
+    edits = [edit] if isinstance(edit, tuple) else edit
+    if not edits:
+        return name, "error", "it makes no edit"
+    for old, new in edits:
+        if mutated.count(old) != 1:
+            return name, "error", f"its text occurs {mutated.count(old)} times in {file}, not once"
         mutated = mutated.replace(old, new)
     target = workdir / file
     target.write_text(mutated)

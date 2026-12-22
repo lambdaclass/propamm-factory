@@ -135,8 +135,8 @@ A fill pays the spread the update publishes plus a charge for its size. By defau
 fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. An update can
 carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
 this much more", the part of a fill inside each row paying that row's charge. A block's fills
-paying the same token out of the same vault are counted together, in `fills`, on whichever pair
-they come through, so each continues the table from where the last one stopped and a split
+priced under a table and paying the same token out of the same vault are counted together, in
+`fills`, on whichever pair they come through, so each continues the table from where the last one stopped and a split
 order pays no less than the whole would, split across pairs too. A table of `n` rows
 (1 to 255) takes `ceil(n / 6)` words, with `n` in bits 240 to 247 of the first; `SizeTable.sol`
 has the rest of the layout, and "Size charges" in [the manual](manual.md) how to set one.
