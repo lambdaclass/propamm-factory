@@ -820,7 +820,7 @@ MUTANTS = [
     (
         "latestQuote: omits a wide mid",
         PROPAMM,
-        ("if (uint8(header >> 192) & FLAG_WIDE_MID != 0) {\n", "if (false) {\n"),
+        ("uint256 words = (flags & FLAG_WIDE_MID != 0 ? 1 : 0)", "uint256 words = 0"),
     ),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
