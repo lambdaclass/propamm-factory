@@ -829,8 +829,8 @@ mod tests {
             gas_test
                 .matches("assertLt(txGas, UPDATE_TX_GAS_BUDGET,")
                 .count(),
-            2,
-            "the gas test no longer holds both update shapes to the budget"
+            3,
+            "the gas test no longer holds all three update shapes to the budget"
         );
         let exp = ALERT_BASE_FEE_WEI.ilog10();
         let fee_digit = ALERT_BASE_FEE_WEI / 10u64.pow(exp);

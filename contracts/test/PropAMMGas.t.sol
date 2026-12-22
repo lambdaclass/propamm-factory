@@ -240,9 +240,12 @@ contract PropAMMGasTest is Quotes {
     function test_gas_updateOnePairWithASizeTable() public {
         _nextBlock();
         (uint256 header, uint256[] memory ext) = _quoteWithTable(6e14, 1e18 + 1, _steps());
+        uint64 ts = uint64(vm.getBlockTimestamp());
         vm.prank(updater);
-        propAmm.update(keys[3], header, uint64(vm.getBlockTimestamp()), ext, "");
-        vm.snapshotGasLastCall("update_sizeTable");
+        propAmm.update(keys[3], header, ts, ext, "");
+        uint256 used = vm.snapshotGasLastCall("update_sizeTable");
+        uint256 txGas = 21_000 + _calldataGas(abi.encodeCall(PropAMM.update, (keys[3], header, ts, ext, ""))) + used;
+        assertLt(txGas, UPDATE_TX_GAS_BUDGET, "a size-table update transaction exceeds the gas the signer alert prices");
     }
 
     /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
