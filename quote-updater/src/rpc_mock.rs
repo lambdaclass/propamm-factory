@@ -593,8 +593,7 @@ fn latest_quote_selector() -> Vec<u8> {
 }
 
 fn fills_selector() -> Vec<u8> {
-    let zero = Value::Uint(U256::zero());
-    encode_calldata("fills(uint256,uint256)", &[zero.clone(), zero]).unwrap()[..4].to_vec()
+    selector("fills(address,address)", 2)
 }
 
 /// The four-byte selector of `sig`, which takes `addresses` address arguments. Computed by

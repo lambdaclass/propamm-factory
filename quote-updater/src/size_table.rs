@@ -2,8 +2,8 @@
 //! `size_charges` states them, and the words they ride in on every update.
 //!
 //! Each row says "up to this share of the vault, charge this much more": the part of a fill
-//! inside a row pays that row's charge on top of `delta`, and a block's fills in one
-//! direction continue the table from where the last one stopped
+//! inside a row pays that row's charge on top of `delta`, and a block's fills paying out one
+//! token from the vault, on any of its pairs, continue the table from where the last one stopped
 //! (`contracts/src/SizeTable.sol`). A share is what the fills are worth at mid over the
 //! vault's balance of the token it pays out, so one table means the same on every pair.
 //!

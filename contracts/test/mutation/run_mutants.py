@@ -609,7 +609,14 @@ MUTANTS = [
         ),
     ),
     ("size table: a fill is not counted", PROPAMM, drop(f"{I8}if (p.table.length != 0) _recordFill(p, amountIn);\n")),
-    ("size table: both directions share a count", PROPAMM, ("p.side = tokenIn < tokenOut ? 0 : 1;", "p.side = 0;")),
+    (
+        "size table: every token a vault pays out shares a count",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[p.vault][address(0)];"),
+            ("fills[p.vault][p.tokenOut] = (block.number", "fills[p.vault][address(0)] = (block.number"),
+        ],
+    ),
     (
         "size table: a count outlives its block",
         PROPAMM,
@@ -631,11 +638,22 @@ MUTANTS = [
         drop(f"{I12}require(p.filled + counted <= FILL_MASK, FilledOverflow(p.filled + counted));\n"),
     ),
     (
-        "size table: one pair's fills count for another's",
+        "size table: one vault's fills count for another's",
         PROPAMM,
         [
-            ("uint256 f = fills[p.pairKey][p.side];", "uint256 f = fills[0][p.side];"),
-            ("fills[p.pairKey][p.side] = (block.number", "fills[0][p.side] = (block.number"),
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[address(0)][tokenOut];"),
+            ("fills[p.vault][p.tokenOut] = (block.number", "fills[address(0)][p.tokenOut] = (block.number"),
+        ],
+    ),
+    (
+        "size table: each pair counts apart",
+        PROPAMM,
+        [
+            ("uint256 f = fills[p.vault][tokenOut];", "uint256 f = fills[address(uint160(p.pairKey))][tokenOut];"),
+            (
+                "fills[p.vault][p.tokenOut] = (block.number",
+                "fills[address(uint160(p.pairKey))][p.tokenOut] = (block.number",
+            ),
         ],
     ),
     (

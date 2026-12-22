@@ -56,9 +56,9 @@ vault holds, or an impact past the spread scale) it would refuse at that price f
 Three things are not caught on write and revert every trade while `isActive` answers true: a wide
 `mid` so large that scaling it by `token1`'s decimals overflows (`update` makes no external call,
 so it cannot read them), a token whose `decimals()` stopped answering after it was listed, and,
-under a size table, a vault's output-token balance, or what a block's fills in one direction are
-worth, past the `2^104 - 1` that `fills` holds (`FilledOverflow`, for every trade in that
-direction).
+under a size table, a vault's output-token balance, or what a block's fills paying that token
+out of the vault are worth, past the `2^104 - 1` that `fills` holds (`FilledOverflow`, for every
+trade paying it out).
 `updateMany` checks every quote the same way, and the caller once; one bad quote reverts the whole
 batch. It takes parallel `pairKeys` and `headers` arrays and one flat `ext`, two calldata words per pair rather than five for an array of structs, since each header's flags, and a size table's row count, say which `ext` words are its own. A batch lands or drops as one transaction: re-pricing one pair means resending the batch, and a stale batch takes every pair in it down for that block. A quote for a pair the instance does not list is stored but never priced from;
 `latestQuote` still returns it until `addPair` lists the pair, which clears it.
@@ -89,7 +89,7 @@ address private __DEPRECATED_oracle;                        // slot 2, never rea
 mapping(address account => bool) public isPauser;           // slot 3
 mapping(address account => bool) public isUpdater;          // slot 4
 mapping(uint256 pairKey => PairQuote) internal pairQuotes;  // slot 5
-mapping(uint256 pairKey => uint256[2]) public fills;        // slot 6, size tables' counts
+mapping(address vault => mapping(address token => uint256)) public fills; // slot 6, size tables' counts
 
 struct PairQuote {
     uint256 header;                          // base + 0
@@ -135,8 +135,9 @@ A fill pays the spread the update publishes plus a charge for its size. By defau
 fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. An update can
 carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
 this much more", the part of a fill inside each row paying that row's charge. A block's fills
-in one direction are counted together, in `fills`, so each continues the table from where the
-last one stopped and a split order pays no less than the whole would. A table of `n` rows
+paying the same token out of the same vault are counted together, in `fills`, on whichever pair
+they come through, so each continues the table from where the last one stopped and a split
+order pays no less than the whole would, split across pairs too. A table of `n` rows
 (1 to 255) takes `ceil(n / 6)` words, with `n` in bits 240 to 247 of the first; `SizeTable.sol`
 has the rest of the layout, and "Size charges" in [the manual](manual.md) how to set one.
 

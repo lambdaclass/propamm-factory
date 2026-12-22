@@ -424,13 +424,21 @@ it pays out. That makes one table mean the same on every pair, and it makes the 
 the vault with no help from the updater: a vault half as full makes the same fill twice the
 share.
 
-A block's fills are counted together. The contract keeps, for each direction of the pair, what
-the block has filled so far and the balance the vault had when the first of those fills
-arrived, and each fill continues the table from where the last one stopped. Two fills of 10% in
-one block pay what one fill of 20% pays, up to rounding against the taker, so splitting an
-order gains nothing. The count starts
+A block's fills are counted together. The contract keeps, for each vault and each token it pays
+out, what the block has filled so far and the balance the vault had when the first of those
+fills arrived, and each fill continues the table from where the last one stopped. Two fills of
+10% in one block pay what one fill of 20% pays, up to rounding against the taker, so splitting
+an order gains nothing. The count starts
 over with each block, against what the vault holds at its first fill; a second update in the
-same block keeps it. The two directions are counted apart, and the one table prices both.
+same block keeps it. The two directions of a pair pay out different tokens, so they are counted
+apart, and the one table prices both.
+
+Pairs that fill from the same vault share the count of a token they both pay out: half the
+vault's WETH bought on WETH/USDC leaves the next WETH bought on WETH/USDT, in the same block,
+past that half too, so an order split across pairs gains nothing either. Each fill is priced
+by its own pair's table, from where the vault's count stands. Only fills priced under a table
+add to the count: a fill on a pair without one moves the vault's balance, and so the rows of a
+later block, but not where this block's table pricing stands.
 
 The table rides in the update's `ext`, after a wide `mid` if there is one: six rows to a word,
 each word a storage slot the update writes. The update's gas limit grows by 25,000 for each.

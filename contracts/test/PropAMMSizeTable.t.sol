@@ -344,7 +344,7 @@ contract PropAMMSizeTableTest is Quotes {
         // The fixed impact: 1 bp for the whole vault, so 0.1 bp for 10% of it.
         assertEq(amm.quote(WETH, USDT, 4_000e18), _usdt(4_000, DELTA + 1e13));
         _swap(WETH, USDT, 4_000e18);
-        assertEq(amm.fills(wethUsdt, 0), 0, "nothing is counted");
+        assertEq(amm.fills(vault, USDT), 0, "nothing is counted");
     }
 
     function test_aPairWithATableIsActive() public {
@@ -380,10 +380,9 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(second, _usdt(4_000, DELTA + 2e14));
     }
 
-    /// Each pair keeps its own count, in the same direction slot too: selling WETH for USDT and
-    /// selling USDC for WETH are both side 0 (the taker sells the lower address), and a large
-    /// fill on one moves nothing the other is priced at, though both fill from the same vault.
-    function test_eachPairCountsItsOwnFills() public {
+    /// The vault counts each token it pays out apart: a large fill paying out WETH moves nothing a
+    /// fill paying out USDT is priced at, on a pair from the same vault.
+    function test_aVaultCountsEachTokenItPaysOutApart() public {
         _publish(DELTA, _steps());
         // USDC sorts first, so this pair's mid prices a USDC in WETH.
         (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
@@ -392,24 +391,60 @@ contract PropAMMSizeTableTest is Quotes {
         uint256 before = amm.quote(WETH, USDT, 8_000e18);
 
         _swap(USDC, WETH, 12_800_000e6);
-        assertGt(amm.fills(wethUsdc, 0) & ((1 << 104) - 1), 0);
-        assertEq(amm.fills(wethUsdt, 0), 0);
+        assertGt(amm.fills(vault, WETH) & ((1 << 104) - 1), 0);
+        assertEq(amm.fills(vault, USDT), 0);
         assertEq(amm.quote(WETH, USDT, 8_000e18), before);
 
         _swap(WETH, USDT, 8_000e18);
         assertLt(amm.quote(WETH, USDT, 8_000e18), before, "its own fills do move it");
     }
 
-    /// Where `fills` lives and what it holds: slot 6, one word per pair and direction, the block
-    /// number above the vault's balance at the block's first fill above what the fills are worth.
+    /// A vault's pairs that pay out the same token share its count: half the vault's WETH bought
+    /// with USDC leaves the next WETH bought with USDT, from the same vault, in the dearest row.
+    /// Split across pairs, an order gains no cheap rows it would not get whole.
+    function test_aVaultsPairsShareTheCountOfTheTokenTheyPayOut() public {
+        _publish(DELTA, _steps());
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
+        _send(wethUsdc, header, ext);
+        assertEq(amm.quote(USDT, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA) / 1e18, "the first row");
+
+        _swap(USDC, WETH, 32_000_000e6);
+        uint256 dearest = 1e18 * (SPREAD_SCALE - DELTA - 5e14) / 1e18;
+        assertEq(amm.quote(USDC, WETH, 1_600e6), dearest, "the same pair");
+        assertEq(amm.quote(USDT, WETH, 1_600e6), dearest, "the other pair");
+
+        // And the other way round: what WETH/USDT then fills, WETH/USDC continues from.
+        _swap(USDT, WETH, 1_600e6);
+        assertEq(amm.quote(USDC, WETH, 1_600e6), dearest);
+    }
+
+    /// The count is the vault's: a pair filling from another vault starts its own.
+    function test_pairsOnOtherVaultsCountApart() public {
+        address other = makeAddr("other vault");
+        MockToken(WETH).mint(other, 40_000e18);
+        vm.prank(other);
+        MockToken(WETH).approve(address(amm), type(uint256).max);
+        vm.prank(owner);
+        amm.setPairVault(WETH, USDC, other);
+        _publish(DELTA, _steps());
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
+        _send(wethUsdc, header, ext);
+
+        _swap(USDT, WETH, 32_000_000e6);
+        assertEq(amm.quote(USDC, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA) / 1e18);
+    }
+
+    /// Where `fills` lives and what it holds: slot 6, one word per vault and token it pays out,
+    /// the block number above the vault's balance at the block's first fill above what the fills
+    /// are worth.
     function test_storage_fillsSitAfterTheQuotes() public {
         _publish(DELTA, _steps());
         _swap(USDT, WETH, 1_600_000e6);
         uint256 recorded = (vm.getBlockNumber() << 208) | (uint256(40_000e18) << 104) | 1_000e18;
-        assertEq(amm.fills(wethUsdt, 1), recorded, "getter");
-        bytes32 slot = bytes32(uint256(keccak256(abi.encode(wethUsdt, FILLS_SLOT))) + 1);
+        assertEq(amm.fills(vault, WETH), recorded, "getter");
+        bytes32 slot = keccak256(abi.encode(WETH, keccak256(abi.encode(vault, FILLS_SLOT))));
         assertEq(uint256(vm.load(address(amm), slot)), recorded, "slot");
-        assertEq(amm.fills(wethUsdt, 0), 0, "the other direction");
+        assertEq(amm.fills(vault, USDT), 0, "the other direction");
     }
 
     function test_theNextBlockStartsOverAgainstWhatTheVaultHoldsThen() public {

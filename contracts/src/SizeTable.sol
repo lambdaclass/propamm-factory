@@ -10,10 +10,10 @@ error MalformedSizeTable(uint256 word);
 
 /// @title SizeTable
 /// @notice The steps of a quote's size curve, carried in its `ext` under `FLAG_SIZE_TABLE`: rows
-/// of (end, charge). The part of a block's fills in one direction that lies between the previous
-/// row's end and this row's pays this row's charge on top of `delta`, so a fill pays the charges
-/// of the rows it spans, each on its part.
-/// @dev Ends are shares of the vault: what the block's fills in one direction are worth at mid,
+/// of (end, charge). The part of a block's fills paying out one token from one vault that lies
+/// between the previous row's end and this row's pays this row's charge on top of `delta`, so a
+/// fill pays the charges of the rows it spans, each on its part.
+/// @dev Ends are shares of the vault: what the block's fills paying out tokenOut are worth at mid,
 /// over the vault's tokenOut balance when the first of them arrived (`ref`). A row is 40 bits,
 /// `end (20) | charge (20)`, both in millionths:
 ///     charge  of the fill (0.01 bp), up to 1,048,575. Every row leaves the fill something: with

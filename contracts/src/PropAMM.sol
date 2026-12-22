@@ -79,7 +79,7 @@ error UpdaterAlreadyAuthorized(address updater);
 /// `removeUpdater` for an account that is not an updater: the event would record a revocation
 /// that did not happen.
 error UpdaterNotAuthorized(address updater);
-/// Under a size table: a vault's tokenOut balance, or what a block's fills in one direction are
+/// Under a size table: a vault's tokenOut balance, or what a block's fills paying it out are
 /// worth, past the 104 bits `fills` keeps them in.
 error FilledOverflow(uint256 amount);
 
@@ -136,12 +136,13 @@ contract PropAMM is
         uint256 pairKey;
         /// The quote's size table (see `SizeTable`); empty when it has none.
         uint256[] table;
-        /// Which of the pair's `fills` is this direction's: 0 when the taker sells token0.
-        uint256 side;
-        /// What this direction has filled in this block, worth at mid in tokenOut.
+        /// The token the fill pays out: the vault's count of it in `fills` is this fill's.
+        address tokenOut;
+        /// What the block's fills have paid out of the vault in tokenOut, on every pair it fills
+        /// from, worth at mid.
         uint256 filled;
-        /// The vault's tokenOut balance at the block's first fill in this direction, which the
-        /// table's shares are of; the balance now when there has been none.
+        /// The vault's tokenOut balance at the first of them, which the table's shares are of;
+        /// the balance now when there has been none.
         uint256 ref;
     }
 
@@ -207,11 +208,12 @@ contract PropAMM is
     mapping(address account => bool) public override isUpdater;
     /// @dev Each pair's last stored quote, by pair key.
     mapping(uint256 pairKey => PairQuote) internal pairQuotes;
-    /// @notice Per pair and direction (0: takers selling token0), what the block's fills priced
-    /// under a size table add up to: bits 0..103 their worth at mid in tokenOut, bits 104..207 the
-    /// vault's tokenOut balance at the first of them, bits 208..255 the block's number. A word
-    /// from another block reads as nothing filled.
-    mapping(uint256 pairKey => uint256[2]) public fills;
+    /// @notice Per vault and token it pays out, what the block's fills priced under a size table
+    /// add up to, on every pair the vault fills: bits 0..103 their worth at mid in that token,
+    /// bits 104..207 the vault's balance of it at the first of them, bits 208..255 the block's
+    /// number. A word from another block reads as nothing filled. Fills on a pair without a table
+    /// add nothing.
+    mapping(address vault => mapping(address token => uint256)) public fills;
 
     constructor() {
         _disableInitializers();
@@ -392,8 +394,8 @@ contract PropAMM is
     /// reverts sends its input to the Uniswap remainder, which has no minimum output of its own.
     ///
     /// Under a size table the fill is found by walking its rows (`SizeTable.fillable`) from where
-    /// the block's earlier fills in this direction left off; without one, by the closed form in
-    /// `_midCap`.
+    /// the block's earlier fills of tokenOut from the vault left off; without one, by the closed
+    /// form in `_midCap`.
     ///
     /// Reverts wherever `quote` does for any reason but size (paused, unlisted pair, stale or
     /// no quote for this block, empty vault), and for a `delta` so close to one that even the
@@ -629,8 +631,8 @@ contract PropAMM is
     /// decimals into one tokenIn-to-tokenOut conversion.
     /// @dev Kept apart from `_amountOut` so `quoteFillable` can price two sizes off one read.
     ///
-    /// With a size table it also reads the table and this direction's count in `fills`, which a
-    /// count from another block leaves at nothing filled, against the balance now.
+    /// With a size table it also reads the table and the vault's count of tokenOut in `fills`,
+    /// which a count from another block leaves at nothing filled, against the balance now.
     ///
     /// Both tokens' `decimals()` are read on every call rather than stored at listing, so a
     /// token that changes its decimals and rescales its balances to match is still priced
@@ -649,8 +651,8 @@ contract PropAMM is
         require(p.vaultBalance != 0, EmptyVault(tokenOut));
         if (p.table.length != 0) {
             require(p.vaultBalance <= FILL_MASK, FilledOverflow(p.vaultBalance));
-            p.side = tokenIn < tokenOut ? 0 : 1;
-            uint256 f = fills[p.pairKey][p.side];
+            p.tokenOut = tokenOut;
+            uint256 f = fills[p.vault][tokenOut];
             // A word `_recordFill` wrote is never zero, since its balance is not; an unwritten
             // one is, and would otherwise pass for block zero's.
             if (f >> 208 == block.number && f != 0) {
@@ -769,16 +771,16 @@ contract PropAMM is
         return Math.ceilDiv(Math.mulDiv(cap + 1, p.midDen, p.midNum, Math.Rounding.Ceil), per) - 1;
     }
 
-    /// @notice What a fill of `amountIn` counts for in its direction's fills: its worth at mid in
-    /// tokenOut, rounded up to a whole unit, so fills split finer never count for less.
+    /// @notice What a fill of `amountIn` counts for in the vault's count of tokenOut: its worth at
+    /// mid, rounded up to a whole unit, so fills split finer never count for less.
     function _counted(Pricing memory p, uint256 amountIn) internal pure returns (uint256) {
         return Math.mulDiv(amountIn, p.midNum, p.midDen, Math.Rounding.Ceil);
     }
 
-    /// @notice Adds a fill to its direction's count for this block. `_amountOut` refused a count
+    /// @notice Adds a fill to the vault's count of tokenOut for this block. `_amountOut` refused a count
     /// past `FILL_MASK`.
     function _recordFill(Pricing memory p, uint256 amountIn) internal {
-        fills[p.pairKey][p.side] = (block.number << 208) | (p.ref << 104) | (p.filled + _counted(p, amountIn));
+        fills[p.vault][p.tokenOut] = (block.number << 208) | (p.ref << 104) | (p.filled + _counted(p, amountIn));
     }
 
     /// @notice Prices the impact a fill has, on top of the oracle's spread, when the quote carries

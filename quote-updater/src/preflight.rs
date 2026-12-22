@@ -323,21 +323,21 @@ pub fn authorization_failure(
     }
 }
 
-/// Whether `fills(lane, 0)` answered as a PropAMM with size tables does: one 32-byte word. A
+/// Whether `fills(vault, token)` answered as a PropAMM with size tables does: one 32-byte word. A
 /// PropAMM from before them has no such getter and reverts. Not proof of the capability
 /// (another contract could answer one word), only that the target is not the older PropAMM.
 pub fn fills_answered(ret: Option<&[u8]>) -> bool {
     ret.is_some_and(|ret| ret.len() == 32)
 }
 
-/// The failure to record for a pair with `size_charges` on a target whose `fills(lane, 0)`
+/// The failure to record for a pair with `size_charges` on a target whose `fills(vault, token)`
 /// did not answer one word (`fills_answered`): a PropAMM from before size tables has no such
 /// getter and refuses `FLAG_SIZE_TABLE`, so every update the pair sends would revert. As with
 /// `isUpdater`, a check that did not run fails the pair too, and says it could not tell which.
-pub fn size_table_failure(target: Address, lane: U256, answered: bool) -> Option<String> {
+pub fn size_table_failure(target: Address, answered: bool) -> Option<String> {
     (!answered).then(|| {
         format!(
-            "this pair sets size_charges, and {target:#x} did not answer fills({lane:#x}, 0): \
+            "this pair sets size_charges, and {target:#x} did not answer fills(address,address): \
              a PropAMM from before size tables refuses FLAG_SIZE_TABLE, so every update would \
              revert. Upgrade the target, or remove size_charges; if the RPC endpoint failed \
              instead, run the check again"
@@ -800,7 +800,7 @@ use eyre::Result;
 
 const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
-const FILLS_SIG: &str = "fills(uint256,uint256)";
+const FILLS_SIG: &str = "fills(address,address)";
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
 
@@ -1036,16 +1036,15 @@ pub async fn build_report(
                 .await
                 .ok();
             if spec.size_table.is_some() {
-                let calldata = encode_calldata(
-                    FILLS_SIG,
-                    &[Value::Uint(spec.lane), Value::Uint(U256::zero())],
-                )?;
+                // Any vault and token answer: the probe asks only whether the getter exists.
+                let zero = Value::Address(Address::zero());
+                let calldata = encode_calldata(FILLS_SIG, &[zero.clone(), zero])?;
                 let fills = call_view(client, config.target, calldata, None, None)
                     .await
                     .ok();
                 let answered = fills_answered(fills.as_deref());
                 row.failures
-                    .extend(size_table_failure(config.target, spec.lane, answered));
+                    .extend(size_table_failure(config.target, answered));
             }
             match check_registered_pair(answer.as_deref()) {
                 RegisteredPair::Registered(vault) => {
@@ -1827,7 +1826,7 @@ mod tests {
 
     /// A pair with `size_charges` publishes `FLAG_SIZE_TABLE`, which a PropAMM from before
     /// size tables refuses: every update would revert. The target answers whether it reads
-    /// them through `fills(uint256,uint256)`, and one that does not fails the pair; a pair
+    /// them through `fills(address,address)`, and one that does not fails the pair; a pair
     /// without the table is not asked.
     #[tokio::test]
     async fn a_pair_with_size_charges_fails_on_a_target_without_fills() {
@@ -1882,7 +1881,7 @@ mod tests {
         );
         rpc.set_balance(Address::from_low_u64_be(0x99), U256::one());
 
-        rpc.set_revert("fills(uint256,uint256)", Vec::new());
+        rpc.set_revert("fills(address,address)", Vec::new());
         let report = build_report(&client, &with, lookup, &kinds, TargetKind::Contract)
             .await
             .unwrap();
@@ -1898,7 +1897,7 @@ mod tests {
 
         // A vault past the bits fills are counted in fails a pair with a table, on each
         // token it holds too much of, and only such a pair.
-        rpc.set_revert("fills(uint256,uint256)", Vec::new());
+        rpc.set_revert("fills(address,address)", Vec::new());
         rpc.set_balance(Address::from_low_u64_be(0x99), U256::one() << 104);
         let report = build_report(&client, &without, lookup, &kinds, TargetKind::Contract)
             .await
@@ -2059,6 +2058,12 @@ mod tests {
             crate::size_table::FILL_BITS
         );
         assert_eq!(declarations(source, "constant FILL_MASK"), [mask]);
+        // The getter the probe calls is the one the contract declares.
+        assert_eq!(FILLS_SIG, "fills(address,address)");
+        assert_eq!(
+            declarations(source, "public fills"),
+            ["mapping(address vault => mapping(address token => uint256)) public fills;"]
+        );
     }
 
     /// A config with one pair, the shape the preflight tests below build a report for.

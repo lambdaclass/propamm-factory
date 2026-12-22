@@ -63,7 +63,7 @@ contract PropAMMSizeTableUnitsTest is Quotes {
             parts += _swap(1);
         }
         assertEq(parts, 7);
-        assertEq(amm.fills(key, 0) & FILL_MASK, 12, "each fill counts for its worth rounded up");
+        assertEq(amm.fills(vault, B) & FILL_MASK, 12, "each fill counts for its worth rounded up");
     }
 
     /// Splitting a row in two at the same charge changes nothing a fill is priced at, so it must
@@ -269,7 +269,7 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         (uint256 fillable, uint256 out) = amm.quoteFillable(A, B, FILL_MASK);
         assertEq(fillable, FILL_MASK - 1000);
         assertEq(_swap(fillable), out);
-        assertEq(amm.fills(key, 0) & FILL_MASK, FILL_MASK);
+        assertEq(amm.fills(vault, B) & FILL_MASK, FILL_MASK);
     }
 
     /// The largest table prices exactly, row by row: a fill reaching into the 255th row pays
