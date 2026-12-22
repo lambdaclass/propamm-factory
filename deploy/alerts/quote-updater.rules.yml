@@ -237,10 +237,10 @@ groups:
       # price every day like a congested one. The test in landing.rs pins both numbers. The
       # trade, stated plainly: this prices every day as a normal one, so it understates a week
       # with congested days in it. One such day can spend a week of this budget, and the page
-      # does not see it coming; PusherSignerDry pages a key that cannot pay for an update at
-      # 0.5 gwei, but one stranded while the fee is above that stays unpaged until the fee
-      # falls (see there). A key that holds a couple of weeks rides one out. Move the fee if
-      # normal days settle elsewhere.
+      # does not see it coming; in builder mode PusherSignerDry pages a key that cannot pay
+      # for an update at 0.5 gwei, but leaves one stranded while the fee is well above that
+      # alone until the fee falls (see there). A key that holds a couple of weeks rides one
+      # out. Move the fee if normal days settle elsewhere.
       #
       # Which updates spent gas. Builder mode: `landings_total{result="landed"}` — an update a
       # builder did not put in a block costs nothing, so the ones that landed are the ones
@@ -312,28 +312,29 @@ groups:
       # 120000 × 2 × 0.5 gwei = 0.00012 ETH. In builder mode every key stranded at a base fee
       # of 0.5 gwei or lower is under it, which is where most strand (over the 60 days
       # sampled, the median was ~0.19 gwei and the p90 ~0.8); so is a key that can still land
-      # a few updates at 0.2 gwei, which is close enough to page on. The price is fixed, so a
-      # spike cannot page it. A key stranded while the fee is above 0.5 gwei holds more than
-      # this and stays unpaged until the fee falls; it then lands again, and pages here if it
-      # strands at a lower one. In node mode the tip raises the bid, so a key can strand above
-      # this level at any fee. landing.rs pins the 120000 to UPDATE_GAS_LIMIT and the 2 to
-      # next_block_max_fee. PusherSignerNearlyDry cannot say any of this: a key that lands
-      # nothing has no burn, and a day later its ratio is +Inf or NaN. A failed read writes
-      # NaN, never a low number, so one reading is enough, and `for: 5m` only rides out a
-      # scrape or two.
+      # about ten updates at 0.2 gwei (more at lower fees), which is close enough to page on.
+      # The price is fixed, so a spike cannot page it. A key stranded while the fee is well
+      # above 0.5 gwei holds more than this, and this check leaves it alone until the fee
+      # falls; it then lands again, and pages here if it strands at a lower one. In node mode
+      # the tip raises the bid, so a key can strand above this level at any fee. landing.rs
+      # pins the 120000 to UPDATE_GAS_LIMIT and the 2 to next_block_max_fee.
+      # PusherSignerNearlyDry cannot say any of this: a key that lands nothing has no burn,
+      # and a day later its ratio is +Inf or NaN. A failed read writes NaN, never a low
+      # number, so one reading is enough, and `for: 5m` only rides out a scrape or two.
       - alert: PusherSignerDry
         expr: quote_updater_signer_balance_wei < 120000 * 2 * 5e8
         for: 5m
         labels: { severity: page }
         annotations:
-          summary: "{{ $labels.pair }}: signer has a few updates left at most"
+          summary: "{{ $labels.pair }}: signer is down to its last updates"
           description: >-
             The key that signs this pair's updates holds less than one update's upfront cost
-            at a 0.5 gwei base fee (120000 gas at twice the fee): a few updates left at most,
-            none once the base fee reaches 0.5 gwei, and if its own updates drained it the
-            lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied
-            on to say this: a key that lands nothing has no burn to measure, so that page goes
-            quiet once the lane has been dead for a day.
+            at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land
+            an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten
+            left at most. If its own updates drained it, the lane has likely stopped already.
+            Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands
+            nothing has no burn to measure, so that page goes quiet once the lane has been
+            dead for a day.
 
       # The vault being drained while everything "works". Every other page here is about a
       # lane that is not quoting; this one, and PusherVaultLosingValue in the ticket group,
