@@ -155,8 +155,8 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
 
     /// @inheritdoc IFacilitator
     /// @dev The input is taken from the caller before the attestation is put up; the router
-    /// pulls it from here while it is up. The approval left to the router is cleared once it
-    /// returns.
+    /// pulls it from here while it is up. Once it returns, its approval is cleared and any
+    /// input it did not use goes back to the caller.
     function swapV1(
         address router,
         address tokenIn,
@@ -174,7 +174,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         (amountOut, executedVenue) =
             IPropAMMRouter(router).swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
         _attested = false;
-        IERC20(tokenIn).forceApprove(router, 0);
+        _refundUnused(tokenIn, router);
     }
 
     /// @inheritdoc IFacilitator
@@ -212,7 +212,7 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         (amountOut, executedVenue) = IPropAMMRouter(router)
             .swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
         _attested = false;
-        IERC20(tokenIn).forceApprove(router, 0);
+        _refundUnused(tokenIn, router);
     }
 
     /// @inheritdoc IFacilitator
@@ -243,6 +243,15 @@ contract Facilitator is IFacilitator, IERC165, Ownable2Step, ReentrancyGuardTran
         return keccak256(
             abi.encode(EIP712_DOMAIN_TYPEHASH, keccak256("Facilitator"), keccak256("1"), block.chainid, address(this))
         );
+    }
+
+    /// @notice Clears the router's approval and returns to the caller any input it did not use.
+    /// @dev Nothing is kept here between calls, and no two run at once, so what is left is the
+    /// caller's. Tokens sent here by mistake go to the next caller that sells them.
+    function _refundUnused(address tokenIn, address router) internal {
+        IERC20(tokenIn).forceApprove(router, 0);
+        uint256 left = IERC20(tokenIn).balanceOf(address(this));
+        if (left != 0) IERC20(tokenIn).safeTransfer(msg.sender, left);
     }
 
     /// @notice `_present` for a call that goes through the router: `a` has to name the recipient.

@@ -87,7 +87,7 @@ sequenceDiagram
 2. The Facilitator takes the input, approves the router for it and checks the attestation as for `swap`, except that it has to name the recipient: naming the caller is not enough.
 3. It calls the router's `swapV1`. The router quotes the PropAMMs and calls the best one, or falls back to Uniswap.
 4. Each PropAMM the router reaches asks the Facilitator, checks its leg and, since its caller is not the Facilitator, that the output goes to the attested account.
-5. When the router returns, the Facilitator clears the attestation and the router's approval.
+5. When the router returns, the Facilitator clears the attestation and the router's approval, and returns to the user any input the router did not use.
 
 `Facilitator.quoteV1(router, …)` does the same for the router's `quoteV1`, so venue selection sees the retail price.
 

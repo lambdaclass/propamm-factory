@@ -1525,22 +1525,27 @@ contract PropAMMRetailTest is Quotes {
         fac.attestation();
     }
 
-    /// A router that pulls less than it was approved for keeps no approval.
-    function test_aRouterThatPullsLessKeepsNoApproval() public {
+    /// A router that pulls less than it was approved for keeps no approval, and what it left
+    /// goes back to the caller, not to the recipient.
+    function test_aRouterThatPullsLessKeepsNoApprovalAndTheRestGoesBack() public {
         MockRouter router = new MockRouter(amm);
         router.setShortBy(1);
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
-        _swapV1(router, user, user, 1e18, a, _sign(a));
+        _swapV1(router, user, recipient, 1e18, a, _sign(a));
         assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+        assertEq(MockToken(WETH).balanceOf(user), 1);
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
 
         a = _attestation(user, 1);
         bytes memory signature = _sign(a);
         MockToken(WETH).mint(user, 1e18);
         vm.startPrank(user);
         MockToken(WETH).approve(address(fac), 1e18);
-        fac.swapViaVenueV1(address(router), address(amm), WETH, USDT, 1e18, 0, user, block.timestamp, a, signature);
+        fac.swapViaVenueV1(address(router), address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
         vm.stopPrank();
         assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+        assertEq(MockToken(WETH).balanceOf(user), 2);
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
     }
 
     /// The router called directly, with no attestation up, fills like anyone else.

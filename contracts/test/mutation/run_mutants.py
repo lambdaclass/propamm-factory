@@ -565,7 +565,7 @@ MUTANTS = [
         FACILITATOR,
         (
             f".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n"
-            f"{I8}IERC20(tokenIn).forceApprove(router, 0);\n",
+            f"{I8}_refundUnused(tokenIn, router);\n",
             f".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
         ),
     ),
@@ -574,9 +574,19 @@ MUTANTS = [
         FACILITATOR,
         (
             f".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n"
-            f"{I8}IERC20(tokenIn).forceApprove(router, 0);\n",
+            f"{I8}_refundUnused(tokenIn, router);\n",
             f".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
         ),
+    ),
+    (
+        "facilitator: the router's approval is not cleared",
+        FACILITATOR,
+        drop(f"{I8}IERC20(tokenIn).forceApprove(router, 0);\n"),
+    ),
+    (
+        "facilitator: keeps the input the router did not use",
+        FACILITATOR,
+        drop(f"{I8}if (left != 0) IERC20(tokenIn).safeTransfer(msg.sender, left);\n"),
     ),
     (
         "facilitator: quoteV1 can be entered during a swap",
