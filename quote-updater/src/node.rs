@@ -133,8 +133,8 @@ pub(crate) async fn push_update(
     }
 
     let quote_id = opts.quote_id.then(quote_id::mint);
-    let published = update::published(params.retail_delta, priced)?;
-    let calldata = update::update_calldata(&params, &stamp, published, quote_id)?;
+    let values = update::quote_values(params.retail_delta, priced)?;
+    let calldata = update::update_calldata(&params, &stamp, values, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -193,7 +193,7 @@ pub(crate) async fn push_update(
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
     if let Err(err) = confirm_and_verify(
-        client, live, opts, &params, tx_hash, &stamp, published, quote_id,
+        client, live, opts, &params, tx_hash, &stamp, values, quote_id,
     )
     .await
     {
@@ -258,7 +258,7 @@ async fn confirm_and_verify(
     params: &UpdateParams,
     tx_hash: H256,
     stamp: &UpdateStamp,
-    published: update::Published,
+    values: update::QuoteValues,
     quote_id: Option<u64>,
 ) -> Result<()> {
     let label = &live.pair.label;
@@ -301,7 +301,7 @@ async fn confirm_and_verify(
     let got = update::decode_quote(header, &ext);
     let want = Some(update::StoredQuote {
         block: stamp.block,
-        published,
+        values,
         table: params.size_table.as_deref().cloned(),
     });
     if got != want {
@@ -320,7 +320,7 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
-    let (delta, mid, retail_delta) = published;
+    let (delta, mid, retail_delta) = values;
     let retail = retail_delta.map_or(String::new(), |retail| format!(", retail delta {retail}"));
     let table = params.size_table.as_ref().map_or(String::new(), |table| {
         format!(" size charges {}", table.describe())

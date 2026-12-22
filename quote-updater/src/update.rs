@@ -216,9 +216,9 @@ pub struct EncodedQuote {
     pub ext: Vec<U256>,
 }
 
-/// What a pair's pricing publishes, at the price scale: `(delta, mid, retail delta)`. What is
+/// The values a quote carries, at the price scale: `(delta, mid, retail delta)`. What is
 /// signed for a block, and what the read-back compares, beside the pair's size table.
-pub type Published = (U256, U256, Option<U256>);
+pub type QuoteValues = (U256, U256, Option<U256>);
 
 /// The quote for `block` at `delta` and `mid`, with the pair's size table and retail delta when
 /// it has them. Refuses what `PropAMM._store` would revert on (a block past 48 bits, a `delta`
@@ -267,7 +267,7 @@ pub fn encode_quote(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredQuote {
     pub block: u64,
-    pub published: Published,
+    pub values: QuoteValues,
     pub table: Option<SizeTable>,
 }
 
@@ -314,7 +314,7 @@ pub fn decode_quote(header: U256, ext: &[U256]) -> Option<StoredQuote> {
     crate::size_table::check_spread(delta, table.as_ref(), crate::PRICE_DECIMALS).ok()?;
     Some(StoredQuote {
         block,
-        published: (delta, mid, retail_delta),
+        values: (delta, mid, retail_delta),
         table,
     })
 }
@@ -997,12 +997,12 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
     }
 }
 
-/// What a pair publishes for `priced`: with the retail delta its `retail_delta` gives (see
+/// The values of a pair's quote for `priced`: with the retail delta its `retail_delta` gives (see
 /// [`crate::retail::RetailDelta::effective`]) when it has one.
-pub(crate) fn published(
+pub(crate) fn quote_values(
     retail_delta: Option<crate::retail::RetailDelta>,
     priced: Priced,
-) -> Result<Published> {
+) -> Result<QuoteValues> {
     let retail = retail_delta.map(|r| r.effective(priced)).transpose()?;
     Ok((priced.delta, priced.mid, retail))
 }
@@ -1013,7 +1013,7 @@ pub(crate) fn published(
 pub fn update_calldata(
     params: &UpdateParams,
     stamp: &UpdateStamp,
-    (delta, mid, retail_delta): Published,
+    (delta, mid, retail_delta): QuoteValues,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
     let table = params.size_table.as_deref();
@@ -1047,7 +1047,7 @@ pub async fn sign_update_tx(
     params: &UpdateParams,
     stamp: UpdateStamp,
     nonce: u64,
-    published: Published,
+    values: QuoteValues,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
     let tx = build_generic_tx(
@@ -1055,7 +1055,7 @@ pub async fn sign_update_tx(
         TxType::EIP1559,
         params.target,
         signer.address(),
-        update_calldata(params, &stamp, published, quote_id)?.into(),
+        update_calldata(params, &stamp, values, quote_id)?.into(),
         update_overrides(
             params,
             nonce,
@@ -1119,7 +1119,7 @@ pub(crate) fn stamped(raw_tx: &[u8]) -> Stamped {
         .collect();
     let StoredQuote {
         block,
-        published: (delta, mid, retail_delta),
+        values: (delta, mid, retail_delta),
         table,
     } = decode_quote(*header, &ext).expect("a quote this updater signs");
     Stamped {
@@ -1555,7 +1555,7 @@ mod tests {
         let stored = |block, delta, mid, retail| {
             Some(StoredQuote {
                 block,
-                published: (delta, mid, retail),
+                values: (delta, mid, retail),
                 table: None,
             })
         };
@@ -1747,7 +1747,7 @@ mod tests {
                     decode_quote(quote.header, &quote.ext),
                     Some(StoredQuote {
                         block: 9,
-                        published: (delta, mid, retail),
+                        values: (delta, mid, retail),
                         table: Some(t.clone()),
                     })
                 );
@@ -1845,7 +1845,7 @@ mod tests {
     /// Unpriceable input fails the calldata rather than encoding a quote PropAMM reverts on.
     #[test]
     fn update_calldata_fails_closed() {
-        let fails = |published: Published| update_calldata(&params(), &stamp(), published, None);
+        let fails = |values: QuoteValues| update_calldata(&params(), &stamp(), values, None);
         assert!(fails((U256::exp10(18), U256::one(), None)).is_err());
         assert!(fails((U256::zero(), U256::zero(), None)).is_err());
         assert!(fails((U256::one(), U256::one(), Some(U256::from(2u64)))).is_err());
