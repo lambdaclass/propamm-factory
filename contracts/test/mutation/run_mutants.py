@@ -902,11 +902,17 @@ def copy_of_the_contracts(into):
 def mutate(edit, file, source):
     """`source` with a mutant's edits applied in turn, each to text found once in what the edits
     before it left, and `None`; or `None` and why it cannot be."""
-    edits = [edit] if edit and isinstance(edit[0], str) else list(edit)
-    if not edits:
+    pair = lambda e: isinstance(e, tuple) and len(e) == 2 and all(isinstance(t, str) for t in e)
+    edits = [edit] if pair(edit) else edit
+    if not isinstance(edits, (list, tuple)) or not edits:
         return None, "it makes no edit"
     mutated = source
-    for old, new in edits:
+    for e in edits:
+        if not pair(e):
+            return None, f"its edit {e!r} is not an (old, new) pair of texts"
+        old, new = e
+        if old == new:
+            return None, f"its edit of {old!r} changes nothing"
         if mutated.count(old) != 1:
             return None, f"its text occurs {mutated.count(old)} times in {file}, not once"
         mutated = mutated.replace(old, new)

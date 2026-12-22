@@ -91,16 +91,32 @@ class Catalogue(unittest.TestCase):
         mutate = lambda edit, source="a b c": run_mutants.mutate(edit, "f.sol", source)
         self.assertEqual(mutate(("b", "x")), ("a x c", None))
         self.assertEqual(mutate([("b", "x"), ("x", "y")]), ("a y c", None))
-        # Each edit reads what the ones before it left, not the source.
-        self.assertIsNotNone(mutate([("b", "x"), ("b", "y")])[1])
-        self.assertIsNotNone(mutate(("z", "x"))[1])
-        self.assertIsNotNone(mutate(("a", "x"), "a a")[1])
-        self.assertIsNotNone(mutate([])[1])
-        self.assertIsNotNone(mutate(())[1])
-        self.assertIsNotNone(mutate(("b", "b"))[1])
-        self.assertIsNotNone(mutate([("b", "x"), ("x", "b")])[1])
-        # And the runner refuses it before building anything.
-        self.assertEqual(run_mutants.run_mutant(("m", "f.sol", ("z", "x")), None, {"f.sol": "a"}, {})[1], "error")
+        refusals = {
+            # Each edit reads what the ones before it left, not the source.
+            "an edit of text an earlier one replaced": [("b", "x"), ("b", "y")],
+            "text not found": ("z", "x"),
+            "text found twice": ("a", "x"),
+            "no edit": [],
+            "an empty tuple": (),
+            "an edit to the same text": ("b", "b"),
+            "a no-op edit beside a real one": [("a", "a"), ("b", "x")],
+            "edits that cancel out": [("b", "x"), ("x", "b")],
+            "a bare string": "bx",
+            "a tuple of three": ("b", "x", "y"),
+            "an edit that is not a pair": [("b", "x"), "cy"],
+        }
+        for case, edit in refusals.items():
+            with self.subTest(case):
+                source = "a a" if case == "text found twice" else "a b c"
+                mutated, refused = mutate(edit, source)
+                self.assertIsNone(mutated)
+                self.assertIsInstance(refused, str)
+                self.assertTrue(refused)
+                # And the runner refuses it before building anything: its workdir is None.
+                self.assertEqual(
+                    run_mutants.run_mutant(("m", "f.sol", edit), None, {"f.sol": source}, {})[1:],
+                    ("error", refused),
+                )
 
 
 if __name__ == "__main__":
