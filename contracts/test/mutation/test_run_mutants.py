@@ -79,6 +79,46 @@ class Verdicts(unittest.TestCase):
         self.assertIsNotNone(run_mutants.baseline_error(1, statuses({"a": result("Success")})))
 
 
+class Catalogue(unittest.TestCase):
+    def test_every_mutant_finds_its_text_once_in_the_contracts(self):
+        self.assertTrue(run_mutants.MUTANTS)
+        for name, file, edit in run_mutants.MUTANTS:
+            with self.subTest(name):
+                _, refused = run_mutants.mutate(edit, file, (run_mutants.CONTRACTS / file).read_text())
+                self.assertIsNone(refused)
+
+    def test_a_mutant_is_refused_unless_each_edit_finds_its_text_once(self):
+        mutate = lambda edit, source="a b c": run_mutants.mutate(edit, "f.sol", source)
+        self.assertEqual(mutate(("b", "x")), ("a x c", None))
+        self.assertEqual(mutate([("b", "x"), ("x", "y")]), ("a y c", None))
+        refusals = {
+            # Each edit reads what the ones before it left, not the source.
+            "an edit of text an earlier one replaced": [("b", "x"), ("b", "y")],
+            "text not found": ("z", "x"),
+            "text found twice": ("a", "x"),
+            "no edit": [],
+            "an empty tuple": (),
+            "an edit to the same text": ("b", "b"),
+            "a no-op edit beside a real one": [("a", "a"), ("b", "x")],
+            "edits that cancel out": [("b", "x"), ("x", "b")],
+            "a bare string": "bx",
+            "a tuple of three": ("b", "x", "y"),
+            "an edit that is not a pair": [("b", "x"), "cy"],
+        }
+        for case, edit in refusals.items():
+            with self.subTest(case):
+                source = "a a" if case == "text found twice" else "a b c"
+                mutated, refused = mutate(edit, source)
+                self.assertIsNone(mutated)
+                self.assertIsInstance(refused, str)
+                self.assertTrue(refused)
+                # And the runner refuses it before building anything: its workdir is None.
+                self.assertEqual(
+                    run_mutants.run_mutant(("m", "f.sol", edit), None, {"f.sol": source}, {})[1:],
+                    ("error", refused),
+                )
+
+
 if __name__ == "__main__":
     outcome = unittest.main(exit=False).result
     sys.exit(0 if outcome.wasSuccessful() and not outcome.skipped and outcome.testsRun else 1)

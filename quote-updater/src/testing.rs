@@ -70,6 +70,7 @@ pub fn pair_for(
         min_mid: None,
         max_mid: None,
         max_source_divergence: None,
+        size_table: None,
     }
 }
 
@@ -91,6 +92,7 @@ pub fn pair_with(inverted: bool, price_decimals: u32) -> PairShape {
         min_mid: None,
         max_mid: None,
         max_source_divergence: None,
+        size_table: None,
     }
 }
 

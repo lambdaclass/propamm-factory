@@ -1776,6 +1776,7 @@ mod tests {
                     feeds: None,
                     band: config::MidBand::default(),
                     retail_delta: None,
+                    size_table: None,
                     breaker: None,
                     guards: Vec::new(),
                     key_env: "UPDATER_KEY_TEST".to_owned(),
