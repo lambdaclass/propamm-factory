@@ -223,26 +223,30 @@ groups:
       # is for is a lane that lands more than the key can carry, and that is a count of
       # updates, not a price.
       #
-      # So the burn is rebuilt from the updates that spent gas, priced at a fixed reference
-      # rather than at the chain's fee:
+      # So the burn is rebuilt from the updates that spent gas, each priced at what an update
+      # costs on a normal day rather than at the chain's fee:
       #
-      #   updates/s over the last 2h  ×  120000 gas  ×  1 gwei
+      #   updates/s over the last 24h  ×  45000 gas  ×  0.2 gwei
       #
-      # and the page asks whether the balance covers seven days of that. 120000 is
-      # UPDATE_GAS_LIMIT, the gas every update is sent with; it is a ceiling, and a real
-      # update uses well under it, so this overstates the burn — the safe direction for a
-      # page. 1 gwei is a regular mainnet base fee, standing in for today's. Both are pinned
-      # by the test in landing.rs, the gas against UPDATE_GAS_LIMIT. The trade, stated plainly:
-      # a fee that stays high for days is a real cost this rule does not see, and a key
-      # paying several times the reference for a week drains sooner than this says. The
-      # runway gauge, priced at the live fee, is where that shows, and PusherSignerDry is
-      # the backstop. Raise the reference if ordinary fees settle higher.
+      # and the page asks whether the balance covers seven days of that. 45000 is the gas an
+      # update transaction uses, with a little margin: ~42000 measured on mainnet in December
+      # 2026 through the priority update registry, and under 45000 for the in-contract
+      # update, which PropAMMGas.t.sol asserts with the base cost and calldata added. 0.2 gwei
+      # is the median mainnet base fee over the 60 days before that. A median is a normal
+      # day's price, and spike days do not move it; a mean or a p90 would price every day
+      # like a congested one. The test in landing.rs pins both numbers. The trade, stated
+      # plainly: this prices every day as a normal one. A day of congestion can spend a week
+      # of this budget, and the page does not see it coming; PusherSignerDry is the
+      # backstop. A key that holds a couple of weeks rides one out. Move the fee if normal
+      # days settle elsewhere.
       #
       # Which updates spent gas. Builder mode: `landings_total{result="landed"}` — an update
       # a builder did not put in a block costs nothing, so the ones that landed are the ones
       # that paid. Node mode sends straight to the RPC, so every push that was mined paid,
-      # whatever it did after: `landed`, `reverted` and `mismatch`. `failed` is a push that
-      # never got a receipt, and is left out; so is a builder-mode `unknown`, a read-back
+      # whatever it did after: `landed`, `reverted` and `mismatch`. `failed` is left out: it
+      # is mostly a push that never got a receipt, but it also takes a mined push whose
+      # read-back failed, which paid — an undercount in node mode only. So is a builder-mode
+      # `unknown`, a read-back
       # that failed on an update that may have landed and paid — an undercount only while
       # the RPC is sick, which PusherLandingUnverified is already paging on. Node mode also
       # pays a priority fee on top of the base fee; the reference stands for the whole price
@@ -262,10 +266,12 @@ groups:
       # the silence ends with the outage: it is the current balance that is read, not a
       # window of them. PusherSignerRunwayUnknown covers the gap while it lasts.
       #
-      # The cost the window carries instead: `rate` divides by the full 2h, so a pair whose
-      # counters are new to Prometheus (first deploy, a pair added by a reload) reads low
-      # until it has 2h of history. It under-warns for that stretch, never over-warns. A
-      # restart is not that case: the series is the same one, and `rate` reads the reset.
+      # 24h, so busy hours average out: a lane's busiest 2h can run at over twice its daily
+      # average, and a 2h window flapped on them. The cost: `rate` divides by the full 24h,
+      # so a pair whose counters are new to Prometheus (first deploy, a pair added by a
+      # reload) reads low for its first day. It under-warns for that stretch, never
+      # over-warns. A restart is not that case: the series is the same one, and `rate` reads
+      # the reset.
       #
       # `for: 30m` spans three balance reads (RUNWAY_CHECK_BLOCKS, ~10 minutes apart); the
       # question is a week out, so half an hour of confirmation costs nothing.
@@ -278,10 +284,10 @@ groups:
           quote_updater_signer_balance_wei
             / (
                 (
-                    sum without (result) (rate(quote_updater_landings_total{result="landed"}[2h]))
-                  + sum without (result) (rate(quote_updater_node_pushes_total{result=~"landed|reverted|mismatch"}[2h]))
+                    sum without (result) (rate(quote_updater_landings_total{result="landed"}[24h]))
+                  + sum without (result) (rate(quote_updater_node_pushes_total{result=~"landed|reverted|mismatch"}[24h]))
                 )
-                * 120000 * 1e9
+                * 45000 * 2e8
               )
             < 7 * 24 * 3600
         for: 30m
@@ -289,17 +295,16 @@ groups:
         annotations:
           summary: "{{ $labels.pair }}: signer is under a week from dry at the current update rate"
           description: >-
-            At the rate this lane has landed updates over the last 2 hours, each priced at a
-            fixed 1 gwei rather than today's base fee, this key's balance lasts under seven
-            days. A gas spike alone does not raise this; more updates do. A key that runs dry
+            At the rate this lane has landed updates over the last 24 hours, each priced at
+            45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's
+            balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry
             stops one lane while the process still looks healthy. Top the key up — the page
             clears at the next balance read. quote_updater_signer_runway_updates has how many
             updates are left at today's base fee.
 
       # The level check, for a key already at zero. PusherSignerNearlyDry divides the balance
-      # by the burn, and a key with nothing in it lands nothing, so within 2h of the key
-      # dying the burn is zero too and the ratio is 0/0 — NaN, silent — at the exact moment
-      # the lane is dead. A zero here is a real reading (a failed eth_getBalance writes NaN,
+      # by the burn, and a key with nothing in it lands nothing, so a day after the key dies
+      # the burn is zero too and the ratio is 0/0 — NaN, silent — while the lane is dead. A zero here is a real reading (a failed eth_getBalance writes NaN,
       # never 0), so one is enough, and `for: 5m` only rides out a scrape or two.
       - alert: PusherSignerDry
         expr: quote_updater_signer_balance_wei <= 0
@@ -311,7 +316,7 @@ groups:
             The key that signs this pair's updates has a zero balance, so nothing it signs can
             land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be
             relied on to say this: a key that lands nothing has no burn to measure, so that
-            page goes quiet once the lane has been dead for two hours.
+            page goes quiet once the lane has been dead for a day.
 
       # The vault being drained while everything "works". Every other page here is about a
       # lane that is not quoting; this one, and PusherVaultLosingValue in the ticket group,

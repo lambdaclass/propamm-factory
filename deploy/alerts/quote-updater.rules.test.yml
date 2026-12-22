@@ -14,71 +14,87 @@
 #
 # The signer fixtures run at `interval: 1m`, standing for scrapes: the counters move every
 # block and the balance gauge holds its value between rewrites, so every scrape sees one.
-# One landing a minute at the rule's 120000 gas × 1 gwei is 2e12 wei/s, so a week of it is
-# ~1.21 ETH: 1 ETH pages, 10 ETH does not. `rate` divides by its full 2h window and these
-# series start at t=0, so a lane's rate reads low until 120m: a 1-a-minute lane crosses the
-# 1 ETH line at ~100m, and the `for: 30m` puts the page at ~130m. Each test's timings are
-# worked out from that ramp in its own comment.
+# One landing a minute at the rule's 45000 gas × 0.2 gwei is 1.5e11 wei/s, so a week of it
+# is ~0.091 ETH. `rate` divides by its full 24h window and these series start at t=0, so a
+# lane's rate reads low for its first day: every lane runs a day first, and a key meant to
+# page is drained to its test balance at 1440m, pending from there and firing at 1470m.
+# Each test's timings are worked out from that in its own comment.
 rule_files:
   - quote-updater.rules.yml
 
 evaluation_interval: 1m
 
 tests:
-  # The ask itself, beside the rule's two halves. DRAINING and COMFORTABLE land at the same
-  # rate and differ only in the tank. SPIKE lands at that same rate too, but each update
-  # costs 1e16 wei — 83 gwei on 120000 gas, a congested hour — so its balance falls 83×
-  # faster than the reference says it should. The `promql_expr_test` proves this is a
-  # fixture the old `predict_linear` rule paged on; the alert test proves this one does not.
-  # NODE is node mode, where a reverted push paid for its gas and counts; FAILED_SENDS
-  # never got a receipt, and a hundred of those a minute count for nothing.
+  # The ask itself, beside the rule's two halves. DRAINING is drained to 6.5 days at 24h
+  # and pages; ALMOST, at 7.5 days, does not. COMFORTABLE and SPIKE land at the same rate
+  # out of a larger key, but each of SPIKE's updates costs 1e14 wei — 2.2 gwei on 45000 gas,
+  # a congested day — so its balance falls eleven times faster than the rule prices it. The
+  # `promql_expr_test` proves the old `predict_linear` rule paged on it; the alert test proves
+  # this one does not. NODE is node mode, where a reverted push paid for its gas and counts;
+  # FAILED_SENDS are pushes counted `failed`, and a hundred of those a minute count for
+  # nothing. BUSY_HOURS lands half an update a minute for 22h and then six a minute: the
+  # last 2h alone would put its key under 2 days, the day's average leaves it at ~8.7.
   - interval: 1m
-    name: the update rate decides the page, and a gas-price spike does not
+    name: the update rate decides the page, and a gas-price spike or a busy couple of hours does not
     input_series:
       - series: 'quote_updater_landings_total{pair="DRAINING",result="landed"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="DRAINING",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="DRAINING"}'
-        values: "1e18-1.2e14x300"
+        values: "1e19x1439 8.4e16x299"
+      - series: 'quote_updater_landings_total{pair="ALMOST",result="landed"}'
+        values: "0+1x1739"
+      - series: 'quote_updater_node_pushes_total{pair="ALMOST",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_signer_balance_wei{pair="ALMOST"}'
+        values: "1e19x1439 9.72e16x299"
       - series: 'quote_updater_landings_total{pair="COMFORTABLE",result="landed"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="COMFORTABLE",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="COMFORTABLE"}'
-        values: "1e19-1.2e14x300"
+        values: "5e17x1739"
       - series: 'quote_updater_landings_total{pair="SPIKE",result="landed"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="SPIKE",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="SPIKE"}'
-        values: "1e19-1e16x300"
+        values: "5e17-1e14x1739"
       - series: 'quote_updater_landings_total{pair="NODE",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{pair="NODE",result="landed"}'
+        values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="NODE",result="reverted"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_signer_balance_wei{pair="NODE"}'
-        values: "1e18-1.2e14x300"
+        values: "1e19x1439 8.4e16x299"
       - series: 'quote_updater_landings_total{pair="FAILED_SENDS",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="FAILED_SENDS",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="FAILED_SENDS",result="failed"}'
-        values: "0+100x300"
+        values: "0+100x1739"
       - series: 'quote_updater_signer_balance_wei{pair="FAILED_SENDS"}'
-        values: "1e19x300"
+        values: "5e17x1739"
+      - series: 'quote_updater_landings_total{pair="BUSY_HOURS",result="landed"}'
+        values: "0+0.5x1319 660+6x419"
+      - series: 'quote_updater_node_pushes_total{pair="BUSY_HOURS",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_signer_balance_wei{pair="BUSY_HOURS"}'
+        values: "1.25e17x1739"
     promql_expr_test:
       - expr: count(predict_linear(quote_updater_signer_balance_wei{pair="SPIKE"}[2h], 7 * 24 * 3600) < 0)
-        eval_time: 150m
+        eval_time: 1480m
         exp_samples:
           - labels: "{}"
             value: 1
     alert_rule_test:
-      # Over the line since ~100m; inside `for: 30m`, so pending, not firing.
-      - eval_time: 120m
+      # Over the line since the drain at 1440m; inside `for: 30m`, so pending, not firing.
+      - eval_time: 1460m
         alertname: PusherSignerNearlyDry
         exp_alerts: []
-      - eval_time: 150m
+      - eval_time: 1480m
         alertname: PusherSignerNearlyDry
         exp_alerts:
           - exp_labels:
@@ -86,40 +102,39 @@ tests:
               pair: DRAINING
             exp_annotations:
               summary: "DRAINING: signer is under a week from dry at the current update rate"
-              description: "At the rate this lane has landed updates over the last 2 hours, each priced at a fixed 1 gwei rather than today's base fee, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
           - exp_labels:
               severity: page
               pair: NODE
             exp_annotations:
               summary: "NODE: signer is under a week from dry at the current update rate"
-              description: "At the rate this lane has landed updates over the last 2 hours, each priced at a fixed 1 gwei rather than today's base fee, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
 
   # `runway_check` writes NaN to the balance whenever eth_getBalance fails, and
   # `adopt_metrics` seeds it NaN when the service takes a pair on. NaN over any burn is NaN,
   # which is never below a week, so neither can page however fast the lane lands — ten a
-  # minute here, which would put a readable 1 ETH over the line by ~10m. And the silence
-  # ends with the outage: RECOVERED's first good read is at 20m and it pages 30m later, where
-  # the old `predict_linear` waited for the last NaN to leave its 2h window.
+  # minute here, where a readable 5e16 is under a day. The reads fail from 1440m. The
+  # silence ends with the outage: RECOVERED reads again from 1460m and pages 30m later.
   - interval: 1m
     name: a balance nothing could read never pages, and pages again once it can be read
     input_series:
       - series: 'quote_updater_landings_total{pair="UNREADABLE",result="landed"}'
-        values: "0+10x60"
+        values: "0+10x1739"
       - series: 'quote_updater_node_pushes_total{pair="UNREADABLE",result="landed"}'
-        values: "0x60"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="UNREADABLE"}'
-        values: "NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN"
+        values: "1e19x1439 NaN+0x299"
       - series: 'quote_updater_landings_total{pair="RECOVERED",result="landed"}'
-        values: "0+10x60"
+        values: "0+10x1739"
       - series: 'quote_updater_node_pushes_total{pair="RECOVERED",result="landed"}'
-        values: "0x60"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="RECOVERED"}'
-        values: "NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN 1e18x40"
+        values: "1e19x1439 NaN+0x19 5e16x279"
     alert_rule_test:
-      - eval_time: 45m
+      - eval_time: 1485m
         alertname: PusherSignerNearlyDry
         exp_alerts: []
-      - eval_time: 55m
+      - eval_time: 1495m
         alertname: PusherSignerNearlyDry
         exp_alerts:
           - exp_labels:
@@ -127,29 +142,28 @@ tests:
               pair: RECOVERED
             exp_annotations:
               summary: "RECOVERED: signer is under a week from dry at the current update rate"
-              description: "At the rate this lane has landed updates over the last 2 hours, each priced at a fixed 1 gwei rather than today's base fee, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
-
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
 
   # A lane that lands nothing spends nothing, so its balance over a zero burn is +Inf and
-  # never pages, however little is in it. TOPPED_UP is paging by 140m and is topped up at
-  # 150m; the page clears on that read, not when a slope flattens.
+  # never pages, however little is in it. TOPPED_UP is drained at 1440m, paging by 1480m and
+  # topped up at 1490m; the page clears on that read, not when a window forgets it.
   - interval: 1m
     name: an idle lane does not page, and a top-up clears the page at the next balance read
     input_series:
       - series: 'quote_updater_landings_total{pair="IDLE",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="IDLE",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="IDLE"}'
-        values: "1e15x300"
+        values: "1e15x1739"
       - series: 'quote_updater_landings_total{pair="TOPPED_UP",result="landed"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="TOPPED_UP",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="TOPPED_UP"}'
-        values: "1e18x149 1e20x150"
+        values: "1e19x1439 5e16x49 1e19x249"
     alert_rule_test:
-      - eval_time: 140m
+      - eval_time: 1480m
         alertname: PusherSignerNearlyDry
         exp_alerts:
           - exp_labels:
@@ -157,31 +171,32 @@ tests:
               pair: TOPPED_UP
             exp_annotations:
               summary: "TOPPED_UP: signer is under a week from dry at the current update rate"
-              description: "At the rate this lane has landed updates over the last 2 hours, each priced at a fixed 1 gwei rather than today's base fee, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
-      - eval_time: 155m
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+      - eval_time: 1495m
         alertname: PusherSignerNearlyDry
         exp_alerts: []
 
-  # The case the burn cannot see: a key already at zero lands nothing, so its burn is zero
-  # and 0/0 is NaN — PusherSignerNearlyDry is silent on it, and PusherSignerDry is what
-  # pages. The draining key next to it is still above zero and pages only under the burn.
+  # The case the burn cannot see: a key that has been at zero for a day has landed nothing
+  # for a day, so its burn is zero and 0/0 is NaN — PusherSignerNearlyDry is silent on it,
+  # and PusherSignerDry is what pages. The draining key next to it is still above zero and
+  # pages only under the burn.
   - interval: 1m
     name: a key already at zero pages under the level check, not the burn
     input_series:
       - series: 'quote_updater_landings_total{pair="EMPTY",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_node_pushes_total{pair="EMPTY",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="EMPTY"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_landings_total{pair="DRAINING",result="landed"}'
-        values: "0+1x300"
+        values: "0+1x1739"
       - series: 'quote_updater_node_pushes_total{pair="DRAINING",result="landed"}'
-        values: "0x300"
+        values: "0x1739"
       - series: 'quote_updater_signer_balance_wei{pair="DRAINING"}'
-        values: "1e18-1.2e14x300"
+        values: "1e19x1439 8.4e16x299"
     alert_rule_test:
-      - eval_time: 150m
+      - eval_time: 1480m
         alertname: PusherSignerNearlyDry
         exp_alerts:
           - exp_labels:
@@ -189,8 +204,8 @@ tests:
               pair: DRAINING
             exp_annotations:
               summary: "DRAINING: signer is under a week from dry at the current update rate"
-              description: "At the rate this lane has landed updates over the last 2 hours, each priced at a fixed 1 gwei rather than today's base fee, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
-      - eval_time: 150m
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+      - eval_time: 1480m
         alertname: PusherSignerDry
         exp_alerts:
           - exp_labels:
@@ -198,7 +213,95 @@ tests:
               pair: EMPTY
             exp_annotations:
               summary: "EMPTY: signer has no ETH left"
-              description: "The key that signs this pair's updates has a zero balance, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for two hours."
+              description: "The key that signs this pair's updates has a zero balance, so nothing it signs can land and the lane is dead until someone tops it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+
+  # What the burn counts, on series shaped like a scrape: every one carries `job` and
+  # `instance`, so a `sum by (pair)` that drops them leaves the division matching nothing, and
+  # every `result` the library binds is present. MISSES lands one update a minute into a
+  # 0.5 ETH key and records ten a minute of every outcome that did not pay; counting any of
+  # them would page it. SCRAPED pays for one update a minute out of 0.05 ETH. MIXED_NODE pays
+  # for two a minute out of 0.13 ETH, one landed and one mismatched, so it pages only if both
+  # are counted.
+  - interval: 1m
+    name: only updates that paid count toward the burn, on series labelled like a scrape
+    input_series:
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="landed"}'
+        values: "0+1x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="missed"}'
+        values: "0+10x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="unknown"}'
+        values: "0+10x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="not_quoted"}'
+        values: "0+10x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="failed"}'
+        values: "0+10x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="reverted"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MISSES",result="mismatch"}'
+        values: "0x1739"
+      - series: 'quote_updater_signer_balance_wei{job="quote-updater",instance="updater:9100",pair="MISSES"}'
+        values: "5e17x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="landed"}'
+        values: "0+1x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="missed"}'
+        values: "0x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="unknown"}'
+        values: "0x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="not_quoted"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="failed"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="reverted"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="SCRAPED",result="mismatch"}'
+        values: "0x1739"
+      - series: 'quote_updater_signer_balance_wei{job="quote-updater",instance="updater:9100",pair="SCRAPED"}'
+        values: "1e19x1439 5e16x299"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="landed"}'
+        values: "0x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="missed"}'
+        values: "0x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="unknown"}'
+        values: "0x1739"
+      - series: 'quote_updater_landings_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="not_quoted"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="landed"}'
+        values: "0+1x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="failed"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="reverted"}'
+        values: "0x1739"
+      - series: 'quote_updater_node_pushes_total{job="quote-updater",instance="updater:9100",pair="MIXED_NODE",result="mismatch"}'
+        values: "0+1x1739"
+      - series: 'quote_updater_signer_balance_wei{job="quote-updater",instance="updater:9100",pair="MIXED_NODE"}'
+        values: "1e19x1439 1.3e17x299"
+    alert_rule_test:
+      - eval_time: 1460m
+        alertname: PusherSignerNearlyDry
+        exp_alerts: []
+      - eval_time: 1480m
+        alertname: PusherSignerNearlyDry
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: quote-updater
+              instance: "updater:9100"
+              pair: SCRAPED
+            exp_annotations:
+              summary: "SCRAPED: signer is under a week from dry at the current update rate"
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
+          - exp_labels:
+              severity: page
+              job: quote-updater
+              instance: "updater:9100"
+              pair: MIXED_NODE
+            exp_annotations:
+              summary: "MIXED_NODE: signer is under a week from dry at the current update rate"
+              description: "At the rate this lane has landed updates over the last 24 hours, each priced at 45000 gas and 0.2 gwei (a normal day's base fee) rather than today's, this key's balance lasts under seven days. A gas spike alone does not raise this; more updates do. A key that runs dry stops one lane while the process still looks healthy. Top the key up — the page clears at the next balance read. quote_updater_signer_runway_updates has how many updates are left at today's base fee."
 
   # A stock pair's trading calendar (`us_market_hours`) running out. Past its last listed day
   # the guard withdraws every quote, so a month's notice is the point; a pair with a year

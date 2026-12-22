@@ -22,6 +22,13 @@ use crate::{
 
 const LATEST_QUOTE_SIG: &str = "latestQuote(uint256)";
 
+/// What PusherSignerNearlyDry prices one landed update at: a normal update's gas, and a
+/// normal day's base fee. The rule repeats both; the alert-rule test pins them together.
+#[cfg(test)]
+pub(crate) const ALERT_UPDATE_GAS: u64 = 45_000;
+#[cfg(test)]
+pub(crate) const ALERT_BASE_FEE_WEI: u64 = 200_000_000;
+
 /// `latestQuote(lane)` calldata: the pair's last stored header and `ext`, whatever block they
 /// are for. It never reverts on a stale or unwritten quote (an unwritten one is a zero
 /// header), so a failed call is the RPC's, not a miss.
@@ -740,15 +747,39 @@ mod tests {
         assert_eq!(BLOCK_TIME_SECS, 12);
 
         // PusherSignerNearlyDry prices the lane's updates rather than its wei drain, so a
-        // base-fee spike cannot page it: updates/s × UPDATE_GAS_LIMIT × a fixed reference fee,
-        // against the balance. Both factors are literals in the rule, so both are pinned.
-        // The reference is the one number here an operator may want to move — raise it if
-        // ordinary mainnet fees settle higher, since a reference below what the key really
-        // pays is a page that arrives with less than a week left — and it lives here, beside
-        // the rule it mirrors, the way RUNWAY_WINDOW_SECS did, because nothing else reads it.
-        const REFERENCE_BASE_FEE_WEI: u64 = 1_000_000_000;
-        assert_eq!(UPDATE_GAS_LIMIT, 120_000);
-        assert_eq!(REFERENCE_BASE_FEE_WEI, 1_000_000_000);
+        // base-fee spike cannot page it: updates/s × a normal update's gas × a normal day's
+        // base fee, against the balance. Both factors are literals in the rule, so both are
+        // pinned, and they live here, beside the rule they mirror, because nothing else reads
+        // them. The gas is also PropAMMGas.t.sol's budget for a whole update transaction,
+        // which that test holds the measured update under: an update that outgrows it is
+        // spending more than the page counts. The fee is the number an operator may want to
+        // move, if normal mainnet days settle elsewhere; written as one significant digit so
+        // the rule can say it as `Ne8`.
+        assert_eq!(ALERT_UPDATE_GAS, 45_000);
+        assert_eq!(ALERT_BASE_FEE_WEI, 200_000_000);
+        const {
+            assert!(
+                ALERT_UPDATE_GAS < UPDATE_GAS_LIMIT,
+                "an update priced above the gas it is sent with"
+            )
+        };
+        let gas_test = include_str!("../../contracts/test/PropAMMGas.t.sol");
+        let budget = format!(
+            "uint256 constant UPDATE_TX_GAS_BUDGET = {}_{:03};",
+            ALERT_UPDATE_GAS / 1000,
+            ALERT_UPDATE_GAS % 1000
+        );
+        assert!(
+            gas_test.contains(&budget),
+            "the gas test's update budget drifted from the alert's; expected `{budget}`"
+        );
+        let exp = ALERT_BASE_FEE_WEI.ilog10();
+        let fee_digit = ALERT_BASE_FEE_WEI / 10u64.pow(exp);
+        assert_eq!(
+            fee_digit * 10u64.pow(exp),
+            ALERT_BASE_FEE_WEI,
+            "the reference fee must be one significant digit"
+        );
         // The label values are built from the enums that write them, not typed: a fixture
         // in the promtool tests invents its own labels, so a renamed `result` would pass
         // every one of those and leave the page dead in production. Through `for:` so the
@@ -763,23 +794,23 @@ mod tests {
           quote_updater_signer_balance_wei
             / (
                 (
-                    sum without (result) (rate(quote_updater_landings_total{{result=\"{landed}\"}}[2h]))
-                  + sum without (result) (rate(quote_updater_node_pushes_total{{result=~\"{spent}\"}}[2h]))
+                    sum without (result) (rate(quote_updater_landings_total{{result=\"{landed}\"}}[24h]))
+                  + sum without (result) (rate(quote_updater_node_pushes_total{{result=~\"{spent}\"}}[24h]))
                 )
-                * {UPDATE_GAS_LIMIT} * 1e{exp}
+                * {ALERT_UPDATE_GAS} * {fee_digit}e{exp}
               )
             < 7 * 24 * 3600
         for: 30m
-",
-            exp = REFERENCE_BASE_FEE_WEI.ilog10(),
+"
         );
         assert!(
             rules.contains(&expr),
             "PusherSignerNearlyDry's counters, gas, reference fee, window, horizon or `for` \
              drifted; expected:\n{expr}"
         );
-        // `failed` is the one push outcome left out: it never got a receipt, so nothing says
-        // it paid. If a variant is added, decide which side it is on here.
+        // `failed` is the one push outcome left out: mostly a push that never got a receipt,
+        // though it also takes a mined push whose read-back failed. If a variant is added,
+        // decide which side it is on here.
         assert_eq!(
             NodePush::ALL.len(),
             4,

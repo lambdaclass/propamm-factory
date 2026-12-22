@@ -353,23 +353,23 @@ mod tests {
             }
 
             // A signer that visibly drains. The page this is here to demonstrate is
-            // PusherSignerNearlyDry, which divides the balance by the lane's landing rate
-            // priced at a fixed reference (UPDATE_GAS_LIMIT × 1 gwei an update), so the thing
-            // to tune is the tank against the ~0.97 landings a second above: a week of those
-            // is ~70 ETH. `rate` divides by its full 2h window, so on a Prometheus with no
-            // history for this series the burn reads half its true value an hour in, and the
-            // tank is sized to meet that line then — half a week of landings, plus the hour it
-            // drains on the way. With the rule's `for: 30m` the page lands ~1h30m into a run:
-            // long enough not to be noise, short enough to sit and watch a page-severity rule
-            // fire for real. A Prometheus already holding 2h of this series reads the full
-            // rate at once, and pages ~30m in.
+            // PusherSignerNearlyDry, which divides the balance by the lane's landings over 24h,
+            // each priced at a fixed ALERT_UPDATE_GAS × ALERT_BASE_FEE_WEI, so the thing to
+            // tune is the tank against the ~0.97 landings a second above. `rate` divides by
+            // its full 24h window, so on a Prometheus with no history for this series the burn
+            // reads t/24h of its true value and the week line sits at seven times the time
+            // elapsed: a tank of 8h of landings, draining as it goes, meets it an hour in.
+            // With the rule's `for: 30m` the page lands ~1h30m into a run, and the key is
+            // empty at 8h, where PusherSignerDry takes over. A Prometheus already holding a
+            // day of this series reads the full rate at once, and pages ~30m in.
             //
-            // The drain is priced at that same 1 gwei, so the balance and the runway stay
-            // consistent with each other the way preflight derives them.
+            // The drain is priced at that same figure, so the runway gauge counts the balance
+            // in the same updates the page does.
             const LANDED_PER_SEC: f64 = 87.0 / 90.0;
-            const PER_UPDATE_WEI: f64 = crate::UPDATE_GAS_LIMIT as f64 * 1e9;
-            const HALF_WEEK_SECS: f64 = 7.0 * 24.0 * 3600.0 / 2.0;
-            let runway = (LANDED_PER_SEC * (HALF_WEEK_SECS + 3600.0 - t as f64)).max(0.0);
+            const PER_UPDATE_WEI: f64 =
+                (crate::landing::ALERT_UPDATE_GAS * crate::landing::ALERT_BASE_FEE_WEI) as f64;
+            const TANK_SECS: f64 = 8.0 * 3600.0;
+            let runway = (LANDED_PER_SEC * (TANK_SECS - t as f64)).max(0.0);
             self.m.signer_runway_updates.set(runway);
             self.m.signer_balance_wei.set(runway * PER_UPDATE_WEI);
 
