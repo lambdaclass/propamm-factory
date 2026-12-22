@@ -28,6 +28,10 @@ const LATEST_QUOTE_SIG: &str = "latestQuote(uint256)";
 pub(crate) const ALERT_UPDATE_GAS: u64 = 45_000;
 #[cfg(test)]
 pub(crate) const ALERT_BASE_FEE_WEI: u64 = 200_000_000;
+/// The base fee PusherSignerDry prices a key's next bid at: below that bid at this fee, the
+/// key cannot land an update on a normal day.
+#[cfg(test)]
+const ALERT_DRY_BASE_FEE_WEI: u64 = 500_000_000;
 
 /// `latestQuote(lane)` calldata: the pair's last stored header and `ext`, whatever block they
 /// are for. It never reverts on a stale or unwritten quote (an unwritten one is a zero
@@ -822,6 +826,29 @@ mod tests {
             NodePush::ALL.len(),
             4,
             "a new push outcome: does it spend gas?"
+        );
+        // PusherSignerDry pages below one bid at ALERT_DRY_BASE_FEE_WEI: UPDATE_GAS_LIMIT gas
+        // at next_block_max_fee's multiple of the base fee, so either changing moves the level
+        // a key stops landing at.
+        let bid = crate::update::next_block_max_fee(1, 0);
+        assert_eq!(
+            crate::update::next_block_max_fee(ALERT_DRY_BASE_FEE_WEI, 0),
+            bid * ALERT_DRY_BASE_FEE_WEI,
+            "the bid is no longer a multiple of the base fee"
+        );
+        let dry_exp = ALERT_DRY_BASE_FEE_WEI.ilog10();
+        let dry_digit = ALERT_DRY_BASE_FEE_WEI / 10u64.pow(dry_exp);
+        assert_eq!(
+            dry_digit * 10u64.pow(dry_exp),
+            ALERT_DRY_BASE_FEE_WEI,
+            "the level check's fee must be one significant digit"
+        );
+        let dry = format!(
+            "expr: quote_updater_signer_balance_wei < {UPDATE_GAS_LIMIT} * {bid} * {dry_digit}e{dry_exp}\n        for: 5m\n"
+        );
+        assert!(
+            rules.contains(&dry),
+            "PusherSignerDry drifted from the bid; expected:\n{dry}"
         );
         // Only `landed` is counted; the rule's comment says why each other outcome is not,
         // and a new one needs a line there.
