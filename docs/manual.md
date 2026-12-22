@@ -437,8 +437,9 @@ Pairs that fill from the same vault share the count of a token they both pay out
 vault's WETH bought on WETH/USDC leaves the next WETH bought on WETH/USDT, in the same block,
 past that half too, so an order split across pairs gains nothing either. Each fill is priced
 by its own pair's table, from where the vault's count stands. Only fills priced under a table
-add to the count: a fill on a pair without one moves the vault's balance, and so the rows of a
-later block, but not where this block's table pricing stands.
+add to the count. A fill on a pair without one still moves the vault's balance: before the
+block's first fill under a table paying out that token, it shrinks the balance that fill takes
+as the one the rows are shares of; after it, it leaves the count and that balance alone.
 
 The table rides in the update's `ext`, after a wide `mid` if there is one: six rows to a word,
 each word a storage slot the update writes. The update's gas limit grows by 25,000 for each.

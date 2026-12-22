@@ -138,8 +138,8 @@ contract PropAMM is
         uint256[] table;
         /// The token the fill pays out: the vault's count of it in `fills` is this fill's.
         address tokenOut;
-        /// What the block's fills have paid out of the vault in tokenOut, on every pair it fills
-        /// from, worth at mid.
+        /// What the block's fills priced under a size table have paid out of the vault in
+        /// tokenOut, on every pair the vault fills, worth at mid.
         uint256 filled;
         /// The vault's tokenOut balance at the first of them, which the table's shares are of;
         /// the balance now when there has been none.

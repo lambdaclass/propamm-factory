@@ -399,23 +399,70 @@ contract PropAMMSizeTableTest is Quotes {
         assertLt(amm.quote(WETH, USDT, 8_000e18), before, "its own fills do move it");
     }
 
-    /// A vault's pairs that pay out the same token share its count: half the vault's WETH bought
-    /// with USDC leaves the next WETH bought with USDT, from the same vault, in the dearest row.
-    /// Split across pairs, an order gains no cheap rows it would not get whole.
+    /// A vault's pairs that pay out the same token share its count, whichever pair a fill comes
+    /// through and whichever of its tokens sorts first: 10% of the vault's WETH bought with USDC
+    /// moves the next WETH bought with USDT to the second row, and 20% more bought with USDT moves
+    /// the next bought with USDC to the last. Split across pairs, an order gains no cheap rows it
+    /// would not get whole.
     function test_aVaultsPairsShareTheCountOfTheTokenTheyPayOut() public {
         _publish(DELTA, _steps());
         (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
         _send(wethUsdc, header, ext);
-        assertEq(amm.quote(USDT, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA) / 1e18, "the first row");
+        uint256 first = 1e18 * (SPREAD_SCALE - DELTA) / 1e18;
+        assertEq(amm.quote(USDT, WETH, 1_600e6), first, "the first row");
 
-        _swap(USDC, WETH, 32_000_000e6);
-        uint256 dearest = 1e18 * (SPREAD_SCALE - DELTA - 5e14) / 1e18;
-        assertEq(amm.quote(USDC, WETH, 1_600e6), dearest, "the same pair");
-        assertEq(amm.quote(USDT, WETH, 1_600e6), dearest, "the other pair");
+        _swap(USDC, WETH, 6_400_000e6);
+        assertEq(amm.fills(vault, WETH) & ((1 << 104) - 1), 4_000e18);
+        uint256 second = 1e18 * (SPREAD_SCALE - DELTA - 2e14) / 1e18;
+        assertEq(amm.quote(USDC, WETH, 1_600e6), second, "the same pair");
+        assertEq(amm.quote(USDT, WETH, 1_600e6), second, "the other pair");
+        (, uint256 fillable) = amm.quoteFillable(USDT, WETH, 1_600e6);
+        assertEq(fillable, second, "quoteFillable on the other pair");
 
-        // And the other way round: what WETH/USDT then fills, WETH/USDC continues from.
-        _swap(USDT, WETH, 1_600e6);
-        assertEq(amm.quote(USDC, WETH, 1_600e6), dearest);
+        _swap(USDT, WETH, 12_800_000e6);
+        assertEq(amm.fills(vault, WETH) & ((1 << 104) - 1), 12_000e18);
+        uint256 last = 1e18 * (SPREAD_SCALE - DELTA - 5e14) / 1e18;
+        assertEq(amm.quote(USDC, WETH, 1_600e6), last, "back on the first pair");
+    }
+
+    /// Each fill is priced by its own pair's table, from where the vault's count stands: past 10%
+    /// of the vault, a flat table charges its one row and the stepped one its second.
+    function test_eachPairPricesTheSharedCountByItsOwnTable() public {
+        uint256[] memory flat = new uint256[](1);
+        flat[0] = _row(0, 300);
+        _publish(DELTA, flat);
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
+        _send(wethUsdc, header, ext);
+        _swap(USDT, WETH, 6_400_000e6);
+        assertEq(amm.quote(USDT, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA - 3e14) / 1e18);
+        assertEq(amm.quote(USDC, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA - 2e14) / 1e18);
+    }
+
+    /// A fill on a pair without a table adds nothing to the count, but it moves the vault's
+    /// balance: before the block's first table fill, the balance the table's rows are shares of;
+    /// after it, not where the count stands.
+    function test_aFillWithoutATableMovesOnlyTheBalance() public {
+        _pushQuote(amm, updater, WETH, USDT, DELTA, MID);
+        (uint256 header, uint256[] memory ext) = _quoteWithTable(DELTA, 1e36 / MID, _steps());
+        _send(wethUsdc, header, ext);
+        uint256 before = vm.snapshotState();
+        // 4,000 WETH, 10% of the vault: the whole first row.
+        uint256 free = 4_000e18 * (SPREAD_SCALE - DELTA) / 1e18;
+        assertEq(amm.quote(USDC, WETH, 6_400_000e6), free, "rows of the whole vault");
+
+        // First: half the vault's WETH goes untabled, so the rows are shares of the half left,
+        // and the same 4,000 WETH reach the second row.
+        _swap(USDT, WETH, 32_000_000e6);
+        assertEq(amm.fills(vault, WETH), 0, "nothing is counted");
+        assertLt(amm.quote(USDC, WETH, 6_400_000e6), free, "rows of the rest");
+
+        // After: the count and its balance are taken first, and the untabled fill leaves both.
+        vm.revertToState(before);
+        _swap(USDC, WETH, 1_600e6);
+        uint256 counted = amm.fills(vault, WETH);
+        _swap(USDT, WETH, 32_000_000e6);
+        assertEq(amm.fills(vault, WETH), counted, "the count stands");
+        assertEq(amm.quote(USDC, WETH, 1_600e6), 1e18 * (SPREAD_SCALE - DELTA) / 1e18, "still the first row");
     }
 
     /// The count is the vault's: a pair filling from another vault starts its own.

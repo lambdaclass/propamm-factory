@@ -28,8 +28,8 @@ import {Quotes} from "./utils/Quotes.sol";
 /// it is for a pair quoted every block. The figures leave out the transaction's base cost and
 /// calldata, which `updateMany` pays once for the batch.
 ///
-/// USDC/USDT carries a three-row size table, and its sell-USDC count was written a block before
-/// setUp's: a pair whose table and count are rewritten every block it trades.
+/// USDC/USDT carries a three-row size table, and the vault's count of USDT was written a block
+/// before setUp's: a pair whose table and count are rewritten every block it trades.
 contract PropAMMGasTest is Quotes {
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -265,14 +265,14 @@ contract PropAMMGasTest is Quotes {
         vm.revertToState(before);
     }
 
-    /// A cold quote under a size table: the table's word and the direction's count are two more
+    /// A cold quote under a size table: the table's word and the vault's count of tokenOut are two more
     /// cold reads than a quote without one.
     function test_gas_quoteUnderASizeTable() public {
         propAmm.quote(USDC, USDT, 500e6);
         vm.snapshotGasLastCall("quote_sizeTable");
     }
 
-    /// The same leg as `swap`, under the size table: it also rewrites the direction's count.
+    /// The same leg as `swap`, under the size table: it also rewrites the vault's count of tokenOut.
     function test_gas_swapUnderASizeTable() public {
         (uint256 fill, uint256 out) = propAmm.quoteFillable(USDC, USDT, 10_000_000e6);
         MockToken(USDC).mint(address(propAmm), fill);

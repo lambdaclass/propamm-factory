@@ -646,6 +646,14 @@ MUTANTS = [
         ],
     ),
     (
+        "size table: a later fill selling the higher-sorting token goes uncounted",
+        PROPAMM,
+        (
+            "uint256 f = fills[p.vault][tokenOut];",
+            "uint256 f = fills[p.vault][tokenOut];\n            if (tokenIn > tokenOut && f != 0) p.tokenOut = address(1);",
+        ),
+    ),
+    (
         "size table: each pair counts apart",
         PROPAMM,
         [
@@ -707,8 +715,8 @@ MUTANTS = [
         [
             drop(f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n"),
             (
-                f"{I4}mapping(uint256 pairKey => uint256[2]) public fills;\n",
-                f"{I4}mapping(uint256 pairKey => uint256[2]) public fills;\n"
+                f"{I4}mapping(address vault => mapping(address token => uint256)) public fills;\n",
+                f"{I4}mapping(address vault => mapping(address token => uint256)) public fills;\n"
                 f"{I4}mapping(uint256 pairKey => PairQuote) internal pairQuotes;\n",
             ),
         ],

@@ -79,6 +79,16 @@ class Verdicts(unittest.TestCase):
         self.assertIsNotNone(run_mutants.baseline_error(1, statuses({"a": result("Success")})))
 
 
+class Catalogue(unittest.TestCase):
+    def test_every_mutant_finds_its_text_once_in_the_contracts(self):
+        for name, file, edit in run_mutants.MUTANTS:
+            source = (run_mutants.CONTRACTS / file).read_text()
+            for old, new in [edit] if isinstance(edit, tuple) else edit:
+                with self.subTest(name):
+                    self.assertEqual(source.count(old), 1)
+                    self.assertNotEqual(old, new)
+
+
 if __name__ == "__main__":
     outcome = unittest.main(exit=False).result
     sys.exit(0 if outcome.wasSuccessful() and not outcome.skipped and outcome.testsRun else 1)

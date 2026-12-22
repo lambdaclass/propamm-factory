@@ -258,7 +258,7 @@ contract PropAMMSizeTableUnitsTest is Quotes {
         assertEq(out, 1e24);
     }
 
-    /// What the block has filled in a direction leaves that much less room in its count:
+    /// What the block has filled of a token leaves that much less room in the vault's count of it:
     /// `quoteFillable` offers no more than the rest of it.
     function test_quoteFillableLeavesRoomForTheBlocksEarlierFills() public {
         _vault(FILL_MASK, type(uint256).max);
