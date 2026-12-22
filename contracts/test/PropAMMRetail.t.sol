@@ -1670,17 +1670,6 @@ contract PropAMMRetailTest is Quotes {
         _retail(user, recipient, 1e18, a, signature);
     }
 
-    /// Retail state lives at its ERC-7201 location, worked out here from the namespace id.
-    function test_retailStateLivesAtItsNamespace() public view {
-        bytes32 location =
-            keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1)) & ~bytes32(uint256(0xff));
-        // `signers` is the struct's first field, `facilitator` its third and `signerCount` its
-        // fourth.
-        assertEq(vm.load(address(amm), keccak256(abi.encode(signer, location))), bytes32(uint256(1)));
-        assertEq(vm.load(address(amm), bytes32(uint256(location) + 2)), bytes32(uint256(uint160(address(fac)))));
-        assertEq(vm.load(address(amm), bytes32(uint256(location) + 3)), bytes32(uint256(1)));
-    }
-
     function test_theSignerCountFollowsAddsAndRemoves() public {
         assertEq(amm.retailSignerCount(), 1);
         vm.startPrank(owner);

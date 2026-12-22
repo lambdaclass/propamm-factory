@@ -84,7 +84,7 @@ sequenceDiagram
 ```
 
 1. The user calls `Facilitator.swapV1(router, …)` with the router's own arguments, the attestation and the signature.
-2. The Facilitator takes the input, approves the router for it and checks the attestation as for `swap`.
+2. The Facilitator takes the input, approves the router for it and checks the attestation as for `swap`, except that it has to name the recipient: naming the caller is not enough.
 3. It calls the router's `swapV1`. The router quotes the PropAMMs and calls the best one, or falls back to Uniswap.
 4. Each PropAMM the router reaches asks the Facilitator, checks its leg and, since its caller is not the Facilitator, that the output goes to the attested account.
 5. When the router returns, the Facilitator clears the attestation and the router's approval.
@@ -111,7 +111,7 @@ this check.
 
 | | Facilitator | PropAMM |
 |---|---|---|
-| The attestation names the caller or the recipient | checks | |
+| The attestation names the caller or the recipient (through the router, the recipient) | checks | |
 | It has not expired | checks | |
 | It is for this pair and direction, and covers the amount | checks the order | checks the leg |
 | The signature is well formed | checks, and reports the signer | |
@@ -142,7 +142,7 @@ RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAm
 
 | Field | What it is |
 |---|---|
-| `account` | Who the attestation is for: the caller of the Facilitator, or the recipient of the output. |
+| `account` | Who the attestation is for: the caller of the Facilitator, or the recipient of the output. Through the router, only the recipient counts, so sign for the recipient. |
 | `tokenIn`, `tokenOut` | The pair and direction of the order. |
 | `maxAmountIn` | The most the order may sell. |
 | `expiry` | A timestamp a few seconds ahead, after which it no longer holds. |
@@ -180,7 +180,9 @@ That covers every way an attestation can fail: expired, for another pair or amou
 
 - **Each retail signer**, to vouch only for flow that really is retail. The contract cannot
   check that. Every retail fill logs its signer and label, so a signer's flow can be measured
-  and the signer removed. Removing a signer stops every attestation it has signed at once.
+  and the signer removed. Removing a signer stops every attestation it has signed at once,
+  unless it was the PropAMM's last: the PropAMM then goes by the Facilitator's whole list. To
+  stop retail flow altogether, call `setFacilitator(address(0))`.
 - **The Facilitator it sets**, to report truthfully who signed and for which account. A contract that lied about that could name any retail signer, so setting a Facilitator is as much a matter of trust as listing a signer. The PropAMM asks nobody else.
 - **The Facilitator's owner**, if the PropAMM has no retail signers of its own: the owner's list then decides whose word counts.
 
@@ -193,9 +195,9 @@ Gas, measured with mock tokens:
 
 - On a PropAMM with no Facilitator set, a swap or a quote pays one more storage read.
 - With a Facilitator set, every swap and quote asks it, whoever the caller is: a static call to the Facilitator, which reverts when no attestation is up. Not measured yet.
-- A retail swap through `Facilitator.swap` costs about 133,200 gas, against about 66,600 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
+- A retail swap through `Facilitator.swap` costs about 133,800 gas, against about 67,100 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
 - The retail delta rides in the price update the pair already sends, as one more `ext` word:
-  an update with one costs about 19,300 gas, against about 13,800 without.
+  an update with one costs about 19,400 gas, against about 13,900 without.
 
 ## Setting it up
 
@@ -207,11 +209,11 @@ The Facilitator, once per chain. `FACILITATOR_OWNER` manages its trusted signers
 make deploy-facilitator DEPLOY_RPC_URL=https://... PRIVATE_KEY=0x... FACILITATOR_OWNER=0x...
 ```
 
-The maker, once per PropAMM, and optionally its own signers (with none, the Facilitator's list counts). If the owner is a multisig, batch these calls into one transaction:
+The maker, once per PropAMM. Its own signers are optional (with none, the Facilitator's list counts) and go first, so that list never applies in between. If the owner is a multisig, batch these calls into one transaction:
 
 ```bash
-cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
 The Facilitator's owner, for venues every PropAMM without its own list should trust:
@@ -235,7 +237,7 @@ The venue, per order: sign a `RetailAttestation` for the user, then have the use
   front of the Facilitator and also keeps the output, to take a fee from it, is neither. Two
   ways to serve that case are planned: a list of front contracts trusted to say who the user
   is, and orders the user signs so that anyone can submit them.
-- **Through the router, the output has to go to the account.** A swap that pays ETH out gets no retail price, since the router receives the WETH and unwraps it. Its quote, which has no recipient to check, does show the retail price.
+- **Through the router, the output has to go to the account.** A swap that pays ETH out gets no retail price, and neither does its quote: the router asks the PropAMM for WETH, which does not match the order the Facilitator was given.
 - **Only the router's `swapV1`, `quoteV1`, `swapViaVenueV1` and `quoteVenueV1`.** The fee variants and splits are not wrapped yet, and the input is ERC-20 only.
 - **Signers are plain keys.** A contract signer is not supported.
 - **The input is taken under a token approval** to the Facilitator. The Facilitator moves it from its caller to the PropAMM or the router and never from anyone else.

@@ -401,17 +401,17 @@ applies to retail fills as to any other.
 
 `retail_delta` is a floor, not a fixed value: when `mid` sits further than that from the market, retail pays that distance instead, up to `delta`. It does not widen with volatility: when `volatile` raises `delta`, retail stays where it was. The default limit on how far venues may disagree follows `delta`, so set `max_source_divergence` if retail needs a tighter one.
 
-A swap is retail when it comes through the Facilitator the PropAMM has set, directly or through the router, with an attestation behind it signed by a trusted key: one of the PropAMM's retail signers, or, if it has none, one on the Facilitator's list. The Facilitator is the contract the user calls. It checks that the attestation is for that user and that order, and the PropAMM asks it who signed. The owner sets the Facilitator (zero turns retail flow off) and, optionally, its own signers:
+A swap is retail when it comes through the Facilitator the PropAMM has set, directly or through the router, with an attestation behind it signed by a trusted key: one of the PropAMM's retail signers, or, if it has none, one on the Facilitator's list. The Facilitator is the contract the user calls. It checks that the attestation is for that user and that order, and the PropAMM asks it who signed. The owner adds its own signers, if it wants any, and then sets the Facilitator (zero turns retail flow off):
 
 ```bash
-cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "setFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
 cast send $PROPAMM "removeRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
 ```
 
 With signers of its own, the PropAMM goes by that list alone; `retailSignerCount()` says how many it has. The Facilitator's owner keeps the other list with `addTrustedSigner` and `removeTrustedSigner`.
 
-Removing a signer stops every attestation it has signed at once, unless it was the PropAMM's last and the Facilitator's list has it too. Whether a swap really is retail is the venue's word; the contract cannot check it. Each retail fill logs `RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be measured and the venue removed. The Facilitator is trusted to report truthfully who signed and for which account, so set only one you would trust as you trust a signer.
+Removing a signer stops every attestation it has signed at once, unless it was the PropAMM's last: the PropAMM then goes by the Facilitator's whole list. To stop retail flow altogether, call `setFacilitator(address(0))`. Whether a swap really is retail is the venue's word; the contract cannot check it. Each retail fill logs `RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be measured and the venue removed. The Facilitator is trusted to report truthfully who signed and for which account, so set only one you would trust as you trust a signer.
 
 The venue signs one attestation per order, as EIP-712 typed data under the domain
 `(name "Facilitator", version "1", chainId, verifyingContract)` of the Facilitator:
@@ -421,8 +421,9 @@ RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAm
 ```
 
 - `account`: who the attestation is for, as the caller of the Facilitator or the recipient of
-  the output. It is what keeps an attestation copied out of the mempool from getting anyone
-  else the retail price, though a copy can still spend it (see
+  the output. Through the router, only the recipient counts, so sign for the recipient. It is
+  what keeps an attestation copied out of the mempool from getting anyone else the retail
+  price, though a copy can still spend it (see
   [Known limitations](retail-flow.md#known-limitations)). It must never be a contract anyone
   can call: every swap made through that contract would pass as the account.
 - `tokenIn`, `tokenOut`: the pair and direction of the order.
