@@ -1095,6 +1095,20 @@ contract PropAMMRetailTest is Quotes {
         assertFalse(amm.retailNonceUsed(signer, 9));
     }
 
+    /// `swapPull` has no retail price: it fills at `delta` and spends nothing, even called by a
+    /// Facilitator with an attestation `swap` would take.
+    function test_swapPullFillsAtDelta() public {
+        StubFacilitator stub = _stub();
+        stub.set(abi.encode(user, signer, uint256(9), LABEL), false);
+        MockToken(WETH).mint(address(stub), 4e18);
+
+        vm.startPrank(address(stub));
+        MockToken(WETH).approve(address(amm), 4e18);
+        assertEq(amm.swapPull(WETH, USDT, 4e18, 0, recipient, block.timestamp), _usdt(4, DELTA + _impact(4)));
+        vm.stopPrank();
+        assertFalse(amm.retailNonceUsed(signer, 9));
+    }
+
     /// A signer the instance does not trust, reported by a Facilitator it does.
     function test_aFacilitatorsWordForAnUntrustedSignerBuysNothing() public {
         StubFacilitator stub = _stub();

@@ -294,6 +294,16 @@ MUTANTS = [
         ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), true);"),
     ),
     (
+        "retail: swapPull fills at the retail delta",
+        PROPAMM,
+        ("recipient, deadline, msg.sender, false);", "recipient, deadline, msg.sender, true);"),
+    ),
+    (
+        "retail: swapPull spends an attestation",
+        PROPAMM,
+        ("recipient, deadline, msg.sender, false);", "recipient, deadline, msg.sender, _spendAttestation());"),
+    ),
+    (
         "retail: quote prices a retail swap at delta",
         PROPAMM,
         ("return _quote(tokenIn, tokenOut, amountIn, retail);", "return _quote(tokenIn, tokenOut, amountIn, false);"),
