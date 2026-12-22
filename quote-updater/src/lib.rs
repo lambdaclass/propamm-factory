@@ -74,7 +74,7 @@ pub mod prelude {
             BoxFuture, BuildCtx, CallOutcome, Chain, DiagHandle, Diagnostics, EnvSecret, Factory,
             FormField, History, Inventory, InventoryFeed, LandingFeed, LandingOutcome,
             LandingReport, Market, MarketGuardFactory, PairShape, Pricer, PricerOutput,
-            QuoteGuardFactory, Refusal, RefusalHandle, TickCtx,
+            QuoteGuardFactory, Refusal, RefusalHandle, SizeCharges, SizeTable, TickCtx,
         },
     };
 }

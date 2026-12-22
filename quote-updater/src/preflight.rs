@@ -690,11 +690,11 @@ pub struct PriceRow {
     /// True when the lane's sorted token order reverses the declared one, so the published
     /// mid is the reciprocal of the market's own quote and needs the extra line below it.
     pub invert: bool,
-    /// The `(delta, mid)` this pair would publish, or why it has none. A feed that never
+    /// What this pair would publish, or why it has none. A feed that never
     /// delivers is an `Err` and fails the check, because the run path aborts on the same
     /// condition — a `--check` that passes where the run refuses to start is the exact
     /// defect this table exists to catch.
-    pub sample: Result<(U256, U256), String>,
+    pub sample: Result<crate::pricing::PricerOutput, String>,
     /// A line printed under the row when the figures need qualifying: a volatile pair's
     /// delta is shown without its volatility terms, and this says so.
     pub note: Option<String>,
@@ -742,16 +742,16 @@ pub fn render_prices(rows: &[PriceRow], price_decimals: u32) -> String {
             Err(err) => {
                 let _ = writeln!(out, "{:<16} no price: {err}", truncate(&row.label, 16));
             }
-            Ok((delta, mid)) => {
+            Ok(quote) => {
                 let _ = writeln!(
                     out,
                     "{:<16} {:<28} {}",
                     truncate(&row.label, 16),
-                    format_scaled(*mid, price_decimals),
-                    format_scaled(*delta, price_decimals),
+                    format_scaled(quote.mid, price_decimals),
+                    format_scaled(quote.delta, price_decimals),
                 );
                 if row.invert {
-                    let reciprocal = reciprocal_scaled(*mid, price_decimals).map_or_else(
+                    let reciprocal = reciprocal_scaled(quote.mid, price_decimals).map_or_else(
                         || "not computable from this mid".to_owned(),
                         |value| format_scaled(value, price_decimals),
                     );
@@ -761,6 +761,9 @@ pub fn render_prices(rows: &[PriceRow], price_decimals: u32) -> String {
                         "",
                         reciprocal_direction(&row.label)
                     );
+                }
+                if let Some(table) = &quote.size_charges {
+                    let _ = writeln!(out, "{:<16} size charges {}", "", table.describe());
                 }
                 if let Some(note) = &row.note {
                     let _ = writeln!(out, "{:<16} {note}", "");
@@ -2595,7 +2598,10 @@ mod tests {
         let rows = vec![PriceRow {
             label: "WETH/USDC".to_owned(),
             invert: false,
-            sample: Ok((U256::from(1u64), U256::from(2u64))),
+            sample: Ok(crate::pricing::PricerOutput::new(
+                U256::from(1u64),
+                U256::from(2u64),
+            )),
             note: None,
             venues: Vec::new(),
             guard_error: Some(
@@ -2639,7 +2645,7 @@ mod tests {
         let rows = vec![PriceRow {
             label: "WETH/USDC".to_owned(),
             invert: true,
-            sample: Ok((delta, mid)),
+            sample: Ok(crate::pricing::PricerOutput::new(delta, mid)),
             note: None,
             venues: Vec::new(),
             guard_error: None,
@@ -2662,7 +2668,7 @@ mod tests {
         let rows = vec![PriceRow {
             label: "USDC/USDT".to_owned(),
             invert: false,
-            sample: Ok((delta, mid)),
+            sample: Ok(crate::pricing::PricerOutput::new(delta, mid)),
             note: None,
             venues: Vec::new(),
             guard_error: None,
@@ -2683,7 +2689,10 @@ mod tests {
             PriceRow {
                 label: "USDC/USDT".to_owned(),
                 invert: false,
-                sample: Ok((U256::from(5u64), U256::from(9u64))),
+                sample: Ok(crate::pricing::PricerOutput::new(
+                    U256::from(5u64),
+                    U256::from(9u64),
+                )),
                 note: None,
                 venues: Vec::new(),
                 guard_error: None,
@@ -2713,13 +2722,36 @@ mod tests {
         let rows = vec![PriceRow {
             label: "lane 0x85053f65".to_owned(),
             invert: true,
-            sample: Ok((U256::from(1u64), U256::exp10(18))),
+            sample: Ok(crate::pricing::PricerOutput::new(
+                U256::from(1u64),
+                U256::exp10(18),
+            )),
             note: None,
             venues: Vec::new(),
             guard_error: None,
         }];
         let text = render_prices(&rows, 18);
         assert!(text.contains("≈ 1 in the market's own direction"), "{text}");
+    }
+
+    /// The size charges a pair would publish are part of its row: the only place a table the
+    /// pricer computed can be read before it is on chain.
+    #[test]
+    fn a_check_row_shows_the_size_charges_it_would_publish() {
+        let quote = crate::pricing::PricerOutput::new(U256::one(), U256::exp10(18));
+        let table = crate::pricing::SizeCharges::parse("4.25:0, rest:100").unwrap();
+        let row = |sample| PriceRow {
+            label: "WETH/USDC".to_owned(),
+            invert: false,
+            sample: Ok(sample),
+            note: None,
+            venues: Vec::new(),
+            guard_error: None,
+        };
+        let text = render_prices(&[row(quote.with_size_charges(table))], 18);
+        assert!(text.contains("size charges 4.25:0, rest:100"), "{text}");
+        let text = render_prices(&[row(quote)], 18);
+        assert!(!text.contains("size charges"), "{text}");
     }
 
     /// A pair's runway is priced at its own gas limit: a size table raises it, so the same

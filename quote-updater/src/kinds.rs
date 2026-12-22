@@ -537,7 +537,7 @@ impl Kinds {
                     min_mid: spec.band.min,
                     max_mid: spec.band.max,
                     max_source_divergence: None,
-                    size_table: spec.size_table.clone(),
+                    size_table: spec.size_table,
                 };
                 guarded(kind, "validating", || factory.validate(table, &shape))
                     .wrap_err_with(|| format!("{at} (halted): [pairs.pricing] `{kind}`"))?;
@@ -644,10 +644,7 @@ mod tests {
 
     impl Pricer for P {
         fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-            Ok(PricerOutput {
-                delta: U256::zero(),
-                mid: U256::one(),
-            })
+            Ok(PricerOutput::new(U256::zero(), U256::one()))
         }
     }
 

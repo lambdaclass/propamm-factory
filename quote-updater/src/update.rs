@@ -18,12 +18,13 @@ use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::clients::eth::{EthClient, Overrides};
 use eyre::{Result, WrapErr, ensure, eyre};
 
-use crate::size_table::SizeCharges;
 use crate::{
     config::MidBand,
     feed::PriceSample,
     head::Head,
-    pricing::{Diagnostics, Market, PairShape, Pricer, Refusal, TickCtx},
+    pricing::{
+        Diagnostics, Market, PairShape, Pricer, PricerOutput, Refusal, SizeCharges, TickCtx,
+    },
 };
 const UPDATE_SIG: &str = "update(uint256,uint256,uint64,uint256[],bytes)";
 
@@ -56,28 +57,29 @@ pub const BLOCK_TIME_SECS: u64 = 12;
 /// the one the update's header names, so `update` would revert `WrongBlock` under estimation.
 pub const UPDATE_GAS_LIMIT: u64 = 120_000;
 
-/// What each word of a pair's size tables raises the limit by. The first update to write a word pays
+/// What each word of an update's size tables raises the limit by. The first update to write a word pays
 /// for a fresh storage slot, 22,100 gas, plus the checks on its rows, and the limit is not
 /// estimated.
 pub const SIZE_TABLE_WORD_GAS: u64 = 25_000;
 
-/// The gas limit of one update: [`UPDATE_GAS_LIMIT`], raised for each word of the pair's size
-/// tables.
+/// The gas limit of one update: [`UPDATE_GAS_LIMIT`], raised for each word of the size tables
+/// it carries.
 pub fn update_gas_limit(table: Option<&SizeCharges>) -> u64 {
     UPDATE_GAS_LIMIT + SIZE_TABLE_WORD_GAS * table.map_or(0, |table| table.words().len() as u64)
 }
 
 /// What every update transaction is built with, on both send paths: its gas limit for the
-/// pair's table, its nonce and fees, and the chain. Nothing is left for the SDK to fill in, so
+/// size tables it carries, its nonce and fees, and the chain. Nothing is left for the SDK to fill in, so
 /// building one makes no RPC call.
 pub(crate) fn update_overrides(
     params: &UpdateParams,
+    table: Option<&SizeCharges>,
     nonce: u64,
     max_fee_per_gas: u64,
     priority_fee: u64,
 ) -> Overrides {
     Overrides {
-        gas_limit: Some(update_gas_limit(params.size_table.as_deref())),
+        gas_limit: Some(update_gas_limit(table)),
         nonce: Some(nonce),
         max_fee_per_gas: Some(max_fee_per_gas),
         max_priority_fee_per_gas: Some(priority_fee),
@@ -111,8 +113,6 @@ pub struct UpdateParams {
     pub target: Address,
     pub lane: U256,
     pub chain_id: u64,
-    /// The pair's size charges, published with every update; `None` for a pair without any.
-    pub size_table: Option<Arc<SizeCharges>>,
 }
 
 /// What each update derives from the latest (parent) block: the block its header names (the
@@ -463,9 +463,6 @@ pub struct ValueSource {
     /// `BuildCtx::landings` feed. A pricer that never asked for it has no reader, and the
     /// report goes nowhere.
     landings: tokio::sync::watch::Sender<Option<crate::pricing::LandingReport>>,
-    /// The pair's size charges, which every update it publishes carries; `None` for a pair
-    /// that states none.
-    size_table: Option<Arc<SizeCharges>>,
 }
 
 /// What a pricer's build declared, bound to its metric series, and the tasks it started.
@@ -580,13 +577,12 @@ fn fresh_sample(
     Ok(sample)
 }
 
-/// What `current` decided: the `(delta, mid)` to publish, the feed mid it started from
-/// (equal to `mid` unless a skew moved it), and the volatile working when there was one.
+/// What `current` decided: the quote to publish, its size charges the pricer's or else the
+/// pair's, and the feed mid it started from (equal to the quote's unless a skew moved it).
 /// All in lane orientation, the scale the chain gets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Priced {
-    pub delta: U256,
-    pub mid: U256,
+    pub quote: PricerOutput,
     pub feed_mid: U256,
 }
 
@@ -607,19 +603,13 @@ impl ValueSource {
             latch: crate::guard::Latch::new(),
             guards: Arc::new(Mutex::new(Vec::new())),
             landings: tokio::sync::watch::channel(None).0,
-            size_table: None,
         }
     }
 
-    /// The pair's size charges, for both send paths to publish with its price.
-    pub(crate) fn with_size_table(mut self, size_table: Option<Arc<SizeCharges>>) -> Self {
-        self.size_table = size_table;
-        self
-    }
-
-    /// The pair's size charges, if it states any.
-    pub(crate) fn size_table(&self) -> Option<Arc<SizeCharges>> {
-        self.size_table.clone()
+    /// The size charges the pair's file states, if any: what an update carries when its
+    /// pricer gave none.
+    pub(crate) fn size_table(&self) -> Option<SizeCharges> {
+        self.pair.size_table
     }
 
     /// The sender of the build context the pricer took its landing feed from, so the
@@ -703,9 +693,9 @@ impl ValueSource {
     fn judge(
         &self,
         tick: &TickCtx,
-        judged: Result<crate::pricing::PricerOutput, Refusal>,
+        judged: Result<PricerOutput, Refusal>,
         out: &Diagnostics,
-    ) -> Result<crate::pricing::PricerOutput, Unusable> {
+    ) -> Result<PricerOutput, Unusable> {
         let mut guards = self
             .guards
             .lock()
@@ -764,10 +754,11 @@ impl ValueSource {
     /// care what would go out.
     #[cfg(test)]
     pub fn current(&self, band: &MidBand) -> Result<(U256, U256), Unusable> {
-        self.current_detailed(band).map(|p| (p.delta, p.mid))
+        self.current_detailed(band)
+            .map(|p| (p.quote.delta, p.quote.mid))
     }
 
-    /// The `(delta, mid)` to publish now, with the working behind it, or why there is none.
+    /// The quote to publish now, with the working behind it, or why there is none.
     ///
     /// The core wraps every pricer: the freshness gate before it (the same `no_sample` and
     /// `stale` refusals, with the same text, for every model), and the band after it,
@@ -830,22 +821,22 @@ impl ValueSource {
         // the quote guards see: an `Ok` here is a quote the core would publish. The market's
         // turn at the band is what stops a kind whose mid does not follow the market, a
         // `fixed` price, once the market leaves the band.
-        let judged = match priced {
-            Ok(priced) => match crate::pricing::backstop(priced, market.as_ref(), &self.pair)
-                .and_then(|()| band.check(priced.mid))
-                .and_then(|()| market.as_ref().map_or(Ok(()), |m| band.check_market(m.mid)))
-                .and_then(|()| crate::pricing::agreement(priced, divergence, &self.pair))
-            {
-                Ok(()) => Ok(priced),
-                Err(unusable) => Err(unusable.as_refusal()),
-            },
-            Err(refusal) => Err(refusal),
-        };
-        let priced = self.judge(&tick, judged, &out)?;
+        let judged = priced.and_then(|priced| {
+            crate::pricing::backstop(priced, market.as_ref(), &self.pair)
+                .and_then(|quote| {
+                    band.check(quote.mid)?;
+                    if let Some(market) = &market {
+                        band.check_market(market.mid)?;
+                    }
+                    crate::pricing::agreement(quote, divergence, &self.pair)?;
+                    Ok(quote)
+                })
+                .map_err(|unusable| unusable.as_refusal())
+        });
+        let quote = self.judge(&tick, judged, &out)?;
         Ok(Priced {
-            delta: priced.delta,
-            mid: priced.mid,
-            feed_mid: market.map_or(priced.mid, |market| market.mid),
+            quote,
+            feed_mid: market.map_or(quote.mid, |market| market.mid),
         })
     }
 
@@ -912,6 +903,16 @@ impl ValueSource {
         )
     }
 
+    /// The same source on a pair whose file states `size_charges`.
+    #[cfg(test)]
+    pub(crate) fn with_size_table(mut self, size_charges: SizeCharges) -> Self {
+        self.pair = Arc::new(PairShape {
+            size_table: Some(size_charges),
+            ..(*self.pair).clone()
+        });
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn pair_for_tests(&self) -> &Arc<PairShape> {
         &self.pair
@@ -966,16 +967,20 @@ fn test_shape(inverted: bool, price_decimals: u32) -> PairShape {
 }
 
 /// `update(lane, header, maxTs, ext, meta)` calldata, shared by both send paths: the quote
-/// for the stamp's block with the pair's size table, good up to its timestamp, with the quote
+/// for the stamp's block with the size charges on it, good up to its timestamp, with the quote
 /// id (when one is given) in `meta`, which the contract does not store.
 pub fn update_calldata(
     params: &UpdateParams,
     stamp: &UpdateStamp,
-    delta: U256,
-    mid: U256,
+    quote: &PricerOutput,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let quote = encode_quote(stamp.block, delta, mid, params.size_table.as_deref())?;
+    let quote = encode_quote(
+        stamp.block,
+        quote.delta,
+        quote.mid,
+        quote.size_charges.as_ref(),
+    )?;
     Ok(encode_calldata(
         UPDATE_SIG,
         &[
@@ -1005,7 +1010,7 @@ pub async fn sign_update_tx(
     params: &UpdateParams,
     stamp: UpdateStamp,
     nonce: u64,
-    (delta, mid): (U256, U256),
+    quote: &PricerOutput,
     quote_id: Option<u64>,
 ) -> Result<Vec<u8>> {
     let tx = build_generic_tx(
@@ -1013,9 +1018,10 @@ pub async fn sign_update_tx(
         TxType::EIP1559,
         params.target,
         signer.address(),
-        update_calldata(params, &stamp, delta, mid, quote_id)?.into(),
+        update_calldata(params, &stamp, quote, quote_id)?.into(),
         update_overrides(
             params,
+            quote.size_charges.as_ref(),
             nonce,
             next_block_max_fee(stamp.parent_base_fee, 0),
             0,
@@ -1385,12 +1391,57 @@ mod tests {
         }
     }
 
+    /// What a tick decides carries the size charges it is published with, the pricer's or else
+    /// the pair's, and the quote guards judge that output.
+    #[test]
+    fn a_tick_carries_the_size_charges_it_publishes_and_the_guards_see_them() {
+        use crate::guard::{BoundQuoteGuard, Candidate, Gate, Latch, QuoteGuard};
+
+        struct Gives(Option<SizeCharges>);
+        impl Pricer for Gives {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                let out = PricerOutput::new(U256::one(), U256::exp10(18));
+                Ok(self.0.map_or(out, |table| out.with_size_charges(table)))
+            }
+        }
+        struct Saw(Arc<Mutex<Option<SizeCharges>>>);
+        impl QuoteGuard for Saw {
+            fn check(&mut self, candidate: &Candidate<'_>, _: &mut Diagnostics) -> Gate {
+                *self.0.lock().unwrap() = candidate.price().unwrap().size_charges;
+                Gate::Allow
+            }
+        }
+
+        let (own, computed) = (steps("10:0, rest:5"), steps("4:0, rest:100"));
+        for (gives, published) in [(None, own), (Some(computed), computed)] {
+            let saw = Arc::new(Mutex::new(None));
+            let source = ValueSource::new(
+                Box::new(Gives(gives)),
+                "gives",
+                None,
+                Arc::new(test_shape(false, 18)),
+                Bound::none(),
+            )
+            .with_size_table(own)
+            .with_guards(
+                Latch::new(),
+                vec![BoundQuoteGuard {
+                    kind: "saw",
+                    guard: Box::new(Saw(Arc::clone(&saw))),
+                    bound: Bound::none(),
+                }],
+            );
+            let priced = source.current_detailed(&MidBand::default()).unwrap();
+            assert_eq!(priced.quote.size_charges, Some(published));
+            assert_eq!(*saw.lock().unwrap(), Some(published));
+        }
+    }
+
     fn params() -> UpdateParams {
         UpdateParams {
             target: Address::from_slice(&[0x22; 20]),
             lane: U256::from(7u64),
             chain_id: 1,
-            size_table: None,
         }
     }
 
@@ -1565,7 +1616,7 @@ mod tests {
             wide.header,
             hex("0x0000016e360001030001c6bf5263400000000000000000000000000000000000")
         );
-        assert_eq!(wide.ext, [vec![U256::exp10(40)], table.words()].concat());
+        assert_eq!(wide.ext, [&[U256::exp10(40)], table.words()].concat());
     }
 
     /// The per-side vector `PropAMMSizeTable.t.sol` stores byte for byte: the size-table quote
@@ -1574,8 +1625,8 @@ mod tests {
     #[test]
     fn a_table_per_side_matches_the_design_vector() {
         let charges = SizeCharges::by_side(
-            SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
-            SizeTable::parse("rest:3").unwrap(),
+            &SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
+            &SizeTable::parse("rest:3").unwrap(),
         )
         .unwrap();
         let quote = encode_quote(
@@ -1620,8 +1671,8 @@ mod tests {
             (header & !(U256::from(0xffu8) << FLAGS_SHIFT)) | (U256::from(flags) << FLAGS_SHIFT)
         };
         let charges = SizeCharges::by_side(
-            SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
-            SizeTable::parse("1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, rest:8").unwrap(),
+            &SizeTable::parse("10:0, 30:2, rest:5").unwrap(),
+            &SizeTable::parse("1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7, rest:8").unwrap(),
         )
         .unwrap();
         for mid in [U256::exp10(18), U256::exp10(40)] {
@@ -1632,7 +1683,7 @@ mod tests {
                     block: 9,
                     delta,
                     mid,
-                    table: Some(charges.clone()),
+                    table: Some(charges),
                 })
             );
             assert_eq!(
@@ -1662,15 +1713,11 @@ mod tests {
     }
 
     /// Both send paths build their transaction from `update_overrides`, which takes the gas
-    /// limit from the pair's table and leaves nothing for the SDK to fill in.
+    /// limit from the table the update carries and leaves nothing for the SDK to fill in.
     #[test]
-    fn update_overrides_carry_the_pairs_gas_limit_and_leave_nothing_to_fill() {
-        let table = Arc::new(steps("10:0, 30:2, rest:5"));
-        let with = UpdateParams {
-            size_table: Some(table.clone()),
-            ..params()
-        };
-        let o = update_overrides(&with, 3, 40, 2);
+    fn update_overrides_carry_the_tables_gas_limit_and_leave_nothing_to_fill() {
+        let table = steps("10:0, 30:2, rest:5");
+        let o = update_overrides(&params(), Some(&table), 3, 40, 2);
         assert_eq!(o.gas_limit, Some(update_gas_limit(Some(&table))));
         assert!(o.gas_limit > Some(UPDATE_GAS_LIMIT));
         assert_eq!(
@@ -1680,10 +1727,10 @@ mod tests {
                 o.max_priority_fee_per_gas,
                 o.chain_id
             ),
-            (Some(3), Some(40), Some(2), Some(with.chain_id))
+            (Some(3), Some(40), Some(2), Some(params().chain_id))
         );
         assert_eq!(
-            update_overrides(&params(), 3, 40, 2).gas_limit,
+            update_overrides(&params(), None, 3, 40, 2).gas_limit,
             Some(UPDATE_GAS_LIMIT)
         );
     }
@@ -1721,7 +1768,7 @@ mod tests {
                         block: 9,
                         delta,
                         mid,
-                        table: Some(t.clone()),
+                        table: Some(*t),
                     })
                 );
                 let mut extra = quote.ext.clone();
@@ -1790,33 +1837,26 @@ mod tests {
             };
             let table = (rows > 0).then(|| {
                 let first = SizeTable::parse(&text(rows, 0)).unwrap();
-                Arc::new(match second {
-                    0 => SizeCharges::both(first),
-                    _ => SizeCharges::by_side(first, SizeTable::parse(&text(second, 1)).unwrap())
+                match second {
+                    0 => SizeCharges::both(&first),
+                    _ => SizeCharges::by_side(&first, &SizeTable::parse(&text(second, 1)).unwrap())
                         .unwrap(),
-                })
+                }
             });
             assert_eq!(
                 table.as_ref().map_or(0, |t| t.words().len()),
                 rows.div_ceil(6) + second.div_ceil(6)
             );
-            let params = UpdateParams {
-                size_table: table.clone(),
-                ..params()
+            let quote = PricerOutput {
+                size_charges: table,
+                ..PricerOutput::new(U256::from(6u64) * U256::exp10(14), U256::exp10(40))
             };
-            let calldata = update_calldata(
-                &params,
-                &stamp(),
-                U256::from(6u64) * U256::exp10(14),
-                U256::exp10(40),
-                Some(u64::MAX),
-            )
-            .unwrap();
+            let calldata = update_calldata(&params(), &stamp(), &quote, Some(u64::MAX)).unwrap();
             // Priced as if no byte were zero: a pair's lane is a hash, and its prices and table
             // can fill their words.
             let tokens = 4 * calldata.len() as u64;
             let needed = 21_000 + (4 * tokens + measured).max(10 * tokens);
-            let limit = update_gas_limit(table.as_deref());
+            let limit = update_gas_limit(table.as_ref());
             let words = (rows.div_ceil(6) + second.div_ceil(6)) as u64;
             assert_eq!(
                 limit,
@@ -1835,12 +1875,12 @@ mod tests {
     #[test]
     fn the_gas_limit_counts_each_sides_words() {
         let table = |text: &str| SizeTable::parse(text).unwrap();
-        let sides = SizeCharges::by_side(table("rest:1"), table("rest:2")).unwrap();
+        let sides = SizeCharges::by_side(&table("rest:1"), &table("rest:2")).unwrap();
         assert_eq!(
             update_gas_limit(Some(&sides)),
             UPDATE_GAS_LIMIT + 2 * 25_000
         );
-        let both = SizeCharges::both(table("10:0, 20:1, 30:2, 40:3, 50:4, rest:5"));
+        let both = SizeCharges::both(&table("10:0, 20:1, 30:2, 40:3, 50:4, rest:5"));
         assert_eq!(update_gas_limit(Some(&both)), UPDATE_GAS_LIMIT + 25_000);
         assert_eq!(update_gas_limit(None), UPDATE_GAS_LIMIT);
     }
@@ -1848,8 +1888,10 @@ mod tests {
     /// Unpriceable input fails the calldata rather than encoding a quote PropAMM reverts on.
     #[test]
     fn update_calldata_fails_closed() {
-        assert!(update_calldata(&params(), &stamp(), U256::exp10(18), U256::one(), None).is_err());
-        assert!(update_calldata(&params(), &stamp(), U256::zero(), U256::zero(), None).is_err());
+        for (delta, mid) in [(U256::exp10(18), U256::one()), (U256::zero(), U256::zero())] {
+            let quote = PricerOutput::new(delta, mid);
+            assert!(update_calldata(&params(), &stamp(), &quote, None).is_err());
+        }
     }
 
     #[test]

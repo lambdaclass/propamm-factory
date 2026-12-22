@@ -128,6 +128,8 @@ pub enum BlockOutcome {
         delta: U256,
         /// The mid, likewise.
         mid: U256,
+        /// The size charges the quote carried, the pricer's or else the pair's.
+        size_charges: Option<crate::pricing::SizeCharges>,
     },
     /// Nothing stood for the block.
     #[non_exhaustive]

@@ -835,7 +835,7 @@ pub(crate) fn check_source_keys(raw: &RawPair) -> Result<()> {
 
 /// A pair's size charges: `size_charges` on both sides, and `size_charges_selling_base` or
 /// `size_charges_buying_base` in its place on the side it names. `base_is_token1` says which
-/// lane side that is: takers selling token0 are side 0.
+/// lane side that is ([`SizeCharges::by_base`]).
 fn parse_size_charges(
     raw: &RawPair,
     base_is_token1: bool,
@@ -853,16 +853,9 @@ fn parse_size_charges(
         parse("size_charges_buying_base", &raw.size_charges_buying_base)?.or_else(|| both.clone());
     match (selling, buying) {
         (None, None) => Ok(None),
-        (Some(selling), Some(buying)) => {
-            let (side0, side1) = if base_is_token1 {
-                (buying, selling)
-            } else {
-                (selling, buying)
-            };
-            SizeCharges::by_side(side0, side1)
-                .map(Some)
-                .wrap_err_with(|| format!("{at}: invalid size charges"))
-        }
+        (Some(selling), Some(buying)) => SizeCharges::by_base(&selling, &buying, base_is_token1)
+            .map(Some)
+            .wrap_err_with(|| format!("{at}: invalid size charges")),
         _ => bail!(
             "{at}: size_charges_selling_base and size_charges_buying_base set one side's table; \
              the other side needs its own, or size_charges for it"
@@ -2191,23 +2184,20 @@ sources = [
         let both = "size_charges = \"10:0, rest:5\"\n";
         let selling = "size_charges_selling_base = \"2:0, rest:50\"\n";
         let buying = "size_charges_buying_base = \"rest:1\"\n";
-        let tables = |body: String| {
-            parse_config(&pair_with(&body), 18).unwrap().pairs[0]
-                .size_table
-                .clone()
-        };
+        let tables =
+            |body: String| parse_config(&pair_with(&body), 18).unwrap().pairs[0].size_table;
 
         assert_eq!(
             tables(format!("{both}{selling}")),
-            Some(SizeCharges::by_side(parse("10:0, rest:5"), parse("2:0, rest:50")).unwrap())
+            Some(SizeCharges::by_side(&parse("10:0, rest:5"), &parse("2:0, rest:50")).unwrap())
         );
         assert_eq!(
             tables(format!("{selling}{buying}")),
-            Some(SizeCharges::by_side(parse("rest:1"), parse("2:0, rest:50")).unwrap())
+            Some(SizeCharges::by_side(&parse("rest:1"), &parse("2:0, rest:50")).unwrap())
         );
         assert_eq!(
             tables(format!("{both}{buying}")),
-            Some(SizeCharges::by_side(parse("rest:1"), parse("10:0, rest:5")).unwrap())
+            Some(SizeCharges::by_side(&parse("rest:1"), &parse("10:0, rest:5")).unwrap())
         );
         // A side set to what `size_charges` says is one table.
         assert_eq!(
@@ -2224,7 +2214,7 @@ sources = [
         );
         assert_eq!(
             parse_config(&usdc_base, 18).unwrap().pairs[0].size_table,
-            Some(SizeCharges::by_side(parse("2:0, rest:50"), parse("rest:1")).unwrap())
+            Some(SizeCharges::by_side(&parse("2:0, rest:50"), &parse("rest:1")).unwrap())
         );
 
         // Written back as written.

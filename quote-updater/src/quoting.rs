@@ -40,6 +40,7 @@ use crate::{
     head::{self, Head},
     landing_label,
     metrics::{BuilderMetrics, Metrics, PairMetrics, PublishAction, RpcCall, timed},
+    pricing::{PricerOutput, SizeCharges},
     quote_id, runway_check,
     supervisor::Shutdown,
     unquoted,
@@ -56,16 +57,16 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// actually guarantees the withdraw — so it is short enough not to delay the halt.
 const HALT_REPORT_GRACE: Duration = Duration::from_millis(500);
 
-/// The most prices one block's read-back remembers as this pair's own: one per price move,
+/// The most quotes one block's read-back remembers as this pair's own: one per price move,
 /// so a few hundred at the fastest a liquid pair requotes through a block, and this many
 /// only when no block comes for a long while.
 const MAX_SIGNED_PER_BLOCK: usize = 4096;
 
-/// Adds `quote` to the prices signed for the block. With no block coming at all (an RPC
+/// Adds `quote` to those signed for the block. With no block coming at all (an RPC
 /// outage, a halted chain) the set would take every price move for as long as that lasted,
 /// so a new price past the bound starts it over, and the key's nonce attributes an older
 /// one instead (see `verify_landed`).
-fn record_signed(signed: &mut HashSet<(U256, U256)>, quote: (U256, U256)) {
+fn record_signed(signed: &mut HashSet<PricerOutput>, quote: PricerOutput) {
     if !signed.contains(&quote) && signed.len() >= MAX_SIGNED_PER_BLOCK {
         signed.clear();
     }
@@ -743,6 +744,7 @@ pub enum Quoted {
     Price {
         delta: U256,
         mid: U256,
+        size_charges: Option<SizeCharges>,
         max_ts: u64,
         /// The last signed quote's id, when `quote_id` is on.
         quote_id: Option<u64>,
@@ -898,12 +900,16 @@ impl BlockSummary {
             Quoted::Price {
                 delta,
                 mid,
+                size_charges,
                 max_ts,
                 quote_id,
             } => {
+                let table = size_charges.map_or(String::new(), |table| {
+                    format!(" size charges {}", table.describe())
+                });
                 let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
                 format!(
-                    "quoting block {}: delta {delta}, mid {mid}, maxTs {max_ts}{id}",
+                    "quoting block {}: delta {delta}, mid {mid}, maxTs {max_ts}{table}{id}",
                     self.block_number
                 )
             }
@@ -1038,7 +1044,7 @@ pub struct PublishGate {
     /// skipped while the price stays there. Reset every block (each needs its own
     /// signature) and on withdraw (the quote is gone at the builders, so "unchanged"
     /// must not swallow the resumption).
-    quoted: Option<(U256, U256)>,
+    quoted: Option<PricerOutput>,
     /// Why this block is withdrawn, if it is. Set once per episode — the builders'
     /// own tickers keep the retraction in force — and the first reason wins the
     /// block header.
@@ -1067,7 +1073,7 @@ pub struct Decision {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     /// Sign and send Command::Quote, then report back via `published` on success.
-    Publish((U256, U256)),
+    Publish(PricerOutput),
     /// Send Command::Withdraw for the current target block: an episode just began.
     Withdraw,
     /// Withdraw and stop this pair for good: the lane's latch tripped. Distinct from
@@ -1148,7 +1154,7 @@ impl PublishGate {
     /// withdraw that `drive` would treat as "wait for the price to come back". `drive`
     /// returns on the first Halt today, but that is a property of one caller, not of the
     /// guard.
-    pub fn decide(&mut self, price: Result<(U256, U256)>) -> Decision {
+    pub fn decide(&mut self, price: Result<PricerOutput>) -> Decision {
         if let Some(trip) = self.latch.tripped() {
             let reason = trip.reason.clone();
             return self.halt(&reason);
@@ -1195,7 +1201,7 @@ impl PublishGate {
     /// reference tied to delivery would freeze whenever nothing reached the wire, and
     /// ordinary drift measured against a stale price would then halt a lane whose feed
     /// was fine.
-    pub fn published(&mut self, quote: (U256, U256)) {
+    pub fn published(&mut self, quote: PricerOutput) {
         self.quoted = Some(quote);
         self.withdrawn = None;
     }
@@ -1209,7 +1215,7 @@ impl PublishGate {
     }
 
     /// What this block has standing, for its header line.
-    pub fn quoted(&self) -> Option<(U256, U256)> {
+    pub fn quoted(&self) -> Option<PricerOutput> {
         self.quoted
     }
 
@@ -1221,7 +1227,7 @@ impl PublishGate {
     /// Neither of the ordinary paths announces anything: a publish and a withdraw are the
     /// steady state, and the per-block summary already reports them. Only a trip has a
     /// transition worth a line of its own, and it builds its own `Decision` in `halt`.
-    fn publish(&mut self, quote: (U256, U256)) -> Decision {
+    fn publish(&mut self, quote: PricerOutput) -> Decision {
         let action = if self.quoted == Some(quote) {
             Action::Nothing
         } else {
@@ -1278,6 +1284,8 @@ async fn drive(
     let mut carried = BlockSummary::new(0, names);
     let mut landings = LandingTracker::default();
     let mut blocks_seen = 0u64;
+    // The size charges of the last update signed, which set what the next will cost.
+    let mut size_charges = live.values.size_table();
     // Shared with whatever restarts this loop, so the latch is not reset by the failure it
     // is meant to see through. Still per pair, so a trip withdraws this lane's quote and
     // leaves the others quoting.
@@ -1336,7 +1344,7 @@ async fn drive(
                 signer_address,
                 balance,
                 Some(U256::from(stamp.parent_base_fee)),
-                crate::update::update_gas_limit(live.values.size_table().as_deref()),
+                crate::update::update_gas_limit(size_charges.as_ref()),
             );
             if let Some(alert) = check.alert {
                 tracing::warn!("[{label}] {alert}");
@@ -1350,11 +1358,11 @@ async fn drive(
         let mut summary = carried.carry_over(target_block);
         gate.begin_block();
         let mut halted = false;
-        // Every (delta, mid) signed for this block, under any stamp: a builder may include
+        // Every quote signed for this block, under any stamp: a builder may include
         // any of them, and the read-back after the block tells a price that is one of these
         // from one that another key wrote (see `verify_landed`). Dropped with the block, and
         // bounded by `MAX_SIGNED_PER_BLOCK`.
-        let mut signed: HashSet<(U256, U256)> = HashSet::new();
+        let mut signed: HashSet<PricerOutput> = HashSet::new();
         // The id of the last quote signed for this block, for the summary line.
         let mut block_quote_id: Option<u64> = None;
         // The latest block once this target has passed — the next target's parent —
@@ -1390,7 +1398,7 @@ async fn drive(
             // Kept beside the decision: if this tick's price is the one that goes out, the
             // recorder gets the working behind it.
             let priced = price.as_ref().ok().copied();
-            let decision = gate.decide(price.map(|p| (p.delta, p.mid)).map_err(Into::into));
+            let decision = gate.decide(price.map(|p| p.quote).map_err(Into::into));
             // One counter over all four actions, recorded on every tick regardless of which
             // arm below runs: the count of `Nothing` ticks is itself useful (a lane sitting
             // idle vs. one that stopped emitting entirely), and a per-arm `inc()` scattered
@@ -1433,13 +1441,14 @@ async fn drive(
                         params,
                         stamp,
                         nonce,
-                        quote,
+                        &quote,
                         quote_id,
                     )
                     .await
                     {
                         Ok(raw_tx) => {
                             gate.published(quote);
+                            size_charges = quote.size_charges;
                             record_signed(&mut signed, quote);
                             block_quote_id = quote_id;
                             // Set only here, after a successful sign and send: a failed
@@ -1448,18 +1457,18 @@ async fn drive(
                             // failure would claim a price went out that never did.
                             live.metrics
                                 .published_delta
-                                .set(crate::feed::scaled_to_f64(quote.0, opts.price_decimals));
+                                .set(crate::feed::scaled_to_f64(quote.delta, opts.price_decimals));
                             live.metrics
                                 .published_mid
-                                .set(crate::feed::scaled_to_f64(quote.1, opts.price_decimals));
+                                .set(crate::feed::scaled_to_f64(quote.mid, opts.price_decimals));
                             // What went out and what it was priced from, for the recorder,
                             // with the pricer's diagnostics as of this tick.
                             if let Some(recorder) = &opts.recorder {
                                 let to_f64 =
                                     |v: U256| crate::feed::scaled_to_f64(v, opts.price_decimals);
                                 let feed_mid = priced
-                                    .filter(|p| (p.delta, p.mid) == quote)
-                                    .map_or(quote.1, |p| p.feed_mid);
+                                    .filter(|p| p.quote == quote)
+                                    .map_or(quote.mid, |p| p.feed_mid);
                                 recorder.quote(crate::record::QuoteRow {
                                     prop_amm: opts.target,
                                     lane: live.pair.lane,
@@ -1467,8 +1476,9 @@ async fn drive(
                                     block: target_block,
                                     ts: wall_clock_secs() as i64,
                                     feed_mid: to_f64(feed_mid),
-                                    published_mid: to_f64(quote.1),
-                                    delta: to_f64(quote.0),
+                                    published_mid: to_f64(quote.mid),
+                                    delta: to_f64(quote.delta),
+                                    size_charges: quote.size_charges,
                                     terms: crate::record::terms_from(&source.diagnostics_now()),
                                 });
                             }
@@ -1641,9 +1651,10 @@ async fn drive(
             }
         }
         let rendered = match (gate.quoted(), gate.withdrawn_reason()) {
-            (Some((delta, mid)), _) => Quoted::Price {
-                delta,
-                mid,
+            (Some(quote), _) => Quoted::Price {
+                delta: quote.delta,
+                mid: quote.mid,
+                size_charges: quote.size_charges,
                 max_ts: stamp.ts,
                 quote_id: block_quote_id,
             },
@@ -1666,9 +1677,15 @@ async fn drive(
                 pair: label.to_string(),
                 block: target_block,
                 outcome: match &rendered {
-                    Quoted::Price { delta, mid, .. } => crate::observe::BlockOutcome::Quoted {
+                    Quoted::Price {
+                        delta,
+                        mid,
+                        size_charges,
+                        ..
+                    } => crate::observe::BlockOutcome::Quoted {
                         delta: *delta,
                         mid: *mid,
+                        size_charges: *size_charges,
                     },
                     Quoted::Withdrawn(reason) => crate::observe::BlockOutcome::Withdrawn {
                         reason: reason.clone(),
@@ -2192,7 +2209,7 @@ mod tests {
     /// new one past the bound starts the set over.
     #[test]
     fn the_signed_prices_are_bounded_and_a_repeat_keeps_them() {
-        let quote = |n: usize| (U256::from(5), U256::from(n + 1));
+        let quote = |n: usize| PricerOutput::new(U256::from(5), U256::from(n + 1));
         let mut signed = HashSet::new();
         for n in 0..MAX_SIGNED_PER_BLOCK {
             record_signed(&mut signed, quote(n));
@@ -2496,7 +2513,7 @@ mod tests {
         let rpc = MockRpc::spawn(100).await;
         let b = mock::spawn(mock::Behaviour::Ack).await;
         let table = crate::size_table::SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
-        let values = fixed_values().with_size_table(Some(Arc::new(table.clone())));
+        let values = fixed_values().with_size_table(table);
         let pair = spawn_pair(&rpc, &[&b], values);
         assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");
         let update = crate::update::stamped(&b.received()[0].tx);
@@ -2504,7 +2521,7 @@ mod tests {
             (update.delta, update.mid),
             (U256::from(5u64), U256::exp10(18))
         );
-        assert_eq!(update.table, Some(table.clone()));
+        assert_eq!(update.table, Some(table));
         assert_eq!(
             update.gas_limit,
             crate::update::update_gas_limit(Some(&table))
@@ -2518,6 +2535,93 @@ mod tests {
         let update = crate::update::stamped(&plain.received()[0].tx);
         assert_eq!(update.table, None);
         assert_eq!(update.gas_limit, crate::update::UPDATE_GAS_LIMIT);
+        pair.shutdown().await;
+    }
+
+    /// A pricer's own table is signed in place of the pair's, at its own gas limit, and again
+    /// when only it changes; whichever of them a builder includes reads back as this pair's.
+    #[tokio::test]
+    async fn a_table_computed_each_tick_is_signed_and_any_version_lands() {
+        use crate::pricing::{BuildCtx, Diagnostics, LandingOutcome, Pricer, Refusal, TickCtx};
+
+        #[derive(Clone)]
+        struct Gives(Arc<std::sync::Mutex<Option<SizeCharges>>>);
+        impl Pricer for Gives {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput {
+                    size_charges: *self.0.lock().unwrap(),
+                    ..PricerOutput::new(U256::from(5u64), U256::exp10(18))
+                })
+            }
+        }
+        async fn quoted_under(b: &mock::Mock, table: SizeCharges) -> crate::update::Stamped {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let last = b.received().pop().filter(|update| !update.tx.is_empty());
+                    let last = last.map(|update| crate::update::stamped(&update.tx));
+                    match last.filter(|update| update.table == Some(table)) {
+                        Some(update) => return update,
+                        None => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("nothing quoted under {table:?}"))
+        }
+
+        let own = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
+        let mut shape = crate::testing::pair_with(false, 6);
+        shape.size_table = Some(own);
+        let ctx = BuildCtx::new(shape.clone());
+        let mut landings = ctx.landings();
+        let gives = Gives(Arc::default());
+        let (market, rx) = watch::channel(Some(sample(U256::exp10(18))));
+        let values = ValueSource::new(
+            Box::new(gives.clone()),
+            "gives",
+            Some(rx),
+            Arc::new(shape),
+            crate::update::Bound::none(),
+        )
+        .with_landings(ctx.landings_sender());
+
+        let rpc = MockRpc::spawn(100).await;
+        let b = mock::spawn(mock::Behaviour::Ack).await;
+        let pair = spawn_pair(&rpc, &[&b], values);
+        let first = quoted_under(&b, own).await;
+        assert_eq!(first.gas_limit, crate::update::UPDATE_GAS_LIMIT + 25_000);
+
+        let table = |text: &str| crate::pricing::SizeTable::parse(text).unwrap();
+        let cut = SizeCharges::by_side(&table("4:0, rest:100"), &table("rest:2")).unwrap();
+        *gives.0.lock().unwrap() = Some(cut);
+        market.send_replace(Some(sample(U256::exp10(18))));
+        let second = quoted_under(&b, cut).await;
+        assert_eq!((second.delta, second.mid), (first.delta, first.mid));
+        assert_eq!(second.block, first.block);
+        assert_eq!(second.gas_limit, crate::update::UPDATE_GAS_LIMIT + 50_000);
+
+        // The mock's nonce never moves, so only a quote found among those signed reads as this
+        // key's landing.
+        for (block, included, landing) in [
+            (101, own, LandingOutcome::Landed),
+            (102, cut, LandingOutcome::Landed),
+            (103, own, LandingOutcome::Foreign),
+        ] {
+            let held = crate::update::encode_quote(block, first.delta, first.mid, Some(&included))
+                .unwrap();
+            rpc.set_latest_quote(held.header, held.ext);
+            rpc.set_head(block);
+            let report = tokio::time::timeout(Duration::from_secs(5), landings.next())
+                .await
+                .expect("a report for the block")
+                .expect("the lane is up");
+            assert_eq!(
+                (report.block, report.landing),
+                (block, landing),
+                "{included:?}"
+            );
+            assert!(wait_for_block(&b, block + 1, Duration::from_secs(5)).await);
+        }
         pair.shutdown().await;
     }
 
@@ -3568,6 +3672,7 @@ mod tests {
         let rendered = summary.render(&Quoted::Price {
             delta: U256::from(500_000_000_000_000u64),
             mid: U256::exp10(18),
+            size_charges: None,
             max_ts: 1_755_000_012,
             quote_id: None,
         });
@@ -3578,6 +3683,7 @@ mod tests {
         let with_id = summary.render(&Quoted::Price {
             delta: U256::from(500_000_000_000_000u64),
             mid: U256::exp10(18),
+            size_charges: None,
             max_ts: 1_755_000_012,
             quote_id: Some(0xDEAD_BEEF_0000_0001),
         });
@@ -3646,6 +3752,7 @@ mod tests {
             .render(&Quoted::Price {
                 delta: U256::zero(),
                 mid: U256::one(),
+                size_charges: None,
                 max_ts: 1,
                 quote_id: None,
             })
@@ -3934,7 +4041,7 @@ mod tests {
     fn sample_6dp(mid: u64) -> crate::feed::PriceSample {
         crate::feed::PriceSample {
             delta: U256::from(500),
-            mid: scaled(mid).1,
+            mid: scaled(mid).mid,
             at: std::time::Instant::now(),
             wall: std::time::SystemTime::now(),
             divergence: U256::zero(),
@@ -4001,7 +4108,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4233,7 +4339,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4379,7 +4484,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4619,7 +4723,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4734,7 +4837,7 @@ mod tests {
             },
             // `Static`, like the out-of-band test above, so the price is available on the
             // very first pass with no feed task and no timing dependency of its own.
-            values: ValueSource::fixed_for_tests(U256::one(), scaled(100).1, 6),
+            values: ValueSource::fixed_for_tests(U256::one(), scaled(100).mid, 6),
             latch: crate::guard::Latch::new(),
             armed: false,
             guard_kinds: Vec::new(),
@@ -4747,7 +4850,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -4919,7 +5021,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -5074,7 +5175,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -5162,7 +5262,7 @@ mod tests {
         let lane = U256::from(7);
         // What a custom pricer's build gets: the feed is taken from the context, and the
         // context's sender goes into the lane's source, as `build_custom` wires it.
-        let values = ValueSource::fixed_for_tests(U256::one(), scaled(100).1, 6);
+        let values = ValueSource::fixed_for_tests(U256::one(), scaled(100).mid, 6);
         let ctx = BuildCtx::new(values.pair_for_tests().as_ref().clone());
         let feed = ctx.landings();
         let values = values.with_landings(ctx.landings_sender());
@@ -5199,7 +5299,6 @@ mod tests {
             target: Address::from_slice(&[0x99; 20]),
             lane,
             chain_id: 31337,
-            size_table: None,
         };
         let opts = SendOpts {
             target: params.target,
@@ -5326,7 +5425,7 @@ mod tests {
         let mut j = judge.lock().unwrap();
         for mid in mids {
             let sample =
-                CompositeSample::new(at, scaled(*mid).1, U256::zero(), false, 6, Vec::new());
+                CompositeSample::new(at, scaled(*mid).mid, U256::zero(), false, 6, Vec::new());
             if let Verdict::Trip(reason) = j
                 .guard
                 .assess(&sample, &mut crate::pricing::Diagnostics::new(0))
@@ -5389,12 +5488,12 @@ mod tests {
         );
     }
 
-    fn scaled(value: u64) -> (U256, U256) {
-        (U256::from(1), U256::from(value) * U256::exp10(6))
+    fn scaled(value: u64) -> PricerOutput {
+        PricerOutput::new(U256::from(1), U256::from(value) * U256::exp10(6))
     }
 
-    fn pair(delta: u64, mid: u64) -> (U256, U256) {
-        (U256::from(delta), U256::from(mid))
+    fn pair(delta: u64, mid: u64) -> PricerOutput {
+        PricerOutput::new(U256::from(delta), U256::from(mid))
     }
 
     /// The dedup cache: the tasks requote the standing command themselves, so an
@@ -5412,6 +5511,22 @@ mod tests {
             gate.decide(Ok(pair(1, 101))).action,
             Action::Publish(pair(1, 101))
         );
+    }
+
+    /// The size charges are part of what is standing: new ones at an unchanged price are
+    /// signed like a new price, and the same ones again are not.
+    #[test]
+    fn new_size_charges_at_the_same_price_publish_and_unchanged_ones_are_skipped() {
+        let under = |text: &str| pair(1, 100).with_size_charges(SizeCharges::parse(text).unwrap());
+        let mut gate = fresh_gate();
+        gate.published(under("10:0, rest:5"));
+        assert_eq!(
+            gate.decide(Ok(under("10:0, rest:5"))).action,
+            Action::Nothing
+        );
+        for next in [under("9.9999:0, rest:5"), pair(1, 100)] {
+            assert_eq!(gate.decide(Ok(next)).action, Action::Publish(next));
+        }
     }
 
     /// A failed signing attempt (an RPC blip) must retry on the next tick, so it must not
@@ -5682,7 +5797,7 @@ mod tests {
     #[test]
     fn every_gate_action_maps_to_its_own_label() {
         assert_eq!(
-            action_label(&Action::Publish((U256::one(), U256::one()))),
+            action_label(&Action::Publish(pair(1, 1))),
             PublishAction::Publish
         );
         assert_eq!(action_label(&Action::Withdraw), PublishAction::Withdraw);

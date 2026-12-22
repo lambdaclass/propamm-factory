@@ -15,7 +15,9 @@ use crate::{
     feed,
     kinds::Kinds,
     metrics, preflight,
-    pricing::{BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, TickCtx},
+    pricing::{
+        BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, PricerOutput, TickCtx,
+    },
     record,
     tasks::Tasks,
     update::{Bound, UpdateParams, ValueSource},
@@ -228,14 +230,12 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// What every update this pair sends to `target` is signed with: its lane and its size
-    /// table, which both send paths take from here.
+    /// What every update this pair sends to `target` is signed with, whatever its quote.
     pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
         UpdateParams {
             target,
             lane: self.pair.lane,
             chain_id,
-            size_table: self.values.size_table(),
         }
     }
 }
@@ -257,7 +257,7 @@ pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Add
             .feeds
             .as_ref()
             .and_then(|feeds| feeds.checks.max_divergence),
-        size_table: resolved.size_table.clone(),
+        size_table: resolved.size_table,
     }
 }
 
@@ -624,9 +624,7 @@ pub(crate) async fn build_live(
             table.describe()
         );
     }
-    let values = values
-        .with_guards(latch.clone(), quote_guards)
-        .with_size_table(resolved.size_table.clone().map(Arc::new));
+    let values = values.with_guards(latch.clone(), quote_guards);
     Ok(Built {
         live: Live {
             halt: Default::default(),
@@ -728,7 +726,7 @@ pub(crate) fn all_or_none<T>(results: Vec<(String, Result<T>)>) -> Result<Vec<T>
     Ok(values)
 }
 
-/// One `--check` row from a pricer's `preview`: the `(delta, mid)` it would publish or why
+/// One `--check` row from a pricer's `preview`: the quote it would publish or why
 /// not, and the note it left for the row. `sample` is the pair's market, if it has one;
 /// `diagnostics` is how many its build declared, so the buffer has the slots the run's has
 /// and a pricer reading back what it set sees the same here.
@@ -742,7 +740,7 @@ pub(crate) fn preview_row(
     sample: Option<&feed::PriceSample>,
     shape: &PairShape,
     diagnostics: usize,
-) -> (Result<(U256, U256), String>, Option<String>) {
+) -> (Result<PricerOutput, String>, Option<String>) {
     let market = sample.map(|sample| Market::from_sample(sample, shape));
     let tick = TickCtx::new(std::time::Instant::now(), market.as_ref(), shape);
     let mut out = Diagnostics::new(diagnostics);
@@ -760,10 +758,14 @@ pub(crate) fn preview_row(
             .and_then(|priced| {
                 let divergence = sample.map_or_else(U256::zero, |sample| sample.divergence);
                 crate::pricing::backstop(priced, market.as_ref(), shape)
-                    .and_then(|()| band.check(priced.mid))
-                    .and_then(|()| market.as_ref().map_or(Ok(()), |m| band.check_market(m.mid)))
-                    .and_then(|()| crate::pricing::agreement(priced, divergence, shape))
-                    .map(|()| (priced.delta, priced.mid))
+                    .and_then(|quote| {
+                        band.check(quote.mid)?;
+                        if let Some(market) = &market {
+                            band.check_market(market.mid)?;
+                        }
+                        crate::pricing::agreement(quote, divergence, shape)?;
+                        Ok(quote)
+                    })
                     .map_err(|unusable| unusable.to_string())
             }),
         Err(payload) => Err(format!(
@@ -854,7 +856,7 @@ pub(crate) async fn collect_prices(
                     .feeds
                     .as_ref()
                     .and_then(|feeds| feeds.checks.max_divergence),
-                size_table: spec.size_table.clone(),
+                size_table: spec.size_table,
             };
             let mut venues = Vec::new();
             // The diagnostics the pair's pricer declared in its build, for its quote guards
@@ -1459,13 +1461,12 @@ mod tests {
         };
         let table = crate::size_table::SizeCharges::parse("10:1, rest:5").unwrap();
 
-        let with = build(Some(table.clone())).await;
-        assert_eq!(with.values.size_table().as_deref(), Some(&table));
+        let with = build(Some(table)).await;
+        assert_eq!(with.values.size_table(), Some(table));
         let err = with.values.current_detailed(&with.pair.band).unwrap_err();
         assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
 
         let params = with.update_params(Address::repeat_byte(9), 5);
-        assert_eq!(params.size_table.as_deref(), Some(&table));
         assert_eq!(
             (params.target, params.lane, params.chain_id),
             (Address::repeat_byte(9), U256::from(7), 5)
@@ -1473,7 +1474,6 @@ mod tests {
 
         let without = build(None).await;
         assert_eq!(without.values.size_table(), None);
-        assert_eq!(without.update_params(Address::zero(), 1).size_table, None);
         without
             .values
             .current_detailed(&without.pair.band)
@@ -1660,7 +1660,7 @@ mod tests {
         );
         let mut fixed = crate::pricing::FixedPricer::for_tests(delta, mid);
         let (row, _) = preview_row(&mut fixed, Some(&market(U256::exp10(18))), &shape, 0);
-        assert_eq!(row, Ok((delta, mid)));
+        assert_eq!(row, Ok(PricerOutput::new(delta, mid)));
         let depegged = market(U256::from(970_000_000_000_000_000u64));
         let (row, _) = preview_row(&mut fixed, Some(&depegged), &shape, 0);
         let refused = row.expect_err("the market has left the band");
@@ -1902,10 +1902,10 @@ mod tests {
         impl Pricer for Vaulted {
             fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
                 let reading = self.inventory.latest();
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: U256::from(reading.base as u64) * U256::exp10(18),
-                })
+                Ok(PricerOutput::new(
+                    U256::one(),
+                    U256::from(reading.base as u64) * U256::exp10(18),
+                ))
             }
         }
 
@@ -1960,7 +1960,7 @@ mod tests {
             let priced = values
                 .current_detailed(&config::MidBand::default())
                 .unwrap();
-            assert_eq!(priced.mid, U256::exp10(18) * U256::exp10(18));
+            assert_eq!(priced.quote.mid, U256::exp10(18) * U256::exp10(18));
             assert!(
                 rpc.calls("eth_call").len() >= 5,
                 "decimals twice, vaultFor, balanceOf twice: {} calls",
@@ -2431,10 +2431,7 @@ mod tests {
             ) -> Result<PricerOutput, Refusal> {
                 self.n += 1.0;
                 out.set(&self.calls, self.n);
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 
@@ -2470,7 +2467,7 @@ mod tests {
                 .current_detailed(&config::MidBand::default())
                 .unwrap();
             assert_eq!(
-                (priced.delta, priced.mid, priced.feed_mid),
+                (priced.quote.delta, priced.quote.mid, priced.feed_mid),
                 (U256::one(), two(), two())
             );
             let text = metrics.render().unwrap();
@@ -2545,10 +2542,7 @@ mod tests {
                 if !std::mem::replace(&mut self.0, true) {
                     panic!("first tick");
                 }
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 
@@ -2600,10 +2594,7 @@ mod tests {
 
         impl Pricer for Idle {
             fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 

@@ -17,6 +17,7 @@ use crate::{
     landing::{decode_latest_quote, latest_quote_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
+    pricing::PricerOutput,
     quote_id, record,
     rpc::{bounded, call_view, raw_rpc},
     update::{self, BLOCK_TIME_SECS, UpdateParams, UpdateStamp, next_block_max_fee},
@@ -59,7 +60,7 @@ pub(crate) async fn push_update(
             return Err(err.into());
         }
     };
-    let (delta, mid) = (priced.delta, priced.mid);
+    let quote = priced.quote;
     let signer = &live.pair.signer;
     let params = live.update_params(opts.target, opts.chain_id);
 
@@ -95,7 +96,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
-            update::update_gas_limit(live.values.size_table().as_deref()),
+            update::update_gas_limit(quote.size_charges.as_ref()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -133,7 +134,7 @@ pub(crate) async fn push_update(
     }
 
     let quote_id = opts.quote_id.then(quote_id::mint);
-    let calldata = update::update_calldata(&params, &stamp, delta, mid, quote_id)?;
+    let calldata = update::update_calldata(&params, &stamp, &quote, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -159,6 +160,7 @@ pub(crate) async fn push_update(
         calldata.into(),
         update::update_overrides(
             &params,
+            quote.size_charges.as_ref(),
             nonce,
             next_block_max_fee(parent_base_fee, priority_fee),
             priority_fee,
@@ -192,14 +194,7 @@ pub(crate) async fn push_update(
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
     if let Err(err) = confirm_and_verify(
-        client,
-        live,
-        opts,
-        &params,
-        tx_hash,
-        &stamp,
-        (delta, mid),
-        quote_id,
+        client, live, opts, &params, tx_hash, &stamp, &quote, quote_id,
     )
     .await
     {
@@ -220,8 +215,9 @@ pub(crate) async fn push_update(
             block: parent.header.number + 1,
             ts: update::wall_clock_secs() as i64,
             feed_mid: to_f64(priced.feed_mid),
-            published_mid: to_f64(mid),
-            delta: to_f64(delta),
+            published_mid: to_f64(quote.mid),
+            delta: to_f64(quote.delta),
+            size_charges: quote.size_charges,
             terms: record::terms_from(&live.values.diagnostics_now()),
         });
     }
@@ -264,7 +260,7 @@ async fn confirm_and_verify(
     params: &UpdateParams,
     tx_hash: H256,
     stamp: &UpdateStamp,
-    (delta, mid): (U256, U256),
+    quote: &PricerOutput,
     quote_id: Option<u64>,
 ) -> Result<()> {
     let label = &live.pair.label;
@@ -307,9 +303,9 @@ async fn confirm_and_verify(
     let got = update::decode_quote(header, &ext);
     let want = Some(update::StoredQuote {
         block: stamp.block,
-        delta,
-        mid,
-        table: params.size_table.as_deref().cloned(),
+        delta: quote.delta,
+        mid: quote.mid,
+        table: quote.size_charges,
     });
     if got != want {
         return Err(PostSendFailure {
@@ -327,13 +323,15 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
-    let table = params.size_table.as_ref().map_or(String::new(), |table| {
+    let table = quote.size_charges.map_or(String::new(), |table| {
         format!(" size charges {}", table.describe())
     });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{table}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {}, mid {} for block {}{table}{id}",
         params.target,
         params.lane,
+        quote.delta,
+        quote.mid,
         stamp.block
     );
     Ok(())
@@ -468,75 +466,102 @@ mod tests {
         );
     }
 
-    /// Node mode sends a pair with a size table at the gas limit its table needs, not the
-    /// default: the limit read back from the transaction it hands the node.
+    /// Node mode sends an update at the gas limit its own table needs, not the default nor the
+    /// pair's table's: the limit read back from the transaction it hands the node.
     #[tokio::test]
     async fn node_mode_sends_at_the_size_tables_gas_limit() {
-        use crate::{rpc_mock::MockRpc, size_table::SizeCharges};
+        use crate::{
+            pricing::{BuildCtx, Diagnostics, Pricer, Refusal, SizeCharges, SizeTable, TickCtx},
+            rpc_mock::MockRpc,
+        };
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 
-        let rpc = MockRpc::spawn(100).await;
-        let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
-        let table = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
+        struct Computed(SizeCharges);
+        impl Pricer for Computed {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::exp10(14), U256::exp10(18)).with_size_charges(self.0))
+            }
+        }
+
+        let own = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let computed = SizeCharges::by_side(&table("4:0, rest:100"), &table("rest:2")).unwrap();
+        let mut kinds = crate::kinds::Kinds::shipped();
+        kinds.insert(
+            "computed",
+            crate::kinds::fn_factory(move |_: toml::Table, _: &mut BuildCtx| {
+                Ok(Computed(computed))
+            }),
+        );
         let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
-        let resolved = ResolvedPair {
-            pair: Pair {
-                tokens: (
-                    Address::from_slice(&[0xa0; 20]),
-                    Address::from_slice(&[0xda; 20]),
-                ),
-                lane: U256::from(9),
-                signer: Signer::from(LocalSigner::new(secret)),
-                label: "NODE/TABLE".to_owned(),
-                band: config::MidBand {
-                    min: None,
-                    max: None,
+        for (pricing, table, words) in [
+            (PricingSpec::fixed_for_tests("1", "0.0001"), own, 1),
+            (PricingSpec::for_tests("computed", &[]), computed, 2),
+        ] {
+            let rpc = MockRpc::spawn(100).await;
+            let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+            let resolved = ResolvedPair {
+                pair: Pair {
+                    tokens: (
+                        Address::from_slice(&[0xa0; 20]),
+                        Address::from_slice(&[0xda; 20]),
+                    ),
+                    lane: U256::from(9),
+                    signer: Signer::from(LocalSigner::new(secret)),
+                    label: "NODE/TABLE".to_owned(),
+                    band: config::MidBand {
+                        min: None,
+                        max: None,
+                    },
                 },
-            },
-            pricing: PricingSpec::fixed_for_tests("1", "0.0001"),
-            feeds: None,
-            invert: false,
-            size_table: Some(table.clone()),
-            breaker: None,
-            guards: Vec::new(),
-        };
-        let metrics = metrics::Metrics::new().unwrap();
-        let live = build_live(
-            resolved,
-            &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
-            18,
-            &metrics,
-            (&client, Address::zero()),
-            &volatile::Histories::default(),
-            &crate::vault::InventoryReaders::default(),
-            None,
-            &crate::kinds::Kinds::shipped(),
-        )
-        .await
-        .unwrap()
-        .live;
-        let opts = SendOpts {
-            target: Address::from_slice(&[0x77; 20]),
-            chain_id: 1,
-            no_pin: false,
-            mine: false,
-            once: true,
-            requote_ms: 50,
-            disable_cross_region: false,
-            price_decimals: 18,
-            recorder: None,
-            quote_id: true,
-        };
-        // Sent, then stopped waiting for a receipt the mock does not serve.
-        let err = push_update(&client, &live, &opts, false)
+                pricing,
+                feeds: None,
+                invert: false,
+                size_table: Some(own),
+                breaker: None,
+                guards: Vec::new(),
+            };
+            let metrics = metrics::Metrics::new().unwrap();
+            let live = build_live(
+                resolved,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &volatile::Histories::default(),
+                &crate::vault::InventoryReaders::default(),
+                None,
+                &kinds,
+            )
             .await
-            .expect_err("no receipt");
-        let sent = rpc.raw_transactions();
-        assert_eq!(sent.len(), 1, "{err:#}");
-        let stamped = update::stamped(&sent[0]);
-        assert_eq!(stamped.gas_limit, update::update_gas_limit(Some(&table)));
-        assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
-        assert_eq!(stamped.table, Some(table));
+            .unwrap()
+            .live;
+            let opts = SendOpts {
+                target: Address::from_slice(&[0x77; 20]),
+                chain_id: 1,
+                no_pin: false,
+                mine: false,
+                once: true,
+                requote_ms: 50,
+                disable_cross_region: false,
+                price_decimals: 18,
+                recorder: None,
+                quote_id: true,
+            };
+            // Sent, then stopped waiting for a receipt the mock does not serve.
+            let err = push_update(&client, &live, &opts, false)
+                .await
+                .expect_err("no receipt");
+            let sent = rpc.raw_transactions();
+            assert_eq!(sent.len(), 1, "{err:#}");
+            let stamped = update::stamped(&sent[0]);
+            assert_eq!(stamped.table, Some(table));
+            assert_eq!(
+                stamped.gas_limit,
+                update::UPDATE_GAS_LIMIT + 25_000 * words,
+                "{table:?}"
+            );
+        }
     }
 
     #[tokio::test]

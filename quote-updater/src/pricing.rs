@@ -41,6 +41,7 @@ pub(crate) use self::{
     feed::{FeedPricer, Spread as FeedSpread},
     fixed::FixedPricer,
 };
+pub use crate::size_table::{SizeCharges, SizeTable};
 
 use crate::{
     feed::{PriceSample, parse_decimal_scaled},
@@ -446,28 +447,81 @@ pub const RESERVED_REASONS: &[&str] = &[
 ];
 
 /// What a pricer publishes: the half-spread and the mid, exact, in lane orientation and at
-/// the pair's price decimals.
+/// the pair's price decimals, and, when it computes one, the size charges beside them.
 ///
 /// Built with [`PricerOutput::new`], never by a struct literal, which does not compile
 /// outside this crate: a field added later must not break every binary that prices.
 ///
 /// ```compile_fail,E0639
 /// use quote_updater::{U256, pricing::PricerOutput};
-/// let out = PricerOutput { delta: U256::zero(), mid: U256::one() };
+/// let out = PricerOutput { delta: U256::zero(), mid: U256::one(), size_charges: None };
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PricerOutput {
     /// The half-spread, as a fraction of the mid scaled by `10^price_decimals`.
     pub delta: U256,
     /// The mid, in lane orientation, scaled by `10^price_decimals`.
     pub mid: U256,
+    /// The size charges. `None` from a pricer is the pair's own, which the core puts here
+    /// before anything judges, signs or records the output; from then on `None` is a pair
+    /// without any.
+    pub size_charges: Option<SizeCharges>,
 }
 
 impl PricerOutput {
-    /// A half-spread and a mid, both exact and in lane orientation.
+    /// A half-spread and a mid, both exact and in lane orientation, with the size charges the
+    /// pair's file states.
     pub fn new(delta: U256, mid: U256) -> Self {
-        PricerOutput { delta, mid }
+        PricerOutput {
+            delta,
+            mid,
+            size_charges: None,
+        }
+    }
+
+    /// The same, with `size_charges` in place of the pair's own on this tick: a table that
+    /// follows what the pricer reads, for example one whose free row ends where the vault's
+    /// room under a cap does.
+    ///
+    /// Only on a pair whose file states `size_charges`, which is what has `--check` and
+    /// startup ask whether its PropAMM reads a table and its vault can price one; on any
+    /// other the quote is withdrawn. A pricer that cannot compute its table on some tick
+    /// refuses the tick: without this call the quote goes out under the file's.
+    ///
+    /// Built with [`TickCtx::size_charges`]:
+    ///
+    /// ```
+    /// use quote_updater::prelude::*;
+    ///
+    /// /// Holds no more than `max_base` of the base at the pair's own charges, and charges
+    /// /// takers selling more of it `over`.
+    /// struct Capped {
+    ///     inventory: InventoryFeed,
+    ///     half_spread: f64,
+    ///     max_base: f64,
+    ///     over: f64,
+    /// }
+    ///
+    /// impl Pricer for Capped {
+    ///     fn price(&mut self, tick: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+    ///         let market = tick.market()?;
+    ///         let vault = self.inventory.latest();
+    ///         let out = PricerOutput::new(market.scaled_fraction(self.half_spread)?, market.mid);
+    ///         let (selling, buying) = tick.size_tables()?;
+    ///         // A row ends at a share of what the vault pays out: the quote token, to a
+    ///         // taker selling the base.
+    ///         let room = (self.max_base - vault.base) * market.mid_f64() / vault.quote;
+    ///         let selling = selling.capped(room, self.over)?;
+    ///         Ok(out.with_size_charges(tick.size_charges(&selling, &buying)?))
+    ///     }
+    /// }
+    /// ```
+    pub fn with_size_charges(self, size_charges: SizeCharges) -> Self {
+        PricerOutput {
+            size_charges: Some(size_charges),
+            ..self
+        }
     }
 }
 
@@ -567,10 +621,12 @@ pub struct PairShape {
     /// its venues may disagree before the core withdraws the quote. `None` is the default
     /// limit, which follows the spread the pair publishes; see `agreement`.
     pub max_source_divergence: Option<U256>,
-    /// The pair's size charges, one table or one per side, which ride on every update it
-    /// publishes. The core holds `delta` plus either side's top charge below one whole unit,
-    /// which is where PropAMM refuses the quote (`size_table::check_spread`).
-    pub size_table: Option<crate::size_table::SizeCharges>,
+    /// The size charges the pair's file states, one table or one per side, which ride on
+    /// every update it publishes but those whose pricer gave its own
+    /// ([`PricerOutput::with_size_charges`]). The core holds `delta` plus either side's top
+    /// charge below one whole unit, which is where PropAMM refuses the quote
+    /// (`size_table::check_spread`).
+    pub size_table: Option<SizeCharges>,
 }
 
 /// The pair's reference market this tick: the composite of its `symbol`/`sources`, fresh.
@@ -673,6 +729,42 @@ impl<'a> TickCtx<'a> {
     /// The pair's reference market, if it configures one.
     pub fn market_if_any(&self) -> Option<&'a Market> {
         self.market
+    }
+
+    /// The pair's own size charges, from its file: the table takers selling the base pay,
+    /// then the one takers buying it pay. A refusal for a pair that states none, where the
+    /// core takes none from a pricer either: `tick.size_tables()?` is what a kind that
+    /// computes them starts with.
+    pub fn size_tables(&self) -> Result<(SizeTable, SizeTable), Refusal> {
+        let charges = self.pair.size_table.ok_or_else(|| {
+            Refusal::core(
+                UnusableKind::DeltaOverflow,
+                "this pricing kind computes size charges, so the pair needs size_charges",
+            )
+        })?;
+        let [side0, side1] = charges.sides();
+        Ok(if self.pair.inverted {
+            (side1, side0)
+        } else {
+            (side0, side1)
+        })
+    }
+
+    /// Size charges for [`PricerOutput::with_size_charges`]: the table takers selling the
+    /// base pay and the one takers buying it pay, each put on the lane's side it belongs to.
+    /// The same table twice is one table. Refuses two different ones that take more than
+    /// three words together, six rows to a word for each side.
+    pub fn size_charges(
+        &self,
+        selling_base: &SizeTable,
+        buying_base: &SizeTable,
+    ) -> Result<SizeCharges, Refusal> {
+        SizeCharges::by_base(selling_base, buying_base, self.pair.inverted).map_err(|err| {
+            Refusal::core(
+                UnusableKind::DeltaOverflow,
+                format!("the pricer's size charges: {err:#}"),
+            )
+        })
     }
 
     /// An absolute mid computed in market orientation (a cross rate, a model's output) as
@@ -849,11 +941,16 @@ impl Diagnostics {
     }
 }
 
-/// The core's own bounds on any pricer's output: a spread below one whole unit that fits
-/// the quote header's 64 bits, and a nonzero mid. Every kind goes through it;
+/// The core's own bounds on any pricer's output, and the output as it is published, with the
+/// pair's own size charges on it when the pricer gave none: a spread that, with the top size
+/// charge, is below one whole unit and fits the quote header's 64 bits, and a nonzero mid.
+/// Every kind goes through it;
 /// the pair's band (`min_mid`/`max_mid`) is the operator's bound
 /// on the mid and is checked after it. Severity only goes up: this can withdraw a quote,
 /// never publish one.
+///
+/// A pricer's size charges on a pair whose file states none are refused: preflight asks the
+/// target and the vault about size tables only for a pair that does.
 ///
 /// It does not compare the mid with the market's: a pricer may price off something other
 /// than the pair's reference market, so keeping a quote from going through the market is
@@ -862,8 +959,21 @@ pub(crate) fn backstop(
     out: PricerOutput,
     market: Option<&Market>,
     pair: &PairShape,
-) -> Result<(), Unusable> {
-    crate::size_table::check_spread(out.delta, pair.size_table.as_ref(), pair.price_decimals)
+) -> Result<PricerOutput, Unusable> {
+    if out.size_charges.is_some() && pair.size_table.is_none() {
+        return Err(Unusable::new(
+            UnusableKind::DeltaOverflow,
+            "refusing the pricer's price: it carries size charges, and the pair sets no \
+             size_charges, so nothing checked that its PropAMM reads them; set size_charges \
+             on the pair"
+                .to_owned(),
+        ));
+    }
+    let out = PricerOutput {
+        size_charges: out.size_charges.or(pair.size_table),
+        ..out
+    };
+    crate::size_table::check_spread(out.delta, out.size_charges.as_ref(), pair.price_decimals)
         .map_err(|err| {
             Unusable::new(
                 UnusableKind::DeltaOverflow,
@@ -879,7 +989,7 @@ pub(crate) fn backstop(
         ));
     }
     let _ = market;
-    Ok(())
+    Ok(out)
 }
 
 /// How many of its own half-spreads a pair lets its venues disagree by, when it sets no
@@ -1574,7 +1684,7 @@ mod tests {
         let at = |delta: U256, mid: &str| {
             PricerOutput::new(delta, crate::feed::parse_decimal_scaled(mid, 18).unwrap())
         };
-        let kind = |r: Result<(), crate::update::Unusable>| r.unwrap_err().kind();
+        let kind = |r: Result<PricerOutput, crate::update::Unusable>| r.unwrap_err().kind();
         assert_eq!(
             kind(backstop(at(unit, "4000"), Some(&market), &p)),
             Some(UnusableKind::DeltaOverflow)
@@ -1613,6 +1723,80 @@ mod tests {
         p.size_table = None;
         backstop(PricerOutput::new(unit - top, mid), None, &p)
             .expect("without a table the delta alone is held below a unit");
+    }
+
+    /// The backstop hands back the output as it is published: the pricer's own size charges,
+    /// else the pair's. It is the published ones it holds the spread to, and a pair whose
+    /// file states none takes none from its pricer.
+    #[test]
+    fn the_backstop_publishes_and_judges_the_pricers_own_size_charges() {
+        let steps = |text: &str| SizeCharges::parse(text).unwrap();
+        let (own, computed) = (steps("10:0, rest:5"), steps("4:0, rest:100"));
+        let out = PricerOutput::new(U256::exp10(14), U256::exp10(18));
+        let mut p = pair(false, 18);
+        assert_eq!(backstop(out, None, &p).unwrap(), out);
+
+        let refused = backstop(out.with_size_charges(computed), None, &p).unwrap_err();
+        assert_eq!(refused.kind(), Some(UnusableKind::DeltaOverflow));
+        assert!(
+            format!("{refused}").contains("the pair sets no size_charges"),
+            "{refused}"
+        );
+
+        p.size_table = Some(own);
+        assert_eq!(
+            backstop(out, None, &p).unwrap(),
+            out.with_size_charges(own),
+            "the pair's own when the pricer gives none"
+        );
+        assert_eq!(
+            backstop(out.with_size_charges(computed), None, &p).unwrap(),
+            out.with_size_charges(computed),
+            "the pricer's in its place"
+        );
+
+        // A half-spread that fits under one table's top charge and not the other's.
+        let unit = crate::config::spread_scale(18);
+        let wide = PricerOutput::new(unit - U256::from(6u64) * U256::exp10(14), U256::exp10(18));
+        backstop(wide, None, &p).expect("the pair's own table leaves room");
+        let err = backstop(wide.with_size_charges(computed), None, &p).unwrap_err();
+        assert_eq!(err.kind(), Some(UnusableKind::DeltaOverflow));
+        p.size_table = Some(computed);
+        backstop(wide.with_size_charges(own), None, &p)
+            .expect("the table that is not published bounds nothing");
+    }
+
+    /// A pricer names the sides as the config does, by who sells the base, and each table
+    /// lands on the lane's side that is: side 0, takers selling token0, on a direct lane, side
+    /// 1 on an inverted one.
+    #[test]
+    fn a_pricer_names_the_sides_by_the_base_on_either_orientation() {
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let (selling, buying) = (table("5:0, rest:50"), table("rest:2"));
+        for inverted in [false, true] {
+            let mut p = pair(inverted, 18);
+            let refusal = TickCtx::new(Instant::now(), None, &p)
+                .size_tables()
+                .unwrap_err();
+            assert_eq!(refusal.reason(), "delta_overflow");
+            let charges = TickCtx::new(Instant::now(), None, &p)
+                .size_charges(&selling, &buying)
+                .unwrap();
+            assert_eq!(charges.sides()[usize::from(inverted)], selling);
+            assert_eq!(charges.sides()[usize::from(!inverted)], buying);
+            p.size_table = Some(charges);
+            assert_eq!(
+                TickCtx::new(Instant::now(), None, &p).size_tables(),
+                Ok((selling.clone(), buying.clone())),
+                "read back as they were named"
+            );
+        }
+        let long = SizeTable::from_rows((1..=17).map(|i| (f64::from(i) / 100.0, 0.0)), 0.0);
+        let refusal = TickCtx::new(Instant::now(), None, &pair(false, 18))
+            .size_charges(&long.unwrap(), &buying)
+            .unwrap_err();
+        assert_eq!(refusal.reason(), "delta_overflow");
+        assert!(refusal.message().contains("4 words"), "{refusal}");
     }
 
     #[test]
@@ -1661,7 +1845,7 @@ mod tests {
         let p = pair(false, 18);
         let sample = sample("4000", "0.0001", 18);
         let (row, note) = crate::pair::preview_row(&mut Warming, Some(&sample), &p, 0);
-        assert_eq!(row.map(|(delta, _)| delta), Ok(U256::one()));
+        assert_eq!(row.map(|quote| quote.delta), Ok(U256::one()));
         assert_eq!(
             note.as_deref(),
             Some("warming: the funding input has not arrived; previewing at 0")

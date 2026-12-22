@@ -105,6 +105,14 @@ alter table feed.quotes add column if not exists terms jsonb;
 alter table feed.quotes add column if not exists balance0 double precision;
 alter table feed.quotes add column if not exists balance1 double precision;
 alter table feed.quotes add column if not exists ref_mid double precision;
+-- What the update charged for size on top of `delta`: `size_charges0` for takers selling
+-- token0, `size_charges1` for takers selling token1, each in the form the config writes
+-- (`10:0, 30:2, rest:5`: percent of the vault's balance of the token paid out, to basis
+-- points). The table the update carried, so the pricer's own on a tick it computed one and
+-- the pair's `size_charges` on any other; both the same when both sides paid one table, and
+-- null for an update without any and for rows written before these columns existed.
+alter table feed.quotes add column if not exists size_charges0 text;
+alter table feed.quotes add column if not exists size_charges1 text;
 -- The data API pages a pair's quotes by time: this finds the page's first row in one seek.
 create index if not exists quotes_pair_ts on feed.quotes (prop_amm, lane, ts, block_number);
 
