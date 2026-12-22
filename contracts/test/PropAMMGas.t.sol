@@ -54,7 +54,7 @@ contract PropAMMGasTest is Quotes {
     /// balance. A call out to a registry, the way an instance used to price, would not fit.
     uint256 constant QUOTE_BUDGET = 33_000;
     /// What the updater's whole transaction for one pair may cost, with no size table or a
-    /// one-word one at a narrow mid: the 21,000 base, its calldata and the call.
+    /// three-row one at a narrow mid: the 21,000 base, its calldata and the call.
     /// PusherSignerNearlyDry prices every landed update at this much gas
     /// (deploy/alerts/quote-updater.rules.yml; landing.rs pins the two together), so an update
     /// of these shapes that grows past it is spending more than that page counts. A bigger

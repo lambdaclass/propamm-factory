@@ -231,7 +231,7 @@ groups:
       # and the page asks whether the balance covers seven days of that. 45000 is the gas an
       # update transaction uses, with a little margin: ~42000 measured on mainnet in December
       # 2026 through the priority update registry, and under 45000 for the in-contract update
-      # with no size table, or a one-word table at a narrow mid, which PropAMMGas.t.sol
+      # with no size table, or a three-row table at a narrow mid, which PropAMMGas.t.sol
       # asserts with the base cost and calldata added. A pair with a bigger table, or a table
       # and a wide mid, spends more on every update (up to roughly 60000 for three words and a
       # wide mid, going by the gas snapshots), so its page comes that much later; the first
@@ -335,12 +335,13 @@ groups:
           summary: "{{ $labels.pair }}: signer is down to its last updates"
           description: >-
             The key that signs this pair's updates holds less than one update's upfront cost
-            at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land
-            an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten
-            left at most. If its own updates drained it, the lane has likely stopped already.
-            Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands
-            nothing has no burn to measure, so that page goes quiet once the lane has been
-            dead for a day.
+            at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the
+            fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base
+            fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own
+            updates drained it, the lane has likely stopped already. Top it up.
+            PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing
+            has no burn to measure, so that page goes quiet once the lane has been dead for a
+            day.
 
       # The vault being drained while everything "works". Every other page here is about a
       # lane that is not quoting; this one, and PusherVaultLosingValue in the ticket group,

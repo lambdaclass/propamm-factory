@@ -291,19 +291,19 @@ tests:
               pair: EMPTY
             exp_annotations:
               summary: "EMPTY: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
           - exp_labels:
               severity: page
               pair: JUST_UNDER
             exp_annotations:
               summary: "JUST_UNDER: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
           - exp_labels:
               severity: page
               pair: STRANDED
             exp_annotations:
               summary: "STRANDED: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
       - eval_time: 1480m
         alertname: PusherSignerDry
         exp_alerts:
@@ -312,19 +312,19 @@ tests:
               pair: EMPTY
             exp_annotations:
               summary: "EMPTY: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
           - exp_labels:
               severity: page
               pair: JUST_UNDER
             exp_annotations:
               summary: "JUST_UNDER: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
           - exp_labels:
               severity: page
               pair: STRANDED
             exp_annotations:
               summary: "STRANDED: signer is down to its last updates"
-              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee (120000 gas at twice the fee, 0.00012 ETH). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
+              description: "The key that signs this pair's updates holds less than one update's upfront cost at a 0.5 gwei base fee for a pair without a size table (120000 gas at twice the fee, 0.00012 ETH; a size table raises it). It cannot land an update once the base fee reaches 0.5 gwei, and at 0.2 gwei it has about ten left at most. If its own updates drained it, the lane has likely stopped already. Top it up. PusherSignerNearlyDry cannot be relied on to say this: a key that lands nothing has no burn to measure, so that page goes quiet once the lane has been dead for a day."
 
   # What the burn counts, on series shaped like a scrape: every one carries `job` and
   # `instance`, so a `sum by (pair)` that drops them leaves the division matching nothing, and
