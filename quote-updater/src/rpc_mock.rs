@@ -84,6 +84,8 @@ struct State {
     reverts: HashMap<Vec<u8>, Vec<u8>>,
     /// The `from` of every `eth_call`, in order.
     call_froms: Vec<Address>,
+    /// The 4-byte selector and block parameter of every `eth_call`, in order.
+    call_blocks: Vec<([u8; 4], serde_json::Value)>,
     /// Every transaction `eth_sendRawTransaction` was handed, as sent.
     raw_transactions: Vec<Vec<u8>>,
     /// Every request, by method, with the moment it arrived.
@@ -121,6 +123,7 @@ impl MockRpc {
             fail_next: HashMap::new(),
             reverts: HashMap::new(),
             call_froms: Vec::new(),
+            call_blocks: Vec::new(),
             raw_transactions: Vec::new(),
             calls: Vec::new(),
         }));
@@ -364,6 +367,20 @@ impl MockRpc {
         self.state.lock().unwrap().call_froms.clone()
     }
 
+    /// The block parameter of every `eth_call` whose selector matches `signature`, in order.
+    pub(crate) fn call_blocks_for(&self, signature: &str) -> Vec<serde_json::Value> {
+        let hash = ethrex_common::utils::keccak(signature.as_bytes());
+        let sel = [hash.0[0], hash.0[1], hash.0[2], hash.0[3]];
+        self.state
+            .lock()
+            .unwrap()
+            .call_blocks
+            .iter()
+            .filter(|(s, _)| *s == sel)
+            .map(|(_, block)| block.clone())
+            .collect()
+    }
+
     /// When each request for `method` arrived, in order.
     pub(crate) fn calls(&self, method: &str) -> Vec<Instant> {
         self.state
@@ -420,6 +437,10 @@ impl State {
                 .or_else(|| call["data"].as_str())
                 .unwrap_or("0x");
             let data = hex::decode(data.strip_prefix("0x").unwrap_or(data)).unwrap_or_default();
+            if data.len() >= 4 {
+                self.call_blocks
+                    .push(([data[0], data[1], data[2], data[3]], params[1].clone()));
+            }
             if data.starts_with(&latest_quote_selector()) {
                 self.latest_quote_blocks.push(params[1].clone());
             }
@@ -590,6 +611,42 @@ impl State {
                     encode_calldata("r(uint256)", &[Value::Uint(balance)]).unwrap()
                 } else if data.starts_with(&fills_selector()) && data.len() == 68 {
                     encode_calldata("r(uint256)", &[Value::Uint(U256::zero())]).unwrap()
+                } else if data.starts_with(&update_selector()) {
+                    // Simulated `update` probe: PropAMM returns empty bytes once the call's
+                    // header names the block it is simulated at, `maxTs` covers that block's
+                    // timestamp, and the quote decodes cleanly.
+                    let values = ethrex_l2_sdk::calldata::decode_calldata(
+                        "update(uint256,uint256,uint64,uint256[],bytes)",
+                        ethrex_common::Bytes::from(data),
+                    )
+                    .ok()?;
+                    let [
+                        Value::Uint(_),
+                        Value::Uint(header),
+                        Value::Uint(max_ts),
+                        Value::Array(ext),
+                        Value::Bytes(_),
+                    ] = values.as_slice()
+                    else {
+                        return None;
+                    };
+                    let ext: Vec<U256> = ext
+                        .iter()
+                        .map(|word| match word {
+                            Value::Uint(v) => Some(*v),
+                            _ => None,
+                        })
+                        .collect::<Option<_>>()?;
+                    let quoted = crate::update::decode_quote(*header, &ext)?;
+                    let block = params[1]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok())?;
+                    let block_ts = self.genesis + BLOCK_TIME_SECS * block;
+                    if block > self.head || quoted.block != block || *max_ts < U256::from(block_ts)
+                    {
+                        return None;
+                    }
+                    return Some(serde_json::json!("0x"));
                 } else if data.starts_with(&latest_quote_selector()) && data.len() == 36 {
                     let (header, ext) = &self.latest_quote;
                     encode_calldata(
@@ -618,6 +675,10 @@ fn latest_quote_selector() -> Vec<u8> {
 
 fn fills_selector() -> Vec<u8> {
     selector("fills(address,address)", 2)
+}
+
+fn update_selector() -> Vec<u8> {
+    ethrex_common::utils::keccak(b"update(uint256,uint256,uint64,uint256[],bytes)").0[..4].to_vec()
 }
 
 /// The four-byte selector of `sig`, which takes `addresses` address arguments. Computed by

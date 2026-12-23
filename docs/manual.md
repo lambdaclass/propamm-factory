@@ -451,13 +451,15 @@ pays out cannot price a table: every such swap reverts `FilledOverflow`, and `--
 the pair.
 
 The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
-every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
-when it does not answer one word. That tells the older PropAMM apart, not every contract that
-could answer, and not whether it reads a table per side. That ships with size tables, so a
-PropAMM that answers `fills` takes both only as long as no PropAMM with size tables but without
-a table per side is deployed; one would revert every update of a pair that sets one. A table is
-a setting like any other: changing it rebuilds the lane on reload, and the backoffice's pair
-form has a field for each key.
+every update would revert. `--check` and startup ask the target for `fills` (failing when it
+does not answer one word, which catches an older PropAMM) and, whenever the pair sets a table
+per side or uses a pricing kind that can compute one (every custom kind by default; `fixed`,
+`feed` and `volatile` publish only the file's table), simulate a probe `update` carrying
+`FLAG_ASYM_TABLE` at the latest block as an authorized updater (failing on revert, e.g.
+`UnsupportedUpdateFlags` on a single-table PropAMM, or when the probe cannot run). A static
+symmetric pair on a single-table PropAMM is not refused. A table is a setting like any other:
+changing it rebuilds the lane on reload, and the backoffice's pair form has a field for each
+key.
 
 #### A table per side
 

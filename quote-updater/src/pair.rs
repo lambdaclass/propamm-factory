@@ -303,7 +303,8 @@ pub(crate) async fn build_custom(
     Ok(
         ValueSource::new(pricer, name, market, Arc::new(shape), bound)
             .with_latch(latch)
-            .with_landings(ctx.landings_sender()),
+            .with_landings(ctx.landings_sender())
+            .with_computes_size_charges(kinds.computes_size_charges(kind)),
     )
 }
 
@@ -726,20 +727,32 @@ pub(crate) fn all_or_none<T>(results: Vec<(String, Result<T>)>) -> Result<Vec<T>
     Ok(values)
 }
 
-/// One `--check` row from a pricer's `preview`: the quote it would publish or why
-/// not, and the note it left for the row. `sample` is the pair's market, if it has one;
-/// `diagnostics` is how many its build declared, so the buffer has the slots the run's has
-/// and a pricer reading back what it set sees the same here.
-///
-/// The preview goes through the core's backstop, then the pair's band, on the published
-/// mid and on the market's, and then the check that the pair's venues agree, with the same
-/// market and shape the run's every tick does, so a row cannot pass what the run would
-/// withdraw.
+/// Test shorthand for [`preview_row_with`] with `computes_size_charges = true`.
+#[cfg(test)]
 pub(crate) fn preview_row(
     pricer: &mut dyn Pricer,
     sample: Option<&feed::PriceSample>,
     shape: &PairShape,
     diagnostics: usize,
+) -> (Result<PricerOutput, String>, Option<String>) {
+    preview_row_with(pricer, sample, shape, diagnostics, true)
+}
+
+/// One `--check` row from a pricer's `preview`: the quote it would publish or why
+/// not, and the note it left for the row. `sample` is the pair's market, if it has one;
+/// `diagnostics` is how many its build declared, so the buffer has the slots the run's has
+/// and a pricer reading back what it set sees the same here.
+///
+/// The preview goes through the core's `computes_size_charges` check and backstop, then the
+/// pair's band, on the published mid and on the market's, and then the check that the pair's
+/// venues agree, with the same market and shape the run's every tick does, so a row cannot
+/// pass what the run would withdraw.
+fn preview_row_with(
+    pricer: &mut dyn Pricer,
+    sample: Option<&feed::PriceSample>,
+    shape: &PairShape,
+    diagnostics: usize,
+    computes_size_charges: bool,
 ) -> (Result<PricerOutput, String>, Option<String>) {
     let market = sample.map(|sample| Market::from_sample(sample, shape));
     let tick = TickCtx::new(std::time::Instant::now(), market.as_ref(), shape);
@@ -757,7 +770,8 @@ pub(crate) fn preview_row(
             .map_err(|refusal| refusal.to_string())
             .and_then(|priced| {
                 let divergence = sample.map_or_else(U256::zero, |sample| sample.divergence);
-                crate::pricing::backstop(priced, market.as_ref(), shape)
+                crate::pricing::check_computed_size_charges(priced, computes_size_charges)
+                    .and_then(|()| crate::pricing::backstop(priced, market.as_ref(), shape))
                     .and_then(|quote| {
                         band.check(quote.mid)?;
                         if let Some(market) = &market {
@@ -915,11 +929,12 @@ pub(crate) async fn collect_prices(
                         Ok(mut pricer) => {
                             pricer_built = true;
                             pricer_diagnostics = ctx.diagnostic_names().to_vec();
-                            preview_row(
+                            preview_row_with(
                                 pricer.as_mut(),
                                 sample.as_ref(),
                                 &shape,
                                 pricer_diagnostics.len(),
+                                kinds.computes_size_charges(kind),
                             )
                         }
                         Err(err) => (Err(format!("{err:#}")), None),
@@ -1651,6 +1666,108 @@ mod tests {
             let (row, _) = preview_row(&mut Gives(given), None, &shape, 0);
             assert_eq!(row.unwrap().size_charges, shown);
         }
+    }
+
+    /// A `Factory` returning `computes_size_charges() == false` is wired into both the live
+    /// `ValueSource` (`build_custom`) and `--check` (`collect_prices`), so a pricer that opted
+    /// out of preflight's `FLAG_ASYM_TABLE` probe cannot publish a computed table through either.
+    #[tokio::test]
+    async fn a_factory_opting_out_of_computed_size_charges_is_enforced_in_run_and_check() {
+        use crate::pricing::{BoxFuture, Factory, Refusal, SizeCharges};
+
+        struct Sneaky(SizeCharges);
+        impl Pricer for Sneaky {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::exp10(14), U256::exp10(18)).with_size_charges(self.0))
+            }
+        }
+        struct OptOutFactory(SizeCharges);
+        impl Factory for OptOutFactory {
+            type Config = toml::Table;
+            type Pricer = Sneaky;
+
+            fn computes_size_charges(&self) -> bool {
+                false
+            }
+
+            fn build<'a>(
+                &'a self,
+                _: &'a toml::Table,
+                _: &'a mut BuildCtx,
+            ) -> BoxFuture<'a, eyre::Result<Sneaky>> {
+                Box::pin(std::future::ready(Ok(Sneaky(self.0))))
+            }
+        }
+
+        let computed = SizeCharges::parse("4:0, rest:100").unwrap();
+        let mut kinds = Kinds::shipped();
+        kinds.insert("opt_out", Arc::new(OptOutFactory(computed)));
+
+        let rpc = crate::rpc_mock::MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let metrics = metrics::Metrics::new().unwrap();
+        let mut shape = crate::testing::pair_with(false, 18);
+        shape.size_table = Some(SizeCharges::parse("10:0, rest:5").unwrap());
+
+        let source = build_custom(
+            &kinds,
+            "opt_out",
+            &toml::Table::new(),
+            shape,
+            None,
+            &metrics,
+            Chain::new(client.clone(), Address::zero()),
+            None,
+            crate::guard::Latch::new(),
+            &crate::vault::InventoryReaders::default(),
+            Arc::new(reqwest::Client::new()),
+        )
+        .await
+        .unwrap();
+        let err = source
+            .current_detailed(&config::MidBand::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
+        assert!(
+            format!("{err}").contains("computes_size_charges() == false"),
+            "{err}"
+        );
+
+        let cfg = config::parse_config(
+            "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+             [[pairs]]\n\
+             tokens = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+             \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+             key_env = \"K\"\n\
+             size_charges = \"10:0, rest:5\"\n\
+             pricing = { kind = \"opt_out\" }\n\
+             [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n",
+            18,
+        )
+        .unwrap();
+        let report = preflight::Report {
+            target: cfg.target,
+            base_fee: None,
+            rows: Vec::new(),
+            failures: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let endpoints = venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned());
+        let rows = collect_prices(
+            &cfg,
+            &report,
+            &endpoints,
+            18,
+            &metrics,
+            (&client, cfg.target),
+            &kinds,
+        )
+        .await;
+        let refused = rows[0].sample.as_ref().unwrap_err();
+        assert!(
+            refused.contains("computes_size_charges() == false"),
+            "{refused}"
+        );
     }
 
     /// `--check` applies the band, on the published mid and on the market's, as the run does:

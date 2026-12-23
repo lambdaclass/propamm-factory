@@ -339,6 +339,17 @@ pub trait Factory: Send + Sync + 'static {
         String::new()
     }
 
+    /// Whether pricers this factory builds may compute per-tick size charges
+    /// ([`PricerOutput::with_size_charges`]). Defaults to `true`, so preflight probes the
+    /// target for `FLAG_ASYM_TABLE` whenever a pair using this kind states `size_charges`;
+    /// the shipped kinds (`fixed`, `feed`, `volatile`) publish only the file's table and
+    /// override this to `false`, so a symmetric pair on a single-table PropAMM is not
+    /// refused. The core enforces `false`: a pricer whose factory returns `false` is
+    /// refused if it sets `with_size_charges`.
+    fn computes_size_charges(&self) -> bool {
+        true
+    }
+
     /// Builds the pricer, with I/O if it needs it, whenever the lane is built: at startup
     /// and on a reload that changes this pair. A failure, a panic, or taking longer than 30s
     /// keeps the old lane quoting and reports the reload as partial. The I/O is async: the
@@ -927,6 +938,25 @@ impl Diagnostics {
     pub(crate) fn values(&self) -> &[Option<f64>] {
         &self.values
     }
+}
+
+/// Refuses a pricer that attaches per-tick size charges after its [`Factory::computes_size_charges`]
+/// opted out of preflight's `FLAG_ASYM_TABLE` probe.
+pub(crate) fn check_computed_size_charges(
+    out: PricerOutput,
+    computes_size_charges: bool,
+) -> Result<(), Unusable> {
+    if out.size_charges.is_some() && !computes_size_charges {
+        return Err(Unusable::new(
+            UnusableKind::DeltaOverflow,
+            "refusing the pricer's price: it carries size charges, and this pricing kind \
+             declared computes_size_charges() == false, so preflight did not probe \
+             FLAG_ASYM_TABLE; return true from Factory::computes_size_charges if this kind \
+             computes tables"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The core's own bounds on any pricer's output, and the output as it is published, with the

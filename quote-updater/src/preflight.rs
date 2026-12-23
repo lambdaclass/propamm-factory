@@ -325,9 +325,9 @@ pub fn authorization_failure(
 
 /// Whether `fills(vault, token)` answered as a PropAMM with size tables does: one 32-byte word. A
 /// PropAMM from before them has no such getter and reverts. Not proof of the capability
-/// (another contract could answer one word), only that the target is not the older PropAMM.
-/// Nor of `FLAG_ASYM_TABLE`: it ships with size tables, so this holds only while no PropAMM
-/// that has `fills` and refuses that flag is deployed.
+/// (another contract could answer one word), only that the target is not the older PropAMM;
+/// `FLAG_ASYM_TABLE` support is probed separately with a simulated `update`
+/// ([`asym_table_failure`]).
 pub fn fills_answered(ret: Option<&[u8]>) -> bool {
     ret.is_some_and(|ret| ret.len() == 32)
 }
@@ -345,6 +345,56 @@ pub fn size_table_failure(target: Address, answered: bool) -> Option<String> {
              instead, run the check again"
         )
     })
+}
+
+/// The failure to record for a pair with `size_charges` whose `FLAG_ASYM_TABLE` probe
+/// (`update` with two distinct one-row tables, simulated as an authorized updater at the latest
+/// block) did not return empty data: a single-table PropAMM answers `fills(address,address)` yet
+/// reverts `UnsupportedUpdateFlags` on `FLAG_ASYM_TABLE`, so any update carrying a table per
+/// side — configured or computed by a pricer — would revert. An unreadable answer (`Err`) fails
+/// closed too.
+pub fn asym_table_failure(
+    target: Address,
+    outcome: std::result::Result<&CallOutcome, &str>,
+) -> Option<String> {
+    match outcome {
+        Ok(CallOutcome::Returned(ret)) if ret.is_empty() => None,
+        Ok(CallOutcome::Returned(ret)) => Some(format!(
+            "this pair sets size_charges, and probing update(...) with FLAG_ASYM_TABLE on \
+             {target:#x} returned {} unexpected byte(s) instead of empty data; check that the \
+             target is a PropAMM that reads per-side size tables",
+            ret.len()
+        )),
+        Ok(CallOutcome::Reverted(data))
+            if data.starts_with(&unsupported_update_flags_selector()) =>
+        {
+            Some(format!(
+                "this pair sets size_charges, and {target:#x} reverted a probe update with \
+                 UnsupportedUpdateFlags: it does not read FLAG_ASYM_TABLE, so an update with a \
+                 table per side or a computed table would revert. Upgrade the target, remove \
+                 per-side size_charges, or — for a custom kind that never computes tables — \
+                 return false from Factory::computes_size_charges"
+            ))
+        }
+        Ok(CallOutcome::Reverted(data)) => {
+            let detail = if data.is_empty() {
+                "with no revert data".to_owned()
+            } else {
+                format!("with 0x{}", hex::encode(data))
+            };
+            Some(format!(
+                "this pair sets size_charges, and probing update(...) with FLAG_ASYM_TABLE on \
+                 {target:#x} reverted {detail}: an update with a table per side or a computed \
+                 table would revert. Upgrade the target, remove per-side size_charges, or — \
+                 for a custom kind that never computes tables — return false from \
+                 Factory::computes_size_charges"
+            ))
+        }
+        Err(err) => Some(format!(
+            "this pair sets size_charges, and whether {target:#x} reads FLAG_ASYM_TABLE could \
+             not be checked ({err}); run the check again"
+        )),
+    }
 }
 
 /// The failure to record for a pair with `size_charges` whose vault holds more of `token`
@@ -806,6 +856,33 @@ use eyre::Result;
 const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
 const FILLS_SIG: &str = "fills(address,address)";
+const UNSUPPORTED_UPDATE_FLAGS_SIG: &str = "UnsupportedUpdateFlags(uint256)";
+
+fn unsupported_update_flags_selector() -> [u8; 4] {
+    let hash = ethrex_common::utils::keccak(UNSUPPORTED_UPDATE_FLAGS_SIG.as_bytes());
+    [hash.0[0], hash.0[1], hash.0[2], hash.0[3]]
+}
+
+/// Calldata for a simulated `update` probing `FLAG_ASYM_TABLE` at `block`: two distinct one-row
+/// tables for `lane` with `maxTs = u64::MAX`, delta 0 and mid 1.
+fn asym_table_probe_calldata(lane: U256, block: u64) -> Result<Vec<u8>> {
+    let side0 = crate::size_table::SizeTable::parse("rest:0")?;
+    let side1 = crate::size_table::SizeTable::parse("rest:1")?;
+    let table = crate::size_table::SizeCharges::by_side(&side0, &side1)?;
+    let quote =
+        crate::pricing::PricerOutput::new(U256::zero(), U256::one()).with_size_charges(table);
+    let params = crate::update::UpdateParams {
+        target: Address::zero(),
+        lane,
+        chain_id: 0,
+    };
+    let stamp = crate::update::UpdateStamp {
+        block,
+        ts: u64::MAX,
+        parent_base_fee: 0,
+    };
+    crate::update::update_calldata(&params, &stamp, &quote, None)
+}
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
 
@@ -905,12 +982,15 @@ pub async fn build_report(
     // Every read here is bounded by `RPC_TIMEOUT`, as `call_view`'s are: a reload runs this,
     // and an RPC that accepts and never answers would otherwise hold it, and the config
     // lock it holds, for ever.
-    let base_fee =
+    let latest_block =
         crate::bounded(client.get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false))
             .await
-            .ok()
-            .and_then(|block| block.header.base_fee_per_gas)
-            .map(U256::from);
+            .ok();
+    let latest_block_number = latest_block.as_ref().map(|block| block.header.number);
+    let base_fee = latest_block
+        .as_ref()
+        .and_then(|block| block.header.base_fee_per_gas)
+        .map(U256::from);
     if base_fee.is_none() {
         warnings.push(
             "could not read the latest block's base fee, so funding runway is unknown for \
@@ -982,6 +1062,18 @@ pub async fn build_report(
             warnings: Vec::new(),
         };
 
+        // Whether this pair can publish `FLAG_ASYM_TABLE`: either the file sets a table per
+        // side, or its pricing kind can compute one. Only those pairs pin `isUpdater`, `fills`
+        // and the `update` probe to `latest_block_number`, so pairs without the probe keep
+        // reading `latest` untouched.
+        let needs_asym = spec.size_table.as_ref().is_some_and(|table| {
+            table.asymmetric() || kinds.computes_size_charges(&spec.pricing.kind)
+        });
+        let probe_block = needs_asym
+            .then_some(latest_block_number)
+            .flatten()
+            .map(BlockIdentifier::Number);
+
         match signer {
             Err(err) => row.failures.push(format!("{err:#}")),
             Ok(signer) => {
@@ -997,7 +1089,7 @@ pub async fn build_report(
                 // answered did not confirm authorization. Kept distinct from a confirmed
                 // "no" — see `authorization_failure`.
                 let (answer, balance) = tokio::join!(
-                    call_view(client, config.target, calldata, None, None),
+                    call_view(client, config.target, calldata, None, probe_block.clone()),
                     crate::bounded(
                         client.get_balance(updater, BlockIdentifier::Tag(BlockTag::Latest))
                     ),
@@ -1042,14 +1134,46 @@ pub async fn build_report(
                 .ok();
             if spec.size_table.is_some() {
                 // Any vault and token answer: the probe asks only whether the getter exists.
+                // Pinned to the same block as `isUpdater` and the `update` probe below when
+                // `needs_asym`, so an upgrade or authorization change between reads cannot mix
+                // answers from different blocks.
                 let zero = Value::Address(Address::zero());
                 let calldata = encode_calldata(FILLS_SIG, &[zero.clone(), zero])?;
-                let fills = call_view(client, config.target, calldata, None, None)
+                let fills = call_view(client, config.target, calldata, None, probe_block)
                     .await
                     .ok();
                 let answered = fills_answered(fills.as_deref());
                 row.failures
                     .extend(size_table_failure(config.target, answered));
+                // `fills` alone cannot tell a single-table PropAMM from one that also reads
+                // `FLAG_ASYM_TABLE`. Probed only when this pair can actually publish that flag
+                // and once `fills` answered and the updater is authorized, so an unauthorized
+                // `from` cannot mask its auth failure as a flags error.
+                if needs_asym
+                    && answered
+                    && row.authorized == Some(true)
+                    && let Some(updater) = row.updater
+                {
+                    let probe = match latest_block_number {
+                        Some(block) => {
+                            let calldata = asym_table_probe_calldata(spec.lane, block)?;
+                            crate::rpc::call_as_at(
+                                client,
+                                updater,
+                                config.target,
+                                calldata,
+                                BlockIdentifier::Number(block),
+                            )
+                            .await
+                            .map_err(|err| format!("{err:#}"))
+                        }
+                        None => Err("the latest block could not be read".to_owned()),
+                    };
+                    row.failures.extend(asym_table_failure(
+                        config.target,
+                        probe.as_ref().map_err(String::as_str),
+                    ));
+                }
             }
             match check_registered_pair(answer.as_deref()) {
                 RegisteredPair::Registered(vault) => {
@@ -1991,6 +2115,256 @@ mod tests {
         assert!(!fills_answered(Some(&[0u8; 64])));
     }
 
+    /// Every `FLAG_ASYM_TABLE` probe outcome classifies cleanly: only an empty return passes,
+    /// `UnsupportedUpdateFlags` is called out by name, any other revert or RPC error fails
+    /// closed.
+    #[test]
+    fn asym_table_probe_fails_closed_on_revert_unexpected_return_or_error() {
+        let target = Address::from_low_u64_be(0x77);
+        assert_eq!(
+            asym_table_failure(target, Ok(&CallOutcome::Returned(Vec::new()))),
+            None
+        );
+        let non_empty =
+            asym_table_failure(target, Ok(&CallOutcome::Returned(vec![0u8; 32]))).unwrap();
+        assert!(non_empty.contains("unexpected byte"), "{non_empty}");
+
+        let mut unsupported = unsupported_update_flags_selector().to_vec();
+        unsupported.extend_from_slice(&[0u8; 31]);
+        unsupported.push(crate::update::FLAG_SIZE_TABLE | crate::update::FLAG_ASYM_TABLE);
+        let flags_err =
+            asym_table_failure(target, Ok(&CallOutcome::Reverted(unsupported))).unwrap();
+        assert!(
+            flags_err.contains("UnsupportedUpdateFlags") && flags_err.contains("FLAG_ASYM_TABLE"),
+            "{flags_err}"
+        );
+
+        let bare_revert =
+            asym_table_failure(target, Ok(&CallOutcome::Reverted(Vec::new()))).unwrap();
+        assert!(
+            bare_revert.contains("no revert data") && bare_revert.contains("FLAG_ASYM_TABLE"),
+            "{bare_revert}"
+        );
+
+        let other_revert =
+            asym_table_failure(target, Ok(&CallOutcome::Reverted(vec![0xde, 0xad]))).unwrap();
+        assert!(other_revert.contains("0xdead"), "{other_revert}");
+
+        let rpc_err = asym_table_failure(target, Err("node unreachable")).unwrap();
+        assert!(
+            rpc_err.contains("FLAG_ASYM_TABLE") && rpc_err.contains("node unreachable"),
+            "{rpc_err}"
+        );
+    }
+
+    /// A target that answers `fills` yet refuses `FLAG_ASYM_TABLE` (a single-table PropAMM)
+    /// fails any pair that can publish that flag — a per-side table in the file, or a custom
+    /// pricing kind that may compute one even from a symmetric config — while leaving static
+    /// symmetric pairs (`fixed`, `feed`, `volatile`) and pairs without `size_charges` passing.
+    /// An unread latest block fails closed, and an unauthorized updater fails on authorization
+    /// without emitting a spurious flags error.
+    #[tokio::test]
+    async fn a_pair_with_size_charges_fails_on_a_target_refusing_asym_table() {
+        use crate::{
+            pricing::{BuildCtx, Diagnostics, Pricer, PricerOutput, Refusal, TickCtx},
+            rpc_mock::MockRpc,
+        };
+
+        struct Custom;
+        impl Pricer for Custom {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::one(), U256::exp10(18)))
+            }
+        }
+
+        let config_with = |charges: &str, pricing: &str| {
+            crate::config::parse_config(
+                &format!(
+                    "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+                     [[pairs]]\n\
+                     tokens  = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+                     \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+                     key_env = \"UPDATER_KEY_USDC_USDT\"\n\
+                     {charges}\
+                     pricing = {pricing}\n\
+                     [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n"
+                ),
+                18,
+            )
+            .unwrap()
+        };
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let lookup = |name: &str| (name == "UPDATER_KEY_USDC_USDT").then(|| key.to_owned());
+        let mut kinds = crate::kinds::Kinds::shipped();
+        kinds.insert(
+            "custom",
+            crate::kinds::fn_factory(|_: toml::Table, _: &mut BuildCtx| Ok(Custom)),
+        );
+        // Shipped kinds publish only the file's table; custom and unknown kinds fail closed.
+        for shipped in ["fixed", "feed", "volatile"] {
+            assert!(!kinds.computes_size_charges(shipped), "{shipped}");
+        }
+        assert!(kinds.computes_size_charges("custom"));
+        assert!(kinds.computes_size_charges("unregistered"));
+
+        let fixed = "{ kind = \"fixed\", mid = \"1.0001\", delta = \"0.0002\" }";
+        let custom = "{ kind = \"custom\" }";
+        let sym_fixed = config_with("size_charges = \"10:0, rest:5\"\n", fixed);
+        let asym_fixed = config_with(
+            "size_charges = \"10:0, rest:5\"\nsize_charges_selling_base = \"5:0, rest:50\"\n",
+            fixed,
+        );
+        let sym_custom = config_with("size_charges = \"10:0, rest:5\"\n", custom);
+        let without = config_with("", custom);
+
+        // Probe calldata itself carries an asymmetric size table at the asked block.
+        let probe = asym_table_probe_calldata(sym_custom.pairs[0].lane, 100).unwrap();
+        let decoded = ethrex_l2_sdk::calldata::decode_calldata(
+            "update(uint256,uint256,uint64,uint256[],bytes)",
+            ethrex_common::Bytes::from(probe),
+        )
+        .unwrap();
+        let [
+            Value::Uint(lane),
+            Value::Uint(header),
+            Value::Uint(max_ts),
+            Value::Array(ext),
+            _,
+        ] = decoded.as_slice()
+        else {
+            panic!("unexpected probe encoding");
+        };
+        let ext: Vec<U256> = ext
+            .iter()
+            .map(|w| match w {
+                Value::Uint(v) => *v,
+                _ => panic!("expected uint256"),
+            })
+            .collect();
+        let stored = crate::update::decode_quote(*header, &ext).unwrap();
+        assert_eq!(*lane, sym_custom.pairs[0].lane);
+        assert_eq!(stored.block, 100);
+        assert_eq!(*max_ts, U256::from(u64::MAX));
+        assert!(stored.table.unwrap().asymmetric());
+
+        // Single-table PropAMM: answers `fills`, reverts `update` with UnsupportedUpdateFlags.
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        rpc.set_vault(Address::from_low_u64_be(0x99));
+        let mut unsupported = unsupported_update_flags_selector().to_vec();
+        unsupported.extend_from_slice(&[0u8; 31]);
+        unsupported.push(crate::update::FLAG_SIZE_TABLE | crate::update::FLAG_ASYM_TABLE);
+        rpc.set_revert(
+            "update(uint256,uint256,uint64,uint256[],bytes)",
+            unsupported,
+        );
+
+        // A static symmetric pair never sends FLAG_ASYM_TABLE, so it still passes and keeps
+        // reading `isUpdater` and `fills` at `latest`.
+        let report = build_report(&client, &sym_fixed, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert!(report.ok(), "{:?}", report.rows[0].failures);
+        assert_eq!(
+            rpc.call_blocks_for("isUpdater(address)"),
+            [serde_json::json!("latest")]
+        );
+        assert_eq!(
+            rpc.call_blocks_for("fills(address,address)"),
+            [serde_json::json!("latest")]
+        );
+        assert!(
+            rpc.call_blocks_for("update(uint256,uint256,uint64,uint256[],bytes)")
+                .is_empty()
+        );
+
+        // Both a per-side config and a custom kind (even on a symmetric config) fail, with
+        // `isUpdater`, `fills` and `update` all pinned to the same block (100 = 0x64).
+        for (name, cfg) in [("asym_fixed", &asym_fixed), ("sym_custom", &sym_custom)] {
+            let froms_before = rpc.call_froms().len();
+            let report = build_report(&client, cfg, lookup, &kinds, TargetKind::Contract)
+                .await
+                .unwrap();
+            assert!(!report.ok(), "{name} should fail");
+            assert!(
+                report.rows[0]
+                    .failures
+                    .iter()
+                    .any(|f| f.contains("UnsupportedUpdateFlags") && f.contains("FLAG_ASYM_TABLE")),
+                "{name}: {:?}",
+                report.rows[0].failures
+            );
+            assert!(
+                rpc.call_froms()[froms_before..].contains(&report.rows[0].updater.unwrap()),
+                "{name}: probe must simulate from the authorized updater"
+            );
+            for sig in [
+                "isUpdater(address)",
+                "fills(address,address)",
+                "update(uint256,uint256,uint64,uint256[],bytes)",
+            ] {
+                assert_eq!(
+                    rpc.call_blocks_for(sig).last(),
+                    Some(&serde_json::json!("0x64")),
+                    "{name}: {sig} must be pinned to the probe block"
+                );
+            }
+        }
+
+        // Pair without `size_charges` is not probed and keeps reading `isUpdater` at `latest`.
+        let report = build_report(&client, &without, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert!(report.ok(), "{:?}", report.rows[0].failures);
+        assert_eq!(
+            rpc.call_blocks_for("isUpdater(address)").last(),
+            Some(&serde_json::json!("latest"))
+        );
+
+        // Unauthorized updater fails on authorization alone, without a spurious flags error.
+        let not_authorized =
+            encode_calldata("r(bool)", &[Value::Bool(false)]).unwrap()[4..].to_vec();
+        rpc.set_is_updater(not_authorized);
+        let report = build_report(&client, &sym_custom, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert!(!report.ok());
+        assert!(
+            !report.rows[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("FLAG_ASYM_TABLE")),
+            "{:?}",
+            report.rows[0].failures
+        );
+
+        // On a PropAMM that accepts FLAG_ASYM_TABLE, both pass; if the latest block could not
+        // be read, the probe fails closed.
+        let rpc = MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        rpc.set_vault(Address::from_low_u64_be(0x99));
+        for cfg in [&asym_fixed, &sym_custom] {
+            let report = build_report(&client, cfg, lookup, &kinds, TargetKind::Contract)
+                .await
+                .unwrap();
+            assert!(report.ok(), "{:?}", report.rows[0].failures);
+        }
+
+        rpc.fail_next("eth_getBlockByNumber", 1);
+        let report = build_report(&client, &sym_custom, lookup, &kinds, TargetKind::Contract)
+            .await
+            .unwrap();
+        assert!(!report.ok());
+        assert!(
+            report.rows[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("FLAG_ASYM_TABLE") && f.contains("latest block")),
+            "{:?}",
+            report.rows[0].failures
+        );
+    }
+
     /// A pair with a table fails on a vault holding more than `FILL_MASK` of a token, or one
     /// whose balance could not be read; one without a table does not, and neither does a
     /// vault at the mask.
@@ -2104,6 +2478,14 @@ mod tests {
             crate::update::FLAG_WIDE_MID
                 | crate::update::FLAG_SIZE_TABLE
                 | crate::update::FLAG_ASYM_TABLE
+        );
+        assert_eq!(
+            UNSUPPORTED_UPDATE_FLAGS_SIG,
+            "UnsupportedUpdateFlags(uint256)"
+        );
+        assert_eq!(
+            declarations(source, "error UnsupportedUpdateFlags"),
+            ["error UnsupportedUpdateFlags(uint256 flags);"]
         );
     }
 

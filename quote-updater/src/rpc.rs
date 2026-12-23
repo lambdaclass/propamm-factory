@@ -91,6 +91,22 @@ pub(crate) async fn call_as(
     call_outcome(client, overrides, to, calldata).await
 }
 
+/// [`call_as`] pinned to `block`, for a probe whose contract checks `block.number`.
+pub(crate) async fn call_as_at(
+    client: &EthClient,
+    from: Address,
+    to: Address,
+    calldata: Vec<u8>,
+    block: BlockIdentifier,
+) -> Result<CallOutcome> {
+    let overrides = Overrides {
+        from: Some(from),
+        block: Some(block),
+        ..Default::default()
+    };
+    call_outcome(client, overrides, to, calldata).await
+}
+
 /// The one body of [`call_view_outcome`] and [`call_as`].
 async fn call_outcome(
     client: &EthClient,

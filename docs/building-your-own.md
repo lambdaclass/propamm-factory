@@ -97,6 +97,11 @@ What to know:
     side. A table of seven rows for both sides fits an update, and capped on one side it does
     not. `SizeCharges::check_rows([selling.rows() + 1, buying.rows()])?` in `validate` refuses
     such a file, which `--check` alone sees only at the room it priced.
+  - Because a custom kind can publish a table per side even on a symmetric `size_charges`,
+    preflight probes the target for `FLAG_ASYM_TABLE`. A `Factory` that never calls
+    `with_size_charges` may override `computes_size_charges` to `false` so a symmetric pair can
+    still run on a single-table PropAMM (the core then refuses any computed table from it); a
+    `pricer_fn` inherits `true` and becomes a `Factory` if it needs that.
 
   `examples/capped.rs` is a whole one, and "A table computed every tick" in
   [the manual](manual.md) is what it does and does not promise.

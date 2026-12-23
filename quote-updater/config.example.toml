@@ -379,7 +379,9 @@ max_deviation = "0.002"
 # charge, with `delta`, stays below 10000 bp, the whole fill. Each six rows add a word to the
 # update. Without it the
 # contract charges its fixed impact, 1 bp for a fill of the whole vault. Needs a PropAMM that
-# reads size tables, which `--check` asks.
+# reads size tables, which `--check` asks (and also per-side tables whenever a custom pricing
+# kind can compute tables on every tick, unless its `Factory::computes_size_charges` returns
+# false).
 # See "Size charges" in docs/manual.md. A pricing kind of your own can compute the table on every
 # tick from this one; the pair still has to state it.
 # size_charges = "10:0, 30:2, rest:5"
@@ -389,7 +391,7 @@ max_deviation = "0.002"
 # `size_charges`; the second key, if set, replaces `size_charges` for them too. One of these
 # alone, with no `size_charges`, is refused: the other side has no table. Both sides' tables
 # take at most three words together, six rows a word each. Needs a PropAMM that reads a table
-# per side. See "A table per side" in docs/manual.md.
+# per side, which `--check` probes. See "A table per side" in docs/manual.md.
 # size_charges_selling_base = "5:0, rest:50"
 # size_charges_buying_base = "10:0, 20:1, rest:5"
 

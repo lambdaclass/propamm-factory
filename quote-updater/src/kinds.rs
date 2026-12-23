@@ -59,6 +59,7 @@ pub(crate) trait ErasedPricer: Send + Sync {
     fn fields(&self) -> &'static [FormField];
     fn form_help(&self) -> &'static str;
     fn summary(&self, table: &toml::Table) -> Result<String>;
+    fn computes_size_charges(&self) -> bool;
     fn build<'a>(
         &'a self,
         table: &'a toml::Table,
@@ -96,6 +97,10 @@ impl<F: Factory> ErasedPricer for F {
     fn summary(&self, table: &toml::Table) -> Result<String> {
         let cfg = typed::<F::Config>(table)?;
         Ok(Factory::summary(self, &cfg))
+    }
+
+    fn computes_size_charges(&self) -> bool {
+        Factory::computes_size_charges(self)
     }
 
     fn build<'a>(
@@ -446,6 +451,14 @@ impl Kinds {
     /// A registered kind's form help, or `None` for a kind nobody registered.
     pub(crate) fn pricer_form_help(&self, kind: &str) -> Option<&'static str> {
         self.pricers.get(kind).map(|factory| factory.form_help())
+    }
+
+    /// Whether `kind` may compute per-tick size charges (`Factory::computes_size_charges`).
+    /// Unregistered kinds fail closed (`true`).
+    pub(crate) fn computes_size_charges(&self, kind: &str) -> bool {
+        self.pricers
+            .get(kind)
+            .is_none_or(|factory| factory.computes_size_charges())
     }
 
     /// One line for a pair's stanza: the kind, then its factory's summary of the stanza,

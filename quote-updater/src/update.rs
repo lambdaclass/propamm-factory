@@ -463,6 +463,8 @@ pub struct ValueSource {
     /// `BuildCtx::landings` feed. A pricer that never asked for it has no reader, and the
     /// report goes nowhere.
     landings: tokio::sync::watch::Sender<Option<crate::pricing::LandingReport>>,
+    /// Whether this pricing kind's `Factory::computes_size_charges` allows per-tick tables.
+    computes_size_charges: bool,
 }
 
 /// What a pricer's build declared, bound to its metric series, and the tasks it started.
@@ -603,7 +605,16 @@ impl ValueSource {
             latch: crate::guard::Latch::new(),
             guards: Arc::new(Mutex::new(Vec::new())),
             landings: tokio::sync::watch::channel(None).0,
+            computes_size_charges: true,
         }
+    }
+
+    /// Records whether this pricer's factory permits per-tick size charges
+    /// (`Factory::computes_size_charges`), so the core refuses any table from one that opted
+    /// out of preflight's `FLAG_ASYM_TABLE` probe.
+    pub(crate) fn with_computes_size_charges(mut self, computes_size_charges: bool) -> Self {
+        self.computes_size_charges = computes_size_charges;
+        self
     }
 
     /// The size charges the pair's file states, if any: what an update carries when its
@@ -822,7 +833,8 @@ impl ValueSource {
         // turn at the band is what stops a kind whose mid does not follow the market, a
         // `fixed` price, once the market leaves the band.
         let judged = priced.and_then(|priced| {
-            crate::pricing::backstop(priced, market.as_ref(), &self.pair)
+            crate::pricing::check_computed_size_charges(priced, self.computes_size_charges)
+                .and_then(|()| crate::pricing::backstop(priced, market.as_ref(), &self.pair))
                 .and_then(|quote| {
                     band.check(quote.mid)?;
                     if let Some(market) = &market {
@@ -1435,6 +1447,37 @@ mod tests {
             assert_eq!(priced.quote.size_charges, Some(published));
             assert_eq!(*saw.lock().unwrap(), Some(published));
         }
+
+        // A kind that opted out of preflight's `FLAG_ASYM_TABLE` probe is refused if it
+        // still tries to publish a computed table, while publishing `None` (the file's own)
+        // still works.
+        let opted_out = |gives| {
+            ValueSource::new(
+                Box::new(Gives(gives)),
+                "gives",
+                None,
+                Arc::new(test_shape(false, 18)),
+                Bound::none(),
+            )
+            .with_size_table(own)
+            .with_computes_size_charges(false)
+        };
+        assert_eq!(
+            opted_out(None)
+                .current_detailed(&MidBand::default())
+                .unwrap()
+                .quote
+                .size_charges,
+            Some(own)
+        );
+        let err = opted_out(Some(computed))
+            .current_detailed(&MidBand::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(UnusableKind::DeltaOverflow));
+        assert!(
+            format!("{err}").contains("computes_size_charges() == false"),
+            "{err}"
+        );
     }
 
     fn params() -> UpdateParams {
