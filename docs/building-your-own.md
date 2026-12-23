@@ -95,8 +95,8 @@ What to know:
     infinite, which `capped` refuses.
   - Each side takes whole words of six rows, three words in all, and a cap can add a row to its
     side. A table of seven rows for both sides fits an update, and capped on one side it does
-    not. `selling.capped_in_each_row(over)?` gives `validate` the longest tables a cap makes, to
-    try with the other side's.
+    not. `SizeCharges::check_rows([selling.rows() + 1, buying.rows()])?` in `validate` refuses
+    such a file, which `--check` alone sees only at the room it priced.
 
   `examples/capped.rs` is a whole one, and "A table computed every tick" in
   [the manual](manual.md) is what it does and does not promise.

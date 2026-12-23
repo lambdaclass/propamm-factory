@@ -501,9 +501,11 @@ mod tests {
         ] {
             let rpc = MockRpc::spawn(100).await;
             rpc.serve_receipts();
-            let held =
-                update::encode_quote(101, U256::exp10(14), U256::exp10(18), Some(&table)).unwrap();
-            rpc.set_latest_quote(held.header, held.ext);
+            let hold = |table: &SizeCharges| {
+                let held = update::encode_quote(101, U256::exp10(14), U256::exp10(18), Some(table))
+                    .unwrap();
+                rpc.set_latest_quote(held.header, held.ext);
+            };
             let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
             let recorder = record::Recorder::new();
             let resolved = ResolvedPair {
@@ -554,10 +556,16 @@ mod tests {
                 recorder: Some(recorder.clone()),
                 quote_id: true,
             };
+            // The same price under another table is not the update sent.
+            hold(&SizeCharges::parse("rest:7").unwrap());
+            let err = push_update(&client, &live, &opts, true).await.unwrap_err();
+            assert!(format!("{err:#}").contains("read-back mismatch"), "{err:#}");
+            assert_eq!(recorder.take_quotes().len(), 0);
+            hold(&table);
             push_update(&client, &live, &opts, true).await.unwrap();
             let sent = rpc.raw_transactions();
-            assert_eq!(sent.len(), 1);
-            let stamped = update::stamped(&sent[0]);
+            assert_eq!(sent.len(), 2);
+            let stamped = update::stamped(&sent[1]);
             assert_eq!(stamped.table, Some(table));
             let gas_limit = update::UPDATE_GAS_LIMIT + 25_000 * words;
             assert_eq!(stamped.gas_limit, gas_limit, "{table:?}");

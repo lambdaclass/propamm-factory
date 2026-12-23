@@ -80,47 +80,43 @@ fn a_stale_vault_reading_quotes_nothing_rather_than_the_files_charges() {
     );
 }
 
-/// What no tick could publish is refused with the file: without this, the last of these
-/// quotes while the vault is near its cap and withdraws once it has room.
+/// What the kind cannot work with is refused with the file: a table too long once the cap adds
+/// its row would otherwise quote at some rooms and be withdrawn at the rest.
 #[test]
-fn a_file_no_tick_or_only_some_could_publish_is_refused() {
-    let refused = |stanza: &str, change: &dyn Fn(&mut PairShape)| {
+fn a_file_whose_capped_table_would_not_always_fit_is_refused() {
+    type Change<'a> = &'a dyn Fn(&mut PairShape);
+    let refused = |change: Change| {
         let mut pair = sized(false);
         change(&mut pair);
         let inputs = testing::Inputs {
             inventory: Some(testing::inventory(10.0, 100_000.0)),
             ..Default::default()
         };
-        testing::build_with(&capped::CappedFactory, stanza, &pair, inputs)
+        testing::build_with(&capped::CappedFactory, STANZA, &pair, inputs)
             .map(drop)
             .map_err(|err| format!("{err:#}"))
     };
     let six = "1:0, 2:1, 5:2, 10:3, 20:4, rest:5";
     let seven = "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10";
     let charges = |text: &str| Some(SizeCharges::parse(text).unwrap());
-    assert_eq!(
-        refused(STANZA, &|pair| pair.size_table = charges(six)),
-        Ok(())
-    );
-    for (stanza, change, why) in [
-        (
-            STANZA,
-            &(|pair: &mut PairShape| pair.size_table = None) as &dyn Fn(&mut PairShape),
-            "needs size_charges",
-        ),
-        (
-            STANZA,
-            &|pair| pair.sources = 0,
-            "needs a symbol or sources",
-        ),
-        (
-            "half_spread = 0.6\nmax_base = 1.0\nover = 0.4",
-            &|_| (),
-            "leave a taker past the cap nothing",
-        ),
-        (STANZA, &|pair| pair.size_table = charges(seven), "4 words"),
-    ] {
-        let err = refused(stanza, change).unwrap_err();
+    assert_eq!(refused(&|pair| pair.size_table = charges(six)), Ok(()));
+    // At some room each of these comes to the other side's table, where the two are one.
+    let sides = |selling: &str, buying: &str| {
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let pair = sized(false);
+        Some(pair.size_charges(&table(selling), &table(buying)).unwrap())
+    };
+    let narrow = "0.0001:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10";
+    let cut = "1:0, 2:1, 5:2, 10:3, 20:4, 20.0001:5, rest:100";
+    let changes: [(Change, &str); 5] = [
+        (&|pair| pair.size_table = None, "needs size_charges"),
+        (&|pair| pair.sources = 0, "needs a symbol or sources"),
+        (&|pair| pair.size_table = charges(seven), "4 words"),
+        (&|pair| pair.size_table = charges(narrow), "4 words"),
+        (&|pair| pair.size_table = sides(six, cut), "4 words"),
+    ];
+    for (change, why) in changes {
+        let err = refused(change).unwrap_err();
         assert!(err.contains(why), "{err}");
     }
 }

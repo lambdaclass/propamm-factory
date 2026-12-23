@@ -2645,23 +2645,34 @@ mod tests {
             );
             assert!(wait_for_block(&b, block + 1, Duration::from_secs(5)).await);
         }
-        let stood = pair
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|event| match event {
-                crate::observe::Event::Block {
-                    block: 101,
-                    outcome,
-                    ..
-                } => Some(outcome.clone()),
-                _ => None,
-            });
+        // Told by a task of their own, so not by now necessarily.
+        let stood = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let told = pair
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|event| match event {
+                        crate::observe::Event::Block {
+                            block: 101,
+                            outcome,
+                            ..
+                        } => Some(outcome.clone()),
+                        _ => None,
+                    });
+                match told {
+                    Some(outcome) => return outcome,
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("observers are told of the block");
         assert!(
-            matches!(stood, Some(crate::observe::BlockOutcome::Quoted { size_charges, .. })
+            matches!(stood, crate::observe::BlockOutcome::Quoted { size_charges, .. }
                 if size_charges == Some(cut)),
-            "observers are told the table that stood: {stood:?}"
+            "{stood:?}"
         );
         pair.shutdown().await;
     }

@@ -77,7 +77,7 @@ pub struct SizeTable {
 /// A pair's size charges as its updates carry them: one table both sides pay, or a table per
 /// side, which the update carries under `FLAG_ASYM_TABLE`.
 ///
-/// A pricer builds one with [`crate::pricing::TickCtx::size_charges`], which knows which side
+/// A pricer builds one with [`crate::pricing::PairShape::size_charges`], which knows which side
 /// sells the base.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SizeCharges {
@@ -123,16 +123,28 @@ impl SizeCharges {
         if side0 == side1 {
             return Ok(SizeCharges::both(side0));
         }
+        SizeCharges::check_rows([side0.rows(), side1.rows()])?;
         let first = side0.words();
         let words = [first.as_slice(), &side1.words()].concat();
-        ensure!(
-            words.len() <= MAX_WORDS,
-            "the two sides' tables take {} words together, more than the {MAX_WORDS} a \
-             pair may publish: {} rows over both sides, six to a word for each side",
-            words.len(),
-            side0.rows.len() + side1.rows.len()
-        );
         Ok(SizeCharges::pack(&words, first.len()))
+    }
+
+    /// Refuses two different tables of `rows` rows, one a side, that no update carries: each
+    /// side takes whole words of six rows, and a pair may publish three words.
+    ///
+    /// For the `validate` of a kind that computes them, whose rows can grow on some tick past
+    /// what fits: the count is all it depends on, so the most rows each side can come to says
+    /// whether every tick's tables fit.
+    pub fn check_rows(rows: [usize; 2]) -> Result<()> {
+        let words: usize = rows.iter().map(|rows| rows.div_ceil(ROWS_PER_WORD)).sum();
+        ensure!(
+            words <= MAX_WORDS,
+            "the two sides' tables take {words} words together, more than the {MAX_WORDS} a \
+             pair may publish: {} and {} rows, six to a word for each side",
+            rows[0],
+            rows[1]
+        );
+        Ok(())
     }
 
     /// [`Self::by_side`] for the sides as a person names them: the table takers selling the
@@ -368,27 +380,13 @@ impl SizeTable {
     /// goes past `room`.
     ///
     /// Refuses a `room` that is not finite, which a share of an empty balance is, an `over`
-    /// below zero or not below the whole fill, and a result of more than 18 rows, one more
-    /// than this table's at most.
+    /// below zero or not below the whole fill, and a result of more than 18 rows. It has at
+    /// most one row more than this table, which is what [`SizeCharges::check_rows`] needs to
+    /// know that it fits an update at any room.
     pub fn capped(&self, room: f64, over: f64) -> Result<SizeTable, Refusal> {
         end_millionths(room)
             .wrap_err("the room")
             .and_then(|room| self.cap(room, charge_millionths(over)?))
-            .map_err(uncomputable)
-    }
-
-    /// [`Self::capped`] at `over` with the room ending inside each of this table's rows in
-    /// turn: the longest tables it makes, one a row. For a kind's `validate` to put each with
-    /// the other side's ([`PairShape::size_charges`]), so that a file whose capped table fits
-    /// an update only while the room is small is refused, and not the ticks where it is not.
-    ///
-    /// [`PairShape::size_charges`]: crate::pricing::PairShape::size_charges
-    pub fn capped_in_each_row(&self, over: f64) -> Result<Vec<SizeTable>, Refusal> {
-        let starts = std::iter::once(0).chain(self.rows.iter().map(|row| row.end));
-        starts
-            .take(self.rows.len())
-            .map(|start| self.cap((start + 1).min(MAX_END as u32), charge_millionths(over)?))
-            .collect::<Result<_>>()
             .map_err(uncomputable)
     }
 
@@ -494,6 +492,11 @@ impl SizeTable {
             (charge + U256::exp10((6 - price_decimals) as usize) - 1)
                 / U256::exp10((6 - price_decimals) as usize)
         }
+    }
+
+    /// How many rows it has, `rest` included.
+    pub fn rows(&self) -> usize {
+        self.rows.len()
     }
 
     /// The table as it is published: `10:0, 30:2, rest:5`.
@@ -1074,6 +1077,7 @@ mod tests {
                     let capped = own
                         .capped(f64::from(room) / 1e6, f64::from(over) / 1e6)
                         .unwrap();
+                    assert!(capped.rows() <= own.rows() + 1, "{text}: {capped:?}");
                     let edges = own
                         .rows
                         .iter()
@@ -1131,47 +1135,26 @@ mod tests {
         // A cut inside the last row is a row more.
         let refusal = full.capped(0.175, 0.01).unwrap_err();
         assert!(refusal.message().contains("more than the 18"), "{refusal}");
-        let refusal = full.capped_in_each_row(0.01).unwrap_err();
-        assert!(refusal.message().contains("more than the 18"), "{refusal}");
     }
 
-    /// What a `validate` checks covers every tick: if each of the tables `capped_in_each_row`
-    /// makes fits an update beside the other side's, so does the table at any room.
+    /// What fits by its row count fits whatever the tables say, and by one row more does not:
+    /// each side's rows take whole words.
     #[test]
-    fn tables_that_fit_capped_in_each_row_fit_at_any_room() {
-        let mut fitted = [0, 0];
-        for (selling, buying) in [
-            ("10:0, 30:2, rest:5", "10:0, 30:2, rest:5"),
-            (
-                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
-                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
-            ),
-            (
-                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
-                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
-            ),
-            (
-                "1:0, 2:1, 5:2, 10:3, rest:4",
-                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
-            ),
-            (
-                "1:0, 2:1, 5:2, 10:3, 20:4, rest:5",
-                "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10",
-            ),
-            ("0.0001:0, 104.8575:1, rest:2", "rest:2"),
-        ] {
-            let (selling, buying) = (table(selling), table(buying));
-            for over in [0.0, 0.000_15, 0.0003, 0.0005, 0.001, 0.01] {
-                let fits = |capped: &SizeTable| SizeCharges::by_side(capped, &buying).is_ok();
-                let each = selling.capped_in_each_row(over).unwrap();
-                assert_eq!(each.len(), selling.rows.len());
-                let every = (0..=2_100)
-                    .all(|room| fits(&selling.capped(f64::from(room) / 2_000.0, over).unwrap()));
-                assert_eq!(each.iter().all(fits), every, "{selling:?} at {over}");
-                fitted[usize::from(every)] += 1;
+    fn two_tables_fit_by_their_rows_alone() {
+        let of = |rows: usize, charge: f64| {
+            SizeTable::from_rows((1..rows).map(|i| (i as f64 / 100.0, 0.0)), charge).unwrap()
+        };
+        for (rows0, most) in [(1, 12), (6, 12), (7, 6), (12, 6)] {
+            for rows1 in [1, most, most + 1, MAX_ROWS] {
+                let (side0, side1) = (of(rows0, 0.001), of(rows1, 0.002));
+                assert_eq!((side0.rows(), side1.rows()), (rows0, rows1));
+                for (a, b) in [(&side0, &side1), (&side1, &side0)] {
+                    let fits = SizeCharges::check_rows([a.rows(), b.rows()]).is_ok();
+                    assert_eq!(fits, rows1 <= most, "{rows0} and {rows1}");
+                    assert_eq!(SizeCharges::by_side(a, b).is_ok(), fits);
+                }
             }
         }
-        assert!(fitted[0] > 0 && fitted[1] > 0, "{fitted:?}");
     }
 
     /// Two equal sets of charges are one value however they were made, in a set too: what

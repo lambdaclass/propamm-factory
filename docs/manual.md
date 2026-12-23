@@ -504,9 +504,9 @@ A vault holding 40,000 of base and 100,000 of quote has room for 5,000, 5% of wh
 taker selling the base with. That side's table is `5:0, rest:100`, and once a fill has taken
 the room it is `rest:100`.
 
-- **It fits the update at any room.** A cap can add a row to its side, and the two sides take
-  whole words of six rows, three in all, so `capped` refuses a file whose table would be too
-  long at some room: seven rows for both sides, for example.
+- **It leaves a row to spare.** The cap can add a row to its side, and the two sides take whole
+  words of six rows, three in all. `capped` refuses a file with no space for that row: seven
+  rows for both sides, for example, where six are fine.
 - **The pair states a table too.** A computed one is refused, under `delta_overflow`, on a pair
   with no `size_charges`. That key is what `--check` asks the PropAMM about, and a table sent to
   one that does not read them reverts every update.

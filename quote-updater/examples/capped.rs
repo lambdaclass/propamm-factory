@@ -20,7 +20,10 @@
 
 use std::time::Duration;
 
-use quote_updater::{eyre, prelude::*};
+use quote_updater::{
+    eyre::{self, WrapErr},
+    prelude::*,
+};
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,18 +91,11 @@ impl Factory for CappedFactory {
             pair.sources > 0,
             "the cap is priced at the market, so the pair needs a symbol or sources"
         );
-        eyre::ensure!(
-            cfg.half_spread + cfg.over < 1.0,
-            "half_spread {} and over {} leave a taker past the cap nothing",
-            cfg.half_spread,
-            cfg.over
-        );
-        // Wherever the room ends, the capped table and the other side's fit one update.
+        // The cap adds a row at some rooms and not at others, so `--check`, which prices one
+        // of them, would not see a table too long for an update at another.
         let (selling, buying) = pair.size_tables()?;
-        for capped in selling.capped_in_each_row(cfg.over)? {
-            pair.size_charges(&capped, &buying)?;
-        }
-        Ok(())
+        SizeCharges::check_rows([selling.rows() + 1, buying.rows()])
+            .wrap_err("size_charges, with the row the cap can add for takers selling the base")
     }
 
     fn build<'a>(
