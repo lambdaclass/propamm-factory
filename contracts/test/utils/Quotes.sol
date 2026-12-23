@@ -12,6 +12,7 @@ abstract contract Quotes is Test {
     uint256 internal constant FLAG_WIDE_MID = 0x01;
     uint256 internal constant FLAG_SIZE_TABLE = 0x02;
     uint256 internal constant FLAG_RETAIL_DELTA = 0x04;
+    uint256 internal constant FLAG_ASYM_TABLE = 0x08;
 
     /// A quote header from its fields, with no range checks, so tests can build bad ones.
     function _header(uint256 blockNumber, uint256 version, uint256 flags, uint256 delta, uint256 mid)
@@ -117,6 +118,46 @@ abstract contract Quotes is Test {
         for (uint256 i = 0; i < table.length; i++) {
             ext[base.length + i] = table[i];
         }
+    }
+
+    /// `_quoteWithTable` with a table per side: `rows0` for takers selling token0, then, under
+    /// `FLAG_ASYM_TABLE`, `rows1`'s words for takers selling token1.
+    function _quoteWithTables(uint256 delta, uint256 mid, uint256[] memory rows0, uint256[] memory rows1)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        (header, ext) = _quoteWithTable(delta, mid, rows0);
+        return _withSecondTable(header, ext, rows1);
+    }
+
+    /// `_quoteWithTables` with a retail delta: its word goes between the two tables.
+    function _quoteWithTablesAndRetail(
+        uint256 delta,
+        uint256 retailDelta,
+        uint256 mid,
+        uint256[] memory rows0,
+        uint256[] memory rows1
+    ) internal view returns (uint256 header, uint256[] memory ext) {
+        (header, ext) = _quoteWithTableAndRetail(delta, retailDelta, mid, rows0);
+        return _withSecondTable(header, ext, rows1);
+    }
+
+    /// A quote with `rows1` added under `FLAG_ASYM_TABLE`, its words the last.
+    function _withSecondTable(uint256 header, uint256[] memory base, uint256[] memory rows1)
+        internal
+        pure
+        returns (uint256, uint256[] memory ext)
+    {
+        uint256[] memory second = _tableWords(rows1);
+        ext = new uint256[](base.length + second.length);
+        for (uint256 i = 0; i < base.length; i++) {
+            ext[i] = base[i];
+        }
+        for (uint256 i = 0; i < second.length; i++) {
+            ext[base.length + i] = second[i];
+        }
+        return (header | (FLAG_ASYM_TABLE << 192), ext);
     }
 
     function _keyOf(address tokenX, address tokenY) internal pure returns (uint256) {

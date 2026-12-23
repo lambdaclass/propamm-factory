@@ -526,6 +526,54 @@ contract PropAMMRetailTest is Quotes {
         assertEq(_retailQuote(WETH, USDT, amountIn), retail, "retail");
     }
 
+    /// With a table per side the retail delta sits between the two, whatever their lengths. Each
+    /// side, retail or not, prices as from a quote carrying only its own table and its own spread.
+    function test_aRetailDeltaSitsBetweenTheTablesPerSide() public {
+        uint256[2] memory mids = [MID, uint256(type(uint128).max) + 1];
+        uint256[4] memory rowCounts = [uint256(1), 7, 18, 24];
+        for (uint256 m = 0; m < mids.length; m++) {
+            for (uint256 i = 0; i < rowCounts.length; i++) {
+                for (uint256 j = 0; j < rowCounts.length; j++) {
+                    // The second table charges 3 bp more, so no row of one prices like the other's.
+                    _checkLayoutBySide(mids[m], _rows(rowCounts[i]), _rows(rowCounts[j], 300));
+                }
+            }
+        }
+    }
+
+    function _checkLayoutBySide(uint256 mid, uint256[] memory rows0, uint256[] memory rows1) internal {
+        uint256 wide = mid > type(uint128).max ? 1 : 0;
+        // About a tenth of the vault's USDT; at the wide `mid` its worth in WETH is a few wei.
+        uint256 weth = wide == 1 ? 18_000 : 4_000e18;
+        uint256 usdt = 6_400_000e6;
+
+        _send(DELTA, mid, rows0);
+        uint256 plain0 = amm.quote(WETH, USDT, weth);
+        _send(RETAIL, mid, rows0);
+        uint256 retail0 = amm.quote(WETH, USDT, weth);
+        _send(DELTA, mid, rows1);
+        uint256 plain1 = amm.quote(USDT, WETH, usdt);
+        _send(RETAIL, mid, rows1);
+        uint256 retail1 = amm.quote(USDT, WETH, usdt);
+        assertGt(retail0, plain0);
+        assertGt(retail1, plain1);
+
+        (uint256 header, uint256[] memory ext) = _quoteWithTablesAndRetail(DELTA, RETAIL, mid, rows0, rows1);
+        assertEq(ext[wide + (rows0.length + 5) / 6], RETAIL);
+        _send(header, ext);
+
+        for (uint256 i = 0; i < ext.length; i++) {
+            assertEq(_storedExt(i), ext[i], "stored word");
+        }
+        (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(_keyOf(WETH, USDT));
+        assertEq(storedHeader, header);
+        assertEq(stored, ext);
+        assertEq(amm.quote(WETH, USDT, weth), plain0, "side 0, the rest");
+        assertEq(_retailQuote(WETH, USDT, weth), retail0, "side 0, retail");
+        assertEq(amm.quote(USDT, WETH, usdt), plain1, "side 1, the rest");
+        assertEq(_retailQuote(USDT, WETH, usdt), retail1, "side 1, retail");
+    }
+
     /// The retail delta moves when the table before it changes size. Each quote is read by its own
     /// flags, never by what an earlier one left behind.
     function test_aRetailDeltaIsReadFromItsNewPlaceWhenTheTableChanges() public {
@@ -585,10 +633,15 @@ contract PropAMMRetailTest is Quotes {
     }
 
     /// `n` rows ending every half percent of the vault, each charging 0.1 bp more than the last.
-    function _rows(uint256 n) internal pure returns (uint256[] memory rows) {
+    function _rows(uint256 n) internal pure returns (uint256[] memory) {
+        return _rows(n, 0);
+    }
+
+    /// The same rows, the first charging `from` millionths.
+    function _rows(uint256 n, uint256 from) internal pure returns (uint256[] memory rows) {
         rows = new uint256[](n);
         for (uint256 i = 0; i < n; i++) {
-            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 5_000, i * 10);
+            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 5_000, from + i * 10);
         }
     }
 

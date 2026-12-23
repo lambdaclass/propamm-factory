@@ -326,6 +326,8 @@ pub fn authorization_failure(
 /// Whether `fills(vault, token)` answered as a PropAMM with size tables does: one 32-byte word. A
 /// PropAMM from before them has no such getter and reverts. Not proof of the capability
 /// (another contract could answer one word), only that the target is not the older PropAMM.
+/// Nor of `FLAG_ASYM_TABLE`: it ships with size tables, so this holds only while no PropAMM
+/// that has `fills` and refuses that flag is deployed.
 pub fn fills_answered(ret: Option<&[u8]>) -> bool {
     ret.is_some_and(|ret| ret.len() == 32)
 }
@@ -2125,6 +2127,44 @@ mod tests {
         );
     }
 
+    /// The quote header's version and flags are the contract's.
+    #[test]
+    fn the_update_flags_are_the_contracts() {
+        let source = include_str!("../../contracts/src/PropAMM.sol");
+        assert_eq!(
+            declarations(source, "constant UPDATE_VERSION"),
+            [format!(
+                "uint8 constant UPDATE_VERSION = {};",
+                crate::update::UPDATE_VERSION
+            )]
+        );
+        for (name, flag) in [
+            ("FLAG_WIDE_MID", crate::update::FLAG_WIDE_MID),
+            ("FLAG_SIZE_TABLE", crate::update::FLAG_SIZE_TABLE),
+            ("FLAG_RETAIL_DELTA", crate::update::FLAG_RETAIL_DELTA),
+            ("FLAG_ASYM_TABLE", crate::update::FLAG_ASYM_TABLE),
+        ] {
+            assert_eq!(
+                declarations(source, &format!("constant {name}")),
+                [format!("uint256 constant {name} = {flag:#04x};")]
+            );
+        }
+        // The mask the contract takes is these four and nothing more, as the updater's is.
+        assert_eq!(
+            declarations(source, "constant SUPPORTED_FLAGS"),
+            [
+                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;"
+            ]
+        );
+        assert_eq!(
+            crate::update::SUPPORTED_FLAGS,
+            crate::update::FLAG_WIDE_MID
+                | crate::update::FLAG_SIZE_TABLE
+                | crate::update::FLAG_RETAIL_DELTA
+                | crate::update::FLAG_ASYM_TABLE
+        );
+    }
+
     /// A config with one pair, the shape the preflight tests below build a report for.
     fn one_pair_config(allow_no_pairs: bool) -> Config {
         let pairs = if allow_no_pairs {
@@ -2752,7 +2792,7 @@ mod tests {
         let balance = U256::from(UPDATE_GAS_LIMIT) * base_fee * 1_000u64;
         let (plain, _) = runway_row(updater, Some(balance), Some(base_fee), UPDATE_GAS_LIMIT);
         assert_eq!(plain, Some(1_000));
-        let table = crate::size_table::SizeTable::parse("10:0, rest:5").unwrap();
+        let table = crate::size_table::SizeCharges::parse("10:0, rest:5").unwrap();
         let limit = crate::update::update_gas_limit(Some(&table), false);
         let (with_table, _) = runway_row(updater, Some(balance), Some(base_fee), limit);
         assert_eq!(with_table, Some(balance.as_u64() / (limit * 1_000_000_000)),);

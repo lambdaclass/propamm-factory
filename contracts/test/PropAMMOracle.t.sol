@@ -344,11 +344,12 @@ contract PropAMMOracleTest is Quotes {
         }
     }
 
-    /// Every flag but the wide `mid`, the size table and the retail delta belongs to a feature
+    /// Every flag but the wide `mid`, the size tables and the retail delta belongs to a feature
     /// this implementation cannot price, so a quote using one is refused before it is stored,
-    /// whatever `ext` it carries.
+    /// whatever `ext` it carries. So is a second size table without a first.
+    /// `test_asym_takesExactlyTheFlagsItCanPrice` walks every flags byte.
     function test_update_refusesAnUnknownFlag() public {
-        uint256[4] memory flagSets = [uint256(0x08), 0x09, 0x0e, 0x80];
+        uint256[4] memory flagSets = [uint256(0x08), 0x0c, 0x10, 0x80];
         for (uint256 i = 0; i < flagSets.length; i++) {
             uint256 header = _header(vm.getBlockNumber(), 1, flagSets[i], 5e14, 1600e18);
             vm.prank(updater);

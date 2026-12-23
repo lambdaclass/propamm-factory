@@ -567,10 +567,10 @@ pub struct PairShape {
     /// its venues may disagree before the core withdraws the quote. `None` is the default
     /// limit, which follows the spread the pair publishes; see `agreement`.
     pub max_source_divergence: Option<U256>,
-    /// The pair's `size_charges`, which ride on every update it publishes. The core holds
-    /// `delta` plus the table's top charge below one whole unit, which is where PropAMM
-    /// refuses the quote (`size_table::check_spread`).
-    pub size_table: Option<crate::size_table::SizeTable>,
+    /// The pair's size charges, one table or one per side, which ride on every update it
+    /// publishes. The core holds `delta` plus either side's top charge below one whole unit,
+    /// which is where PropAMM refuses the quote (`size_table::check_spread`).
+    pub size_table: Option<crate::size_table::SizeCharges>,
 }
 
 /// The pair's reference market this tick: the composite of its `symbol`/`sources`, fresh.
@@ -1605,7 +1605,7 @@ mod tests {
         let unit = crate::config::spread_scale(18);
         let mid = U256::exp10(18);
         let top = U256::from(5u64) * U256::exp10(14);
-        p.size_table = Some(crate::size_table::SizeTable::parse("10:1, rest:5").unwrap());
+        p.size_table = Some(crate::size_table::SizeCharges::parse("10:1, rest:5").unwrap());
         let err = backstop(PricerOutput::new(unit - top, mid), None, &p).unwrap_err();
         assert_eq!(err.kind(), Some(UnusableKind::DeltaOverflow));
         assert!(format!("{err}").contains("size_charges"), "{err}");

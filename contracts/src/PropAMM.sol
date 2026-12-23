@@ -63,7 +63,7 @@ error WrongBlock(uint256 quotedBlock, uint256 currentBlock);
 error QuoteExpired(uint256 maxTs, uint256 timestamp);
 /// A quote header `version` other than `UPDATE_VERSION`.
 error UnsupportedUpdateVersion(uint256 version);
-/// A quote header with a `flags` bit outside `SUPPORTED_FLAGS`.
+/// A quote header with a `flags` bit outside `SUPPORTED_FLAGS`, or `FLAG_ASYM_TABLE` without `FLAG_SIZE_TABLE`.
 error UnsupportedUpdateFlags(uint256 flags);
 /// A quote header whose fields contradict its flags: an inline `mid` next to `FLAG_WIDE_MID`.
 error InvalidHeader(uint256 header);
@@ -135,6 +135,7 @@ contract PropAMM is
     ///     the full `mid`  (FLAG_WIDE_MID, 0x01)      1 word,          from index 0
     ///     the size table  (FLAG_SIZE_TABLE, 0x02)    ceil(n/6) words, after the wide `mid`
     ///     the retail delta (FLAG_RETAIL_DELTA, 0x04) 1 word,          after the size table
+    ///     side 1's table  (FLAG_ASYM_TABLE, 0x08)    ceil(n/6) words, after the retail delta
     ///
     /// Every update writes all the words its flags call for, so an index that changes meaning
     /// from one quote to the next is always rewritten before it is read under the new one.
@@ -147,8 +148,8 @@ contract PropAMM is
     }
 
     /// @notice What `_pricing` reads for one pair in one direction, for `_amountOut` to price with.
-    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`. The last
-    /// four fields are set only when the quote carries a size table.
+    /// @dev A fill's worth at mid, in tokenOut units, is `amountIn * midNum / midDen`.
+    /// `tokenOut`, `filled` and `ref` are set only when the quote carries a size table.
     struct Pricing {
         address vault;
         uint256 vaultBalance;
@@ -156,7 +157,8 @@ contract PropAMM is
         uint256 midNum;
         uint256 midDen;
         uint256 pairKey;
-        /// The quote's size table (see `SizeTable`); empty when it has none.
+        /// The size table that prices this direction (see `SizeTable`); empty when the quote has
+        /// none.
         uint256[] table;
         /// The token the fill pays out: the vault's count of it in `fills` is this fill's.
         address tokenOut;
@@ -218,9 +220,13 @@ contract PropAMM is
     /// after the wide `mid` and the size table, whichever of them it has. Retail flow fills at it
     /// in place of `delta`; without it, retail flow fills at `delta`.
     uint256 constant FLAG_RETAIL_DELTA = 0x04;
+    /// @dev Header flag, only beside `FLAG_SIZE_TABLE`: the quote carries a second size table, in
+    /// `ext` after the words of every lower flag, for takers selling token1. The first table then
+    /// prices only takers selling token0.
+    uint256 constant FLAG_ASYM_TABLE = 0x08;
     /// @dev Every flag this implementation understands. An update with any other bit reverts,
     /// so a feature this implementation cannot price is never stored.
-    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA;
+    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;
     /// @dev The width of each amount in a `fills` word.
     uint256 constant FILL_MASK = (1 << 104) - 1;
 
@@ -672,21 +678,19 @@ contract PropAMM is
     function latestQuote(uint256 pairKey) external view override returns (uint256 header, uint256[] memory ext) {
         PairQuote storage q = pairQuotes[pairKey];
         header = q.header;
-        uint256 wide = uint8(header >> 192) & FLAG_WIDE_MID;
-        uint256[] memory table = _tableOf(q, header);
-        bool hasRetail = uint8(header >> 192) & FLAG_RETAIL_DELTA != 0;
-        ext = new uint256[](wide + table.length + (hasRetail ? 1 : 0));
-        if (wide != 0) ext[0] = q.inlineExt[0];
-        for (uint256 k = 0; k < table.length; k++) {
-            ext[wide + k] = table[k];
+        // `ext` ends with side 1's table, or with the retail delta when there is no second table.
+        (uint256 offset, uint256 words,) = _tableSpan(q, header, 1);
+        bool retailLast = uint8(header >> 192) & (FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE) == FLAG_RETAIL_DELTA;
+        ext = new uint256[](offset + words + (retailLast ? 1 : 0));
+        for (uint256 i = 0; i < ext.length; i++) {
+            ext[i] = _ext(q, i);
         }
-        if (hasRetail) ext[wide + table.length] = _ext(q, wide + table.length);
     }
 
     /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
     /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
     /// is always one it can price from: the version, no flag this implementation cannot price, a
-    /// `delta` below one, a nonzero `mid`, a well-formed size table whose last row's charge, with
+    /// `delta` below one, a nonzero `mid`, well-formed size tables whose last row's charge, with
     /// `delta`, stays below one, so every row pays at a positive rate (`SizeTable.check`), and a
     /// retail delta no greater than `delta`. A wide `mid` so large that `_pricing` overflows
     /// scaling it by a token's decimals is the exception: telling would take the tokens'
@@ -702,7 +706,10 @@ contract PropAMM is
         uint256 version = uint8(header >> 200);
         require(version == UPDATE_VERSION, UnsupportedUpdateVersion(version));
         uint256 flags = uint8(header >> 192);
-        require(flags & ~SUPPORTED_FLAGS == 0, UnsupportedUpdateFlags(flags));
+        require(
+            flags & ~SUPPORTED_FLAGS == 0 && (flags & FLAG_ASYM_TABLE == 0 || flags & FLAG_SIZE_TABLE != 0),
+            UnsupportedUpdateFlags(flags)
+        );
         uint256 delta = uint64(header >> 128);
         require(delta < SPREAD_SCALE, SpreadTooWide(delta));
 
@@ -718,18 +725,7 @@ contract PropAMM is
         } else {
             require(uint128(header) != 0, InvalidMid(pairKey));
         }
-        if (flags & FLAG_SIZE_TABLE != 0) {
-            require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
-            (uint256 n, uint256 words) = SizeTable.size(ext[cursor]);
-            require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));
-            uint256 topCharge = SizeTable.check(ext[cursor:cursor + words], n);
-            require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));
-            uint256 from = flags & FLAG_WIDE_MID;
-            for (uint256 k = 0; k < words; k++) {
-                _setExt(q, from + k, ext[cursor + k]);
-            }
-            cursor += words;
-        }
+        if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - first, delta);
         if (flags & FLAG_RETAIL_DELTA != 0) {
             require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
             uint256 retailDelta = ext[cursor];
@@ -737,20 +733,64 @@ contract PropAMM is
             _setExt(q, cursor - first, retailDelta);
             cursor++;
         }
+        if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - first, delta);
         q.header = header;
         return cursor;
     }
 
-    /// @notice A stored quote's size table, empty when its header has none.
-    function _tableOf(PairQuote storage q, uint256 header) internal view returns (uint256[] memory table) {
+    /// @notice Checks the size table at `ext[cursor]` and stores it from word `offset` of the quote's
+    /// own `ext`.
+    /// @return The cursor past the table.
+    function _storeTable(PairQuote storage q, uint256[] calldata ext, uint256 cursor, uint256 offset, uint256 delta)
+        internal
+        returns (uint256)
+    {
+        require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+        (uint256 n, uint256 words) = SizeTable.size(ext[cursor]);
+        require(cursor + words <= ext.length, InvalidExtLength(cursor + words, ext.length));
+        uint256 topCharge = SizeTable.check(ext[cursor:cursor + words], n);
+        require(delta + topCharge < SPREAD_SCALE, SpreadTooWide(delta + topCharge));
+        for (uint256 k = 0; k < words; k++) {
+            _setExt(q, offset + k, ext[cursor + k]);
+        }
+        return cursor + words;
+    }
+
+    /// @notice The size table a stored quote prices `side` with (0: takers selling token0), empty
+    /// when its header has none.
+    function _tableOf(PairQuote storage q, uint256 header, uint256 side)
+        internal
+        view
+        returns (uint256[] memory table)
+    {
         if (uint8(header >> 192) & FLAG_SIZE_TABLE == 0) return table;
-        uint256 from = uint8(header >> 192) & FLAG_WIDE_MID;
-        uint256 first = _ext(q, from);
-        (, uint256 words) = SizeTable.size(first);
+        (uint256 offset, uint256 words, uint256 first) = _tableSpan(q, header, side);
         table = new uint256[](words);
         table[0] = first;
         for (uint256 k = 1; k < words; k++) {
-            table[k] = _ext(q, from + k);
+            table[k] = _ext(q, offset + k);
+        }
+    }
+
+    /// @notice Where the table that prices `side` starts in a stored quote's `ext`, the words it
+    /// takes and its first word: the first table, or under `FLAG_ASYM_TABLE` for side 1 the
+    /// second, which follows the first's words and the retail delta if there is one. No words when
+    /// the header carries no table, and then `offset` is where one would start.
+    function _tableSpan(PairQuote storage q, uint256 header, uint256 side)
+        internal
+        view
+        returns (uint256 offset, uint256 words, uint256 first)
+    {
+        uint256 flags = uint8(header >> 192);
+        offset = flags & FLAG_WIDE_MID;
+        if (flags & FLAG_SIZE_TABLE == 0) return (offset, 0, 0);
+        first = _ext(q, offset);
+        (, words) = SizeTable.size(first);
+        if (side == 1 && flags & FLAG_ASYM_TABLE != 0) {
+            offset += words;
+            if (flags & FLAG_RETAIL_DELTA != 0) offset++;
+            first = _ext(q, offset);
+            (, words) = SizeTable.size(first);
         }
     }
 
@@ -845,7 +885,7 @@ contract PropAMM is
     function _pricing(address tokenIn, address tokenOut, bool retail) internal view returns (Pricing memory p) {
         (p.vault, p.pairKey) = _vaultFor(tokenIn, tokenOut);
         uint256 mid;
-        (p.delta, mid, p.table) = _quoteOf(p.pairKey, retail);
+        (p.delta, mid, p.table) = _quoteOf(p.pairKey, tokenIn < tokenOut ? 0 : 1, retail);
 
         uint256 decimalsMultiplierIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 decimalsMultiplierOut = 10 ** IERC20Metadata(tokenOut).decimals();
@@ -873,14 +913,16 @@ contract PropAMM is
             : (PRICE_SCALE * decimalsMultiplierOut, mid * decimalsMultiplierIn);
     }
 
-    /// @notice The pair's `delta`, `mid` and size table (empty for none) for this block, from its
-    /// quote. For `retail` flow, the quote's retail delta in place of `delta` when it carries one.
+    /// @notice The pair's `delta`, `mid` and the size table for `side` (empty for none) for this
+    /// block, from its quote. For `retail` flow, the quote's retail delta in place of `delta` when
+    /// it carries one.
     /// @dev A price is good for one block: the quote is fresh when its header names this block.
     /// `update` checked the rest before storing it, so it is read with no further checks, at one
-    /// storage read (two for a wide `mid`), plus one per word of a size table and one for a retail
+    /// storage read (two for a wide `mid`), plus one per word of the side's size table, one more
+    /// for side 1 under `FLAG_ASYM_TABLE`, to find where its table starts, and one for a retail
     /// read of a retail delta. Reverts `StaleQuote` otherwise, naming the block the last quote was
     /// for.
-    function _quoteOf(uint256 pairKey, bool retail)
+    function _quoteOf(uint256 pairKey, uint256 side, bool retail)
         internal
         view
         returns (uint256 delta, uint256 mid, uint256[] memory table)
@@ -890,9 +932,12 @@ contract PropAMM is
         require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));
         delta = uint64(header >> 128);
         mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));
-        table = _tableOf(q, header);
-        uint256 flags = uint8(header >> 192);
-        if (retail && flags & FLAG_RETAIL_DELTA != 0) delta = _ext(q, (flags & FLAG_WIDE_MID) + table.length);
+        table = _tableOf(q, header, side);
+        if (retail && uint8(header >> 192) & FLAG_RETAIL_DELTA != 0) {
+            // The retail delta follows the first table, whichever side is priced.
+            (uint256 offset, uint256 words,) = _tableSpan(q, header, 0);
+            delta = _ext(q, offset + words);
+        }
     }
 
     /// @notice The top 56 bits of a header `update` stored in this block: its block number and

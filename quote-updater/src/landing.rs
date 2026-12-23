@@ -212,7 +212,7 @@ fn held_at(
     header: U256,
     ext: &[U256],
     signed: &HashSet<crate::update::QuoteValues>,
-    table: Option<&crate::size_table::SizeTable>,
+    table: Option<&crate::size_table::SizeCharges>,
 ) -> Held {
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
         return Held::Missed;
@@ -454,11 +454,11 @@ mod tests {
     #[test]
     fn a_pair_with_size_charges_lands_only_its_own_table() {
         const BLOCK: u64 = 1_000;
-        let parse = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let parse = |text: &str| crate::size_table::SizeCharges::parse(text).unwrap();
         let (own, other) = (parse("10:0, rest:5"), parse("10:0, rest:6"));
         let (delta, mid) = (U256::from(5), U256::from(4_000));
         let signed: HashSet<update::QuoteValues> = [(delta, mid, None)].into();
-        let stored = |table: Option<&crate::size_table::SizeTable>| {
+        let stored = |table: Option<&crate::size_table::SizeCharges>| {
             crate::update::encode_quote(BLOCK, delta, mid, table, None).unwrap()
         };
         let held =
@@ -473,6 +473,23 @@ mod tests {
         let mut whole = stored(Some(&own));
         whole.ext[0] ^= (U256::from(500u64) ^ U256::from(1_000_000u64)) << 40;
         assert_eq!(held(whole), Held::Unsignable);
+
+        // A table per side reads as this pair's own only as both, in order: the first alone,
+        // or the two the other way round, is a shape it signs under other settings, which the
+        // nonce then attributes as it does any other.
+        let table = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let sides = |side0: &str, side1: &str| {
+            crate::size_table::SizeCharges::by_side(table(side0), table(side1)).unwrap()
+        };
+        let own = sides("10:0, rest:5", "rest:3");
+        let held =
+            |q: crate::update::EncodedQuote| held_at(BLOCK, q.header, &q.ext, &signed, Some(&own));
+        assert_eq!(held(stored(Some(&own))), Held::Signed);
+        assert_eq!(held(stored(Some(&parse("10:0, rest:5")))), Held::Unsigned);
+        assert_eq!(
+            held(stored(Some(&sides("rest:3", "10:0, rest:5")))),
+            Held::Unsigned
+        );
     }
 
     /// The read-back end to end, against an RPC that answers `latestQuote`: the pair's own
@@ -609,8 +626,11 @@ mod tests {
         assert!(retail_delta.is_some());
         let signed: HashSet<update::QuoteValues> = [values].into();
         let plain: HashSet<update::QuoteValues> = [(delta, mid, None)].into();
-        let table = crate::size_table::SizeTable::parse("10:0, rest:5").unwrap();
-        for table in [None, Some(&table)] {
+        let table = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
+        let one = crate::size_table::SizeCharges::both(table("10:0, rest:5"));
+        let two = crate::size_table::SizeCharges::by_side(table("10:0, rest:5"), table("rest:3"))
+            .unwrap();
+        for table in [None, Some(&one), Some(&two)] {
             let q = update::encode_quote(BLOCK, delta, mid, table, retail_delta).unwrap();
             let held = |signed| held_at(BLOCK, q.header, &q.ext, signed, table);
             assert_eq!(held(&signed), Held::Signed);

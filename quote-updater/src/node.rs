@@ -468,12 +468,12 @@ mod tests {
     /// default: the limit read back from the transaction it hands the node.
     #[tokio::test]
     async fn node_mode_sends_at_the_size_tables_gas_limit() {
-        use crate::{rpc_mock::MockRpc, size_table::SizeTable};
+        use crate::{rpc_mock::MockRpc, size_table::SizeCharges};
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 
         let rpc = MockRpc::spawn(100).await;
         let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
-        let table = SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+        let table = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
         let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
         let resolved = ResolvedPair {
             pair: Pair {

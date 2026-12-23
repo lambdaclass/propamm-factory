@@ -195,9 +195,9 @@ Gas, measured with mock tokens:
 
 - On a PropAMM with no Facilitator set, a quote pays one more storage read. A swap pays a check for a retail delta, about 570 gas, and that same read if the pair's quote carries one.
 - With a Facilitator set, every quote asks it, and so does every swap on a pair whose quote carries a retail delta, whoever the caller is: a static call to the Facilitator, which reverts when no attestation is up. Not measured yet.
-- A retail swap through `Facilitator.swap` costs about 134,400 gas, against about 67,600 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
+- A retail swap through `Facilitator.swap` costs about 134,500 gas, against about 67,700 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
 - The retail delta rides in the price update the pair already sends, as one more `ext` word:
-  an update with one costs about 19,400 gas, against about 13,900 without.
+  an update with one costs about 19,500 gas, against about 14,000 without.
 
 ## Setting it up
 

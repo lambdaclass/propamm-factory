@@ -2504,7 +2504,7 @@ mod tests {
     async fn a_pair_with_size_charges_signs_its_table_at_its_gas_limit() {
         let rpc = MockRpc::spawn(100).await;
         let b = mock::spawn(mock::Behaviour::Ack).await;
-        let table = crate::size_table::SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+        let table = crate::size_table::SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
         let values = fixed_values().with_size_table(Some(Arc::new(table.clone())));
         let pair = spawn_pair(&rpc, &[&b], values);
         assert!(b.wait_for(1, Duration::from_secs(5)).await, "no quote");

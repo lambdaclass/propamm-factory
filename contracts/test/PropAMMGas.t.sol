@@ -31,7 +31,8 @@ import {Quotes} from "./utils/Quotes.sol";
 /// calldata, which `updateMany` pays once for the batch.
 ///
 /// USDC/USDT carries a three-row size table, and the vault's count of USDT was written a block
-/// before setUp's: a pair whose table and count are rewritten every block it trades.
+/// before setUp's: a pair whose table and count are rewritten every block it trades. WBTC/USDC
+/// carries a table per side (`FLAG_ASYM_TABLE`).
 contract PropAMMGasTest is Quotes {
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -111,6 +112,16 @@ contract PropAMMGasTest is Quotes {
         // slots, and a retail swap reads it cold.
         _pushRetailQuote(propAmm, updater, WETH, USDT, 5e14, 2e14, 1600e18);
         _pushTable(keys[3]);
+
+        MockToken(WBTC).mint(vault, 100e8);
+        MockToken(USDC).mint(vault, 6_000_000e6);
+        vm.startPrank(vault);
+        MockToken(WBTC).approve(address(propAmm), type(uint256).max);
+        MockToken(USDC).approve(address(propAmm), type(uint256).max);
+        vm.stopPrank();
+        (uint256 header, uint256[] memory ext) = _quoteWithTables(5e14, 60_000e18, _steps(), _steps());
+        vm.prank(updater);
+        propAmm.update(keys[2], header, uint64(vm.getBlockTimestamp()), ext, "");
     }
 
     /// ERC165Checker makes three such calls (IERC165, 0xffffffff, then the interface), the first
@@ -267,35 +278,41 @@ contract PropAMMGasTest is Quotes {
     }
 
     /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
-    /// listed pair's first, with a wide `mid` and no table, or the most rows a table of one, two
-    /// or three words holds, each with a retail delta and without, every slot it writes fresh,
-    /// from cold, with the quote id it sends as `meta`. `quote-updater` checks each limit against
-    /// these figures (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and CI that
-    /// the committed figures are the ones this test measures.
+    /// listed pair's first, with a wide `mid` and no table, the most rows a table of one, two or
+    /// three words holds, or a table per side in two or three words, each with a retail delta and
+    /// without, every slot it writes fresh, from cold, with the quote id it sends as `meta`.
+    /// `quote-updater` checks each limit against these figures
+    /// (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and CI that the committed
+    /// figures are the ones this test measures.
     function test_gas_updateAFreshPair() public {
-        _freshUpdate(0, false, "update_wideMid_fresh");
-        _freshUpdate(6, false, "update_sizeTable6_fresh");
-        _freshUpdate(12, false, "update_sizeTable12_fresh");
-        _freshUpdate(18, false, "update_sizeTable18_fresh");
-        _freshUpdate(0, true, "update_wideMid_retail_fresh");
-        _freshUpdate(6, true, "update_sizeTable6_retail_fresh");
-        _freshUpdate(12, true, "update_sizeTable12_retail_fresh");
-        _freshUpdate(18, true, "update_sizeTable18_retail_fresh");
+        _freshUpdate(0, 0, false, "update_wideMid_fresh");
+        _freshUpdate(6, 0, false, "update_sizeTable6_fresh");
+        _freshUpdate(12, 0, false, "update_sizeTable12_fresh");
+        _freshUpdate(18, 0, false, "update_sizeTable18_fresh");
+        _freshUpdate(6, 6, false, "update_asymTable6_6_fresh");
+        _freshUpdate(6, 12, false, "update_asymTable6_12_fresh");
+        _freshUpdate(12, 6, false, "update_asymTable12_6_fresh");
+        _freshUpdate(0, 0, true, "update_wideMid_retail_fresh");
+        _freshUpdate(6, 0, true, "update_sizeTable6_retail_fresh");
+        _freshUpdate(12, 0, true, "update_sizeTable12_retail_fresh");
+        _freshUpdate(18, 0, true, "update_sizeTable18_retail_fresh");
+        _freshUpdate(6, 6, true, "update_asymTable6_6_retail_fresh");
+        _freshUpdate(6, 12, true, "update_asymTable6_12_retail_fresh");
+        _freshUpdate(12, 6, true, "update_asymTable12_6_retail_fresh");
     }
 
-    /// WBTC/WETH, listed here and not in `setUp`, its update with `n` rows (none: no table) and,
-    /// when `retail`, a retail delta, measured and then undone.
-    function _freshUpdate(uint256 n, bool retail, string memory name) internal {
+    /// WBTC/WETH, listed here and not in `setUp`, its update with `n0` rows (none: no table),
+    /// `n1` in a second table (none: one table for both sides) and, when `retail`, a retail delta,
+    /// measured and then undone.
+    function _freshUpdate(uint256 n0, uint256 n1, bool retail, string memory name) internal {
         uint256 before = vm.snapshotState();
         vm.prank(owner);
         propAmm.addPair(WBTC, WETH, vault);
-        uint256[] memory rows = new uint256[](n);
-        for (uint256 i = 0; i < n; i++) {
-            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, i * 100);
-        }
-        (uint256 header, uint256[] memory ext) = n == 0 ? _quote(6e14, 1e40) : _quoteWithTable(6e14, 1e40, rows);
+        (uint256 header, uint256[] memory ext) =
+            n0 == 0 ? _quote(6e14, 1e40) : _quoteWithTable(6e14, 1e40, _freshRows(n0, 0));
         if (retail) (header, ext) = _withRetail(header, ext, 2e14);
-        assertEq(ext.length, 1 + (n + 5) / 6 + (retail ? 1 : 0));
+        if (n1 != 0) (header, ext) = _withSecondTable(header, ext, _freshRows(n1, 1));
+        assertEq(ext.length, 1 + (n0 + 5) / 6 + (retail ? 1 : 0) + (n1 + 5) / 6);
         // `quote-updater`'s `meta`: version 1, then the quote id under tag 1, its largest.
         bytes memory meta = abi.encodePacked(uint8(1), uint8(1), type(uint64).max);
         // `addPair` warmed what the update reads; a transaction of its own starts cold. Read
@@ -307,6 +324,29 @@ contract PropAMMGasTest is Quotes {
         propAmm.update(_keyOf(WBTC, WETH), header, uint64(vm.getBlockTimestamp()), ext, meta);
         vm.snapshotGasLastCall(name);
         vm.revertToState(before);
+    }
+
+    /// `n` rows, row i ending at 5(i + 1)% and charging `from + i` bp: what `quote-updater`'s
+    /// gas limit test publishes, a second side's table from 1 bp, so it differs from the first.
+    function _freshRows(uint256 n, uint256 from) internal pure returns (uint256[] memory rows) {
+        rows = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, (from + i) * 100);
+        }
+    }
+
+    /// Under `FLAG_ASYM_TABLE` a taker selling token0 reads its table as under one table; one
+    /// selling token1 reads one cold slot more, the first table's first word, to find where its
+    /// own starts.
+    function test_gas_quoteUnderTablesBySide() public {
+        uint256 cold = vm.snapshotState();
+        propAmm.quote(WBTC, USDC, 1e8);
+        uint256 side0 = vm.snapshotGasLastCall("quote_asymTable_side0");
+        vm.revertToState(cold);
+        propAmm.quote(USDC, WBTC, 60_000e6);
+        uint256 side1 = vm.snapshotGasLastCall("quote_asymTable_side1");
+        assertGe(side1, side0 + 2_100, "side 1 finds its table");
+        assertLt(side1, side0 + 4_200, "side 1 reads more than the first table's first word");
     }
 
     /// A cold quote under a size table: the table's word and the vault's count of tokenOut are two more

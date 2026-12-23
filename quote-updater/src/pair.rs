@@ -621,8 +621,13 @@ pub(crate) async fn build_live(
         );
     }
     if let Some(table) = &resolved.size_table {
+        let base = if table.asymmetric() {
+            format!(" (the base is token{})", u8::from(resolved.invert))
+        } else {
+            String::new()
+        };
         tracing::info!(
-            "[{}] size charges, as percent of the vault to bp: {}",
+            "[{}] size charges, as percent of the vault to bp: {}{base}",
             resolved.pair.label,
             table.describe()
         );
@@ -1421,7 +1426,7 @@ mod tests {
     async fn a_pairs_size_table_reaches_its_value_source_and_its_backstop() {
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 
-        let build = |size_table: Option<crate::size_table::SizeTable>| async move {
+        let build = |size_table: Option<crate::size_table::SizeCharges>| async move {
             let secret = secp256k1::SecretKey::from_slice(&[0x12; 32]).unwrap();
             let resolved = ResolvedPair {
                 pair: Pair {
@@ -1462,7 +1467,7 @@ mod tests {
             .unwrap()
             .live
         };
-        let table = crate::size_table::SizeTable::parse("10:1, rest:5").unwrap();
+        let table = crate::size_table::SizeCharges::parse("10:1, rest:5").unwrap();
 
         let with = build(Some(table.clone())).await;
         assert_eq!(with.values.size_table().as_deref(), Some(&table));

@@ -59,6 +59,19 @@ const SOURCE_FIELDS = [
       "one stopped. Blank leaves the " +
       "contract's fixed impact; needs a PropAMM that reads size tables",
   ],
+  [
+    "size_charges_selling_base",
+    "5:0, rest:50",
+    "the same, for takers selling the base only, in place of size_charges on that side: a " +
+      "vault that has bought enough of the base can charge more for buying more, and nothing " +
+      "more for selling it. Blank is size_charges; needs a PropAMM that reads a table per side",
+  ],
+  [
+    "size_charges_buying_base",
+    "10:0, rest:5",
+    "the same, for takers buying the base only. The two sides' tables take at most three " +
+      "words together: six rows a word on each side",
+  ],
 ];
 
 const MIN_SOURCES_HINT =

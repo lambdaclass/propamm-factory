@@ -498,7 +498,7 @@ fills arrived, and each fill continues the table from where the last one stopped
 an order gains nothing. The count starts
 over with each block, against what the vault holds at its first fill; a second update in the
 same block keeps it. The two directions of a pair pay out different tokens, so they are counted
-apart, and the one table prices both.
+apart, and the one table prices both, unless the pair sets a table per side (below).
 
 Pairs that fill from the same vault share the count of a token they both pay out: half the
 vault's WETH bought on WETH/USDC leaves the next WETH bought on WETH/USDT, in the same block,
@@ -520,8 +520,34 @@ the pair.
 The PropAMM has to be one that reads size tables: one that does not refuses the flag, and
 every update would revert. `--check` and startup ask the target for `fills`, and fail the pair
 when it does not answer one word. That tells the older PropAMM apart, not every contract that
-could answer. A table is a setting like any other: changing it rebuilds the lane on
-reload, and the backoffice's pair form has a field for it.
+could answer, and not whether it reads a table per side. That ships with size tables, so a
+PropAMM that answers `fills` takes both only as long as no PropAMM with size tables but without
+a table per side is deployed; one would revert every update of a pair that sets one. A table is
+a setting like any other: changing it rebuilds the lane on reload, and the backoffice's pair
+form has a field for each key.
+
+#### A table per side
+
+The share a table reads follows the token the vault pays out, not what the vault ends up
+holding. A vault long the base keeps buying it at the cheap rows as long as it has the quote
+token to pay with. To charge only the side that adds to what it holds, give each side its own
+table:
+
+```toml
+# Takers selling the base: free up to 5% of the vault, 50 bp past it. Takers buying it: the
+# usual table.
+size_charges_selling_base = "5:0, rest:50"
+size_charges_buying_base  = "10:0, 30:2, rest:5"
+```
+
+Either key takes `size_charges`' place on its side, so `size_charges` with one of them sets the
+other side. One of them alone is refused: the other side would have no table. The two tables
+together take at most three words, six rows a word on each side, so up to 6 rows on one side
+and 12 on the other, or 6 and 6; two equal tables are one table and take its words once. The
+update carries the second side's table after the first, and after the retail delta if there is
+one, under `FLAG_ASYM_TABLE`, and a taker selling token1 reads one storage slot more to find
+where its table starts: a cold `quote` on that side costs about 2,550 gas more than on the
+other.
 
 ### Volatile pairs: a computed spread
 

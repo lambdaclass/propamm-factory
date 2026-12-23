@@ -18,7 +18,7 @@ use crate::{
     breaker::{BreakerConfig, WindowConfig, percent},
     feed::{format_scaled, parse_decimal_scaled},
     retail::RetailDelta,
-    size_table::SizeTable,
+    size_table::{SizeCharges, SizeTable},
     venue::VenueId,
 };
 
@@ -364,9 +364,16 @@ pub struct RawPair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retail_delta: Option<String>,
     /// What a fill pays on top of `delta` for its size, as rows `percent:bps` of the vault:
-    /// `"10:0, 30:2, rest:5"`. See [`SizeTable`]. Blank: the contract's own fixed impact.
+    /// `"10:0, 30:2, rest:5"`. See [`SizeCharges`]. Blank: the contract's own fixed impact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_charges: Option<String>,
+    /// The same, for takers selling the pair's base only, in place of `size_charges` on that
+    /// side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_charges_selling_base: Option<String>,
+    /// The same, for takers buying the pair's base only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_charges_buying_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_deviation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -817,7 +824,7 @@ fn parse_feeds(raw: &RawPair, price_decimals: u32, at: &str) -> Result<Option<Fe
     }))
 }
 
-/// Refuses a pair whose `retail_delta`, `size_charges`, `max_source_lag_ms` or
+/// Refuses a pair whose `retail_delta`, size charges, `max_source_lag_ms` or
 /// `max_source_divergence` the file parser would refuse, with the same message: for the
 /// backoffice, which checks an edit before writing it. A pair setting none of them is not
 /// looked at.
@@ -825,15 +832,51 @@ pub(crate) fn check_source_keys(raw: &RawPair) -> Result<()> {
     if let Some(text) = &raw.retail_delta {
         RetailDelta::parse(text).wrap_err("this pair: invalid retail_delta")?;
     }
-    if let Some(text) = &raw.size_charges {
-        SizeTable::parse(text).wrap_err("this pair: invalid size_charges")?;
-    }
+    // Which side sells the base moves no table between sides' checks, so either will do.
+    parse_size_charges(raw, false, "this pair")?;
     if raw.max_source_lag_ms.is_none() && raw.max_source_divergence.is_none() {
         return Ok(());
     }
     // At the one scale a run prices at, so a fraction is refused here for the same reasons
     // the reload that follows the edit would refuse it.
     parse_feeds(raw, crate::PRICE_DECIMALS, "this pair").map(|_| ())
+}
+
+/// A pair's size charges: `size_charges` on both sides, and `size_charges_selling_base` or
+/// `size_charges_buying_base` in its place on the side it names. `base_is_token1` says which
+/// lane side that is: takers selling token0 are side 0.
+fn parse_size_charges(
+    raw: &RawPair,
+    base_is_token1: bool,
+    at: &str,
+) -> Result<Option<SizeCharges>> {
+    let parse = |key: &str, text: &Option<String>| {
+        text.as_deref()
+            .map(|text| SizeTable::parse(text).wrap_err_with(|| format!("{at}: invalid {key}")))
+            .transpose()
+    };
+    let both = parse("size_charges", &raw.size_charges)?;
+    let selling = parse("size_charges_selling_base", &raw.size_charges_selling_base)?
+        .or_else(|| both.clone());
+    let buying =
+        parse("size_charges_buying_base", &raw.size_charges_buying_base)?.or_else(|| both.clone());
+    match (selling, buying) {
+        (None, None) => Ok(None),
+        (Some(selling), Some(buying)) => {
+            let (side0, side1) = if base_is_token1 {
+                (buying, selling)
+            } else {
+                (selling, buying)
+            };
+            SizeCharges::by_side(side0, side1)
+                .map(Some)
+                .wrap_err_with(|| format!("{at}: invalid size charges"))
+        }
+        _ => bail!(
+            "{at}: size_charges_selling_base and size_charges_buying_base set one side's table; \
+             the other side needs its own, or size_charges for it"
+        ),
+    }
 }
 
 /// `max_source_lag_ms`: a whole number of milliseconds, above zero and at most
@@ -1046,9 +1089,9 @@ pub struct PairSpec {
     /// The pair's `retail_delta`, published with every update; `None` leaves retail flow
     /// paying `delta`, which is the default.
     pub retail_delta: Option<RetailDelta>,
-    /// The pair's `size_charges`, published with every update; `None` leaves fills to the
-    /// contract's fixed impact, which is the default.
-    pub size_table: Option<SizeTable>,
+    /// The pair's size charges (`size_charges` and the per-side keys), published with every
+    /// update; `None` leaves fills to the contract's fixed impact, which is the default.
+    pub size_table: Option<SizeCharges>,
     /// Trip/recovery settings for this pair's price circuit breaker; `None` leaves the
     /// pair unguarded, which is the default.
     pub breaker: Option<BreakerConfig>,
@@ -1374,13 +1417,7 @@ pub fn config_from_raw(
             })
             .transpose()?;
 
-        let size_table = raw_pair
-            .size_charges
-            .as_deref()
-            .map(|text| {
-                SizeTable::parse(text).wrap_err_with(|| format!("{at}: invalid size_charges"))
-            })
-            .transpose()?;
+        let size_table = parse_size_charges(raw_pair, invert, &at)?;
 
         let spec = PairSpec {
             tokens,
@@ -1458,7 +1495,7 @@ pub struct ResolvedPair {
     /// The pair's retail delta, which its `ValueSource` carries to both send paths.
     pub retail_delta: Option<RetailDelta>,
     /// The pair's size charges, which its `ValueSource` carries to both send paths.
-    pub size_table: Option<SizeTable>,
+    pub size_table: Option<SizeCharges>,
     /// The settings a live breaker is built from, which the caller does exactly once.
     ///
     /// Deliberately here and not on [`Pair`]: `Pair` is cloned on every supervised restart,
@@ -2202,7 +2239,7 @@ sources = [
         let set = parse_config(&pair_with(body), 18).unwrap();
         assert_eq!(
             set.pairs[0].size_table,
-            Some(SizeTable::parse("10:0, 30:2, rest:5").unwrap())
+            Some(SizeCharges::parse("10:0, 30:2, rest:5").unwrap())
         );
         assert_ne!(set.pairs, plain.pairs, "a reload sees the change");
 
@@ -2225,6 +2262,89 @@ sources = [
         assert!(err.contains("charges less than the row before it"), "{err}");
         let raw: RawConfig = toml::from_str(&pair_with(body)).unwrap();
         check_source_keys(&raw.pairs[0]).unwrap();
+    }
+
+    /// Each per-side key replaces `size_charges` on its side, which side that is following the
+    /// pair's orientation: WETH/USDC's base sorts second, so takers selling it are side 1.
+    #[test]
+    fn per_side_size_charges_land_on_the_side_that_trades_the_base() {
+        let parse = |text: &str| SizeTable::parse(text).unwrap();
+        let both = "size_charges = \"10:0, rest:5\"\n";
+        let selling = "size_charges_selling_base = \"2:0, rest:50\"\n";
+        let buying = "size_charges_buying_base = \"rest:1\"\n";
+        let tables = |body: String| {
+            parse_config(&pair_with(&body), 18).unwrap().pairs[0]
+                .size_table
+                .clone()
+        };
+
+        assert_eq!(
+            tables(format!("{both}{selling}")),
+            Some(SizeCharges::by_side(parse("10:0, rest:5"), parse("2:0, rest:50")).unwrap())
+        );
+        assert_eq!(
+            tables(format!("{selling}{buying}")),
+            Some(SizeCharges::by_side(parse("rest:1"), parse("2:0, rest:50")).unwrap())
+        );
+        assert_eq!(
+            tables(format!("{both}{buying}")),
+            Some(SizeCharges::by_side(parse("rest:1"), parse("10:0, rest:5")).unwrap())
+        );
+        // A side set to what `size_charges` says is one table.
+        assert_eq!(
+            tables(format!(
+                "{both}size_charges_buying_base = \"10:0, rest:5\"\n"
+            )),
+            Some(SizeCharges::parse("10:0, rest:5").unwrap())
+        );
+
+        // The base sorting first: takers selling it are side 0.
+        let usdc_base = pair_with(&format!("{selling}{buying}")).replace(
+            &format!("[\"{WETH}\", \"{USDC}\"]"),
+            &format!("[\"{USDC}\", \"{WETH}\"]"),
+        );
+        assert_eq!(
+            parse_config(&usdc_base, 18).unwrap().pairs[0].size_table,
+            Some(SizeCharges::by_side(parse("2:0, rest:50"), parse("rest:1")).unwrap())
+        );
+
+        // Written back as written.
+        let raw: RawConfig = toml::from_str(&pair_with(&format!("{selling}{buying}"))).unwrap();
+        let written = render_raw(&raw).unwrap();
+        assert!(written.contains(selling.trim_end()), "{written}");
+        assert!(written.contains(buying.trim_end()), "{written}");
+
+        for (body, why) in [
+            (selling.to_owned(), "the other side needs its own"),
+            (buying.to_owned(), "the other side needs its own"),
+            (
+                format!("{both}size_charges_selling_base = \"10:3, 30:2\"\n"),
+                "invalid size_charges_selling_base",
+            ),
+            (
+                format!(
+                    "size_charges_selling_base = \"{}\"\nsize_charges_buying_base = \"{}\"\n",
+                    (1..=7)
+                        .map(|i| format!("{i}:{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    (1..=12)
+                        .map(|i| format!("{i}:{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                "take 4 words together",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                parse_config(&pair_with(&body), 18).map(|_| ()).unwrap_err()
+            );
+            assert!(err.contains(why), "{body}: {err}");
+            let raw: RawConfig = toml::from_str(&pair_with(&body)).unwrap();
+            let err = format!("{:#}", check_source_keys(&raw.pairs[0]).unwrap_err());
+            assert!(err.contains(why), "{body}: {err}");
+        }
     }
 
     #[test]
