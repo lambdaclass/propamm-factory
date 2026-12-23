@@ -216,8 +216,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
+          set -euo pipefail
           npm install -g "$(jq -r .packageManager package.json)"
           pnpm install --frozen-lockfile
-          pnpm test
+          out=$(pnpm --silent test)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qE '^# pass [1-9][0-9]*$'
+          printf '%s\n' "$out" | grep -q '^# fail 0$'
+          printf '%s\n' "$out" | grep -q '^# skipped 0$'
+          printf '%s\n' "$out" | grep -q '^# cancelled 0$'
+          printf '%s\n' "$out" | grep -q '^# todo 0$'
           pnpm build
           test -s dist/index.html
+          grep -qE 'assets/[^"]+\.js' dist/index.html
