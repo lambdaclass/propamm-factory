@@ -14,6 +14,7 @@ import {IPropAMM} from "./interfaces/IPropAMM.sol";
 import {IPropAMMFillable} from "./interfaces/IPropAMMFillable.sol";
 import {IPropAMMPullPayment} from "./interfaces/IPropAMMPullPayment.sol";
 import {IPropAMMOracle} from "./interfaces/IPropAMMOracle.sol";
+import {IFacilitator} from "./interfaces/IFacilitator.sol";
 import {SizeTable} from "./SizeTable.sol";
 
 error Expired();
@@ -79,6 +80,22 @@ error UpdaterAlreadyAuthorized(address updater);
 /// `removeUpdater` for an account that is not an updater: the event would record a revocation
 /// that did not happen.
 error UpdaterNotAuthorized(address updater);
+/// `addRetailSigner` for the zero address, which no signature recovers to.
+error InvalidRetailSigner();
+/// `addRetailSigner` for a signer the instance already has: the event would record a change that
+/// did not happen.
+error RetailSignerAlreadyAdded(address signer);
+/// `removeRetailSigner` for an address that is not a retail signer.
+error NotRetailSigner(address signer);
+/// `addFacilitator` for an address with no code: nothing there could answer `attestation()`.
+error InvalidFacilitator(address facilitator);
+/// `addFacilitator` for one the instance already has: the event would record a change that did
+/// not happen.
+error FacilitatorAlreadyAdded(address facilitator);
+/// `removeFacilitator` for an address that is not one of the instance's Facilitators.
+error NotFacilitator(address facilitator);
+/// An update whose retail delta is above its `delta`: retail flow never pays more than the rest.
+error RetailDeltaAboveDelta(uint256 retailDelta, uint256 delta);
 /// Under a size table: a vault's tokenOut balance, or what a block's fills paying it out are
 /// worth, past the 104 bits `fills` keeps them in.
 error FilledOverflow(uint256 amount);
@@ -113,11 +130,19 @@ contract PropAMM is
     }
 
     /// @notice One pair's last stored quote.
-    /// @dev `inlineExt` holds the first four `ext` words at fixed slots (no length slot, no
-    /// hash), since the header's `flags` say how many there are; `overflowExt` holds any past
-    /// four, for features that need them. Words a feature stops sending are left in place: they
-    /// are never read without the flag that wrote them, and leaving them nonzero makes turning
-    /// the feature back on cheaper.
+    /// @dev Word `i` of the quote's `ext` is stored at index `i`: `inlineExt[i]` for the first
+    /// four, at fixed slots (no length slot, no hash), and `overflowExt[i]` past them (`_ext`,
+    /// `_setExt`). The words follow each other in flag-bit order with no gaps, so where one sits
+    /// depends on the flags below its own:
+    ///
+    ///     the full `mid`  (FLAG_WIDE_MID, 0x01)      1 word,          from index 0
+    ///     the size table  (FLAG_SIZE_TABLE, 0x02)    ceil(n/6) words, after the wide `mid`
+    ///     the retail delta (FLAG_RETAIL_DELTA, 0x04) 1 word,          after the size table
+    ///
+    /// Every update writes all the words its flags call for, so an index that changes meaning
+    /// from one quote to the next is always rewritten before it is read under the new one.
+    /// Words a feature stops sending are left in place: they are never read without the flag
+    /// that wrote them, and leaving them nonzero makes turning the feature back on cheaper.
     struct PairQuote {
         uint256 header;
         uint256[4] inlineExt;
@@ -157,6 +182,16 @@ contract PropAMM is
     event ERC20Withdrawn(address indexed token, address indexed to, uint256 amount);
     event PauserAdded(address indexed pauser);
     event PauserRemoved(address indexed pauser);
+    event RetailSignerAdded(address indexed signer);
+    event RetailSignerRemoved(address indexed signer);
+    event FacilitatorAdded(address indexed facilitator);
+    event FacilitatorRemoved(address indexed facilitator);
+    /// @notice Emitted once per retail swap, before its `Swapped`.
+    /// @param signer The retail signer whose attestation the swap used.
+    /// @param account The account the attestation named.
+    /// @param nonce The nonce the swap spent.
+    /// @param label What the signer asked to have recorded with the fill.
+    event RetailFill(address indexed signer, address indexed account, uint256 nonce, bytes32 label);
 
     /// @dev Fixed-point scale the oracle publishes `mid` in. A `mid` of 1e18 means one whole
     /// token0 is worth one whole token1, whatever decimals the two tokens use, so `_quote`
@@ -183,9 +218,13 @@ contract PropAMM is
     /// @dev Header flag: the quote carries a size table (see `SizeTable`), in `ext` after the
     /// wide `mid` if there is one, which prices a fill in place of the fixed impact.
     uint256 constant FLAG_SIZE_TABLE = 0x02;
+    /// @dev Header flag: the quote carries a retail delta, at 1e18 like `delta`, in the `ext` word
+    /// after the wide `mid` and the size table, whichever of them it has. Retail flow fills at it
+    /// in place of `delta`; without it, retail flow fills at `delta`.
+    uint256 constant FLAG_RETAIL_DELTA = 0x04;
     /// @dev Every flag this implementation understands. An update with any other bit reverts,
     /// so a feature this implementation cannot price is never stored.
-    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE;
+    uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA;
     /// @dev The width of each amount in a `fills` word.
     uint256 constant FILL_MASK = (1 << 104) - 1;
 
@@ -214,6 +253,25 @@ contract PropAMM is
     /// number. A word from another block reads as nothing filled. Fills on a pair without a table
     /// add nothing.
     mapping(address vault => mapping(address token => uint256)) public fills;
+
+    /// @dev Retail flow's state, namespaced (ERC-7201) so it does not depend on the order of the
+    /// variables above. Read through `retailSigners`, `retailNonces` and `facilitators`.
+    /// @custom:storage-location erc7201:propamm.storage.Retail
+    struct RetailStorage {
+        mapping(address signer => bool) signers;
+        mapping(address signer => mapping(uint256 word => uint256)) nonces;
+        mapping(address facilitator => bool) facilitators;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant RETAIL_STORAGE_LOCATION =
+        0xad4b548462be47602120b25424457b0f2bd449a5ba68a7b955fe60f3c8607b00;
+
+    function _retail() private pure returns (RetailStorage storage $) {
+        assembly {
+            $.slot := RETAIL_STORAGE_LOCATION
+        }
+    }
 
     constructor() {
         _disableInitializers();
@@ -280,6 +338,9 @@ contract PropAMM is
     /// @inheritdoc IPropAMM
     /// @dev Revert if the contract is paused following the IPropAMM interface's
     /// requirement "MUST revert if the propAMM is inactive for the pair."
+    ///
+    /// Priced as `swap` would price the same call: at the retail delta when a retail signer's
+    /// unspent attestation stands behind it (see `_attested`), and at `delta` otherwise.
     function quote(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
@@ -287,7 +348,8 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 amountOut)
     {
-        return _quote(tokenIn, tokenOut, amountIn);
+        (bool retail,,,,) = _attested();
+        return _quote(tokenIn, tokenOut, amountIn, retail);
     }
 
     /// @inheritdoc IPropAMM
@@ -308,6 +370,13 @@ contract PropAMM is
     /// Not reentrant: `Swapped` is emitted after delivery, as `IPropAMM` specifies, and a token
     /// that called back into `swap` from one of the transfers would otherwise log its nested
     /// swap ahead of the one that contains it. Two swaps one after the other are not nested.
+    ///
+    /// A swap a Facilitator makes with a retail signer's unspent attestation behind it is
+    /// retail flow: it fills at the quote's retail delta in place of `delta` (see `_quoteOf`),
+    /// spends the attestation's nonce and logs a `RetailFill`. Everything else about it is the
+    /// same swap: the same push payment, the same checks and the same `Swapped`. An attestation
+    /// that does not make the swap retail is no error: the swap fills at `delta`, and
+    /// `minAmountOut` is what stands between the taker and a price it did not expect.
     function swap(
         address tokenIn,
         address tokenOut,
@@ -316,12 +385,90 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
-        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));
+        bool retail = _spendAttestation();
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this), retail);
+    }
+
+    /// @notice Whether the call in progress is retail flow, and the attestation that makes it so.
+    /// @dev Retail flow is a call that all of these hold for:
+    ///
+    /// - The caller is one of `facilitators`. Nobody else is asked: a call from any other
+    ///   caller costs one storage read and is priced at `delta`.
+    /// - The caller answers `attestation()`: an attestation holds for the call it is making.
+    ///   The Facilitator has checked it against the account that called it and against the
+    ///   order: the pair, the direction, the amount and the expiry (see `IFacilitator`). None
+    ///   of that is checked again here, where the caller is the Facilitator and the account
+    ///   cannot be seen.
+    /// - The signer it reports is one of `retailSigners`. The Facilitator reports whoever
+    ///   signed; whether that signer's word counts is decided here.
+    /// - The attestation's nonce is unspent for that signer.
+    ///
+    /// Asked with a low-level call and read only if it is long enough, so a Facilitator that
+    /// reverts, which is how it says there is no attestation, reads as none.
+    ///
+    /// Whether the flow is retail is the signer's word. Nothing here can check it, which is why
+    /// every fill logs the signer that vouched for it.
+    function _attested()
+        internal
+        view
+        returns (bool retail, address signer, address account, uint256 nonce, bytes32 label)
+    {
+        RetailStorage storage $ = _retail();
+        if (!$.facilitators[msg.sender]) return (false, signer, account, nonce, label);
+        (bool ok, bytes memory answer) = msg.sender.staticcall(abi.encodeCall(IFacilitator.attestation, ()));
+        if (!ok || answer.length < 128) return (false, signer, account, nonce, label);
+        (account, signer, nonce, label) = abi.decode(answer, (address, address, uint256, bytes32));
+        retail = $.signers[signer] && $.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0;
+    }
+
+    /// @notice `_attested` for a swap: says whether it is retail flow, and when it is, spends
+    /// the attestation's nonce and logs the fill.
+    /// @dev Spending the nonce is what makes an attestation good for one swap on this
+    /// instance, whatever part of its amount the swap filled. It is spent before anything is
+    /// priced or moved, and a swap that reverts takes that back with it, so an attestation is
+    /// used up only by a swap that happened.
+    function _spendAttestation() internal returns (bool retail) {
+        address signer;
+        address account;
+        uint256 nonce;
+        bytes32 label;
+        (retail, signer, account, nonce, label) = _attested();
+        if (!retail) return false;
+        _retail().nonces[signer][nonce >> 8] |= 1 << (nonce & 0xff);
+        emit RetailFill(signer, account, nonce, label);
+    }
+
+    /// @notice The addresses whose attestation makes a swap retail (see `_attested`): keys the
+    /// retail venues sign with for swaps they have confirmed are retail. One set for the whole
+    /// instance, whatever the pair.
+    function retailSigners(address signer) external view returns (bool) {
+        return _retail().signers[signer];
+    }
+
+    /// @notice The attestation nonces each signer has spent, 256 to a word: nonce `n` is bit
+    /// `n & 0xff` of word `n >> 8`. Per signer, so one venue cannot spend another's. See
+    /// `retailNonceUsed`.
+    function retailNonces(address signer, uint256 word) external view returns (uint256) {
+        return _retail().nonces[signer][word];
+    }
+
+    /// @notice Whether `signer`'s attestation nonce `nonce` has been spent.
+    function retailNonceUsed(address signer, uint256 nonce) external view returns (bool) {
+        return _retail().nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) != 0;
+    }
+
+    /// @notice The Facilitators this instance believes (see `IFacilitator`): the callers it asks
+    /// whether an attestation stands behind the swap or quote they are making. Believing one is
+    /// taking its word for who signed an attestation and for whom, so it is as much a matter of
+    /// trust as a retail signer is.
+    function facilitators(address facilitator) external view returns (bool) {
+        return _retail().facilitators[facilitator];
     }
 
     /// @inheritdoc IPropAMMPullPayment
     /// @dev Takes `tokenIn` straight from `msg.sender` to the vault, so nothing ever sits on the instance.
     /// Prices and logs what the vault received, so a fee-on-transfer `tokenIn` is supported.
+    /// Never retail flow, whoever calls: a Facilitator pays by push, through `swap`.
     function swapPull(
         address tokenIn,
         address tokenOut,
@@ -330,9 +477,10 @@ contract PropAMM is
         address recipient,
         uint256 deadline
     ) external override nonReentrant whenNotPaused returns (uint256 amountOut) {
-        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);
+        return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);
     }
 
+    /// @notice `swap` and `swapPull`, once it is known whether the swap is retail flow.
     /// @dev `payer == address(this)` is push payment: `tokenIn` is already on the instance.
     function _swap(
         address tokenIn,
@@ -341,7 +489,8 @@ contract PropAMM is
         uint256 minAmountOut,
         address recipient,
         uint256 deadline,
-        address payer
+        address payer,
+        bool retail
     ) private returns (uint256) {
         require(deadline >= block.timestamp, Expired());
         require(amountIn != 0, ZeroAmountIn());
@@ -363,7 +512,7 @@ contract PropAMM is
             amountIn = IERC20(tokenIn).balanceOf(vault) - held;
         }
 
-        Pricing memory p = _pricing(tokenIn, tokenOut);
+        Pricing memory p = _pricing(tokenIn, tokenOut, retail);
         uint256 realAmountOut = _amountOut(p, tokenOut, amountIn);
         require(realAmountOut != 0, ZeroAmountOut());
         require(realAmountOut >= minAmountOut, InsufficientOutput(minAmountOut, realAmountOut));
@@ -403,6 +552,9 @@ contract PropAMM is
     ///
     /// Answers `(0, 0)` when the fill would pay nothing: a capacity of a wei or so can be worth
     /// less than a wei of tokenOut, and `swap` refuses such a fill, so it is not offered.
+    ///
+    /// Sized and priced as `swap` would price the same call, like `quote`: at the retail delta
+    /// when a retail signer's unspent attestation stands behind it.
     function quoteFillable(address tokenIn, address tokenOut, uint256 amountIn)
         external
         view
@@ -410,7 +562,17 @@ contract PropAMM is
         whenNotPaused
         returns (uint256 fillableAmountIn, uint256 amountOut)
     {
-        Pricing memory p = _pricing(tokenIn, tokenOut);
+        (bool retail,,,,) = _attested();
+        return _quoteFillable(tokenIn, tokenOut, amountIn, retail);
+    }
+
+    /// @notice `quoteFillable`, once it is known whether the call is retail flow.
+    function _quoteFillable(address tokenIn, address tokenOut, uint256 amountIn, bool retail)
+        internal
+        view
+        returns (uint256 fillableAmountIn, uint256 amountOut)
+    {
+        Pricing memory p = _pricing(tokenIn, tokenOut, retail);
         uint256 capacity = Math.min(p.vaultBalance, IERC20(tokenOut).allowance(p.vault, address(this)));
         if (p.table.length == 0) {
             fillableAmountIn = _mostWorth(p, amountIn, _midCap(p, capacity));
@@ -487,18 +649,21 @@ contract PropAMM is
         header = q.header;
         uint256 wide = uint8(header >> 192) & FLAG_WIDE_MID;
         uint256[] memory table = _tableOf(q, header);
-        ext = new uint256[](wide + table.length);
+        bool hasRetail = uint8(header >> 192) & FLAG_RETAIL_DELTA != 0;
+        ext = new uint256[](wide + table.length + (hasRetail ? 1 : 0));
         if (wide != 0) ext[0] = q.inlineExt[0];
         for (uint256 k = 0; k < table.length; k++) {
             ext[wide + k] = table[k];
         }
+        if (hasRetail) ext[wide + table.length] = _ext(q, wide + table.length);
     }
 
     /// @notice Checks one quote and stores it, reading its `ext` words from `ext[cursor]` on.
     /// @dev Everything `_quoteOf` relies on is checked here, once, so a stored quote for this block
     /// is always one it can price from: the version, no flag this implementation cannot price, a
-    /// `delta` below one, a nonzero `mid`, and a well-formed size table whose last row's charge,
-    /// with `delta`, stays below one, so every row pays at a positive rate (`SizeTable.check`). A wide `mid` so large that `_pricing` overflows
+    /// `delta` below one, a nonzero `mid`, a well-formed size table whose last row's charge, with
+    /// `delta`, stays below one, so every row pays at a positive rate (`SizeTable.check`), and a
+    /// retail delta no greater than `delta`. A wide `mid` so large that `_pricing` overflows
     /// scaling it by a token's decimals is the exception: telling would take the tokens'
     /// `decimals()`, an external call. The header is stored as given, block number and version
     /// included, which is how `_quoteOf` tells this block's quote from an older one.
@@ -517,6 +682,7 @@ contract PropAMM is
         require(delta < SPREAD_SCALE, SpreadTooWide(delta));
 
         PairQuote storage q = pairQuotes[pairKey];
+        uint256 first = cursor;
         if (flags & FLAG_WIDE_MID != 0) {
             require(uint128(header) == 0, InvalidHeader(header));
             require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
@@ -538,6 +704,13 @@ contract PropAMM is
                 _setExt(q, from + k, ext[cursor + k]);
             }
             cursor += words;
+        }
+        if (flags & FLAG_RETAIL_DELTA != 0) {
+            require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));
+            uint256 retailDelta = ext[cursor];
+            require(retailDelta <= delta, RetailDeltaAboveDelta(retailDelta, delta));
+            _setExt(q, cursor - first, retailDelta);
+            cursor++;
         }
         q.header = header;
         return cursor;
@@ -621,9 +794,14 @@ contract PropAMM is
     /// @param tokenIn The token being sent.
     /// @param tokenOut The token being received.
     /// @param amountIn The amount of tokens being sent.
+    /// @param retail Whether the call is retail flow, to be quoted at the retail delta.
     /// @return amountOut The amount of tokens that will be received.
-    function _quote(address tokenIn, address tokenOut, uint256 amountIn) internal view returns (uint256 amountOut) {
-        return _amountOut(_pricing(tokenIn, tokenOut), tokenOut, amountIn);
+    function _quote(address tokenIn, address tokenOut, uint256 amountIn, bool retail)
+        internal
+        view
+        returns (uint256 amountOut)
+    {
+        return _amountOut(_pricing(tokenIn, tokenOut, retail), tokenOut, amountIn);
     }
 
     /// @notice Reads what pricing a fill on a pair, in one direction, needs: the pair's vault and
@@ -639,10 +817,10 @@ contract PropAMM is
     /// correctly. A token that reports decimals its balances do not follow is priced wrong by
     /// the matching power of ten. Nothing here can tell the two apart: listing a token means
     /// trusting it, its `decimals()` included.
-    function _pricing(address tokenIn, address tokenOut) internal view returns (Pricing memory p) {
+    function _pricing(address tokenIn, address tokenOut, bool retail) internal view returns (Pricing memory p) {
         (p.vault, p.pairKey) = _vaultFor(tokenIn, tokenOut);
         uint256 mid;
-        (p.delta, mid, p.table) = _quoteOf(p.pairKey);
+        (p.delta, mid, p.table) = _quoteOf(p.pairKey, retail);
 
         uint256 decimalsMultiplierIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 decimalsMultiplierOut = 10 ** IERC20Metadata(tokenOut).decimals();
@@ -671,18 +849,25 @@ contract PropAMM is
     }
 
     /// @notice The pair's `delta`, `mid` and size table (empty for none) for this block, from its
-    /// quote.
+    /// quote. For `retail` flow, the quote's retail delta in place of `delta` when it carries one.
     /// @dev A price is good for one block: the quote is fresh when its header names this block.
     /// `update` checked the rest before storing it, so it is read with no further checks, at one
-    /// storage read (two for a wide `mid`), plus one per word of a size table. Reverts
-    /// `StaleQuote` otherwise, naming the block the last quote was for.
-    function _quoteOf(uint256 pairKey) internal view returns (uint256 delta, uint256 mid, uint256[] memory table) {
+    /// storage read (two for a wide `mid`), plus one per word of a size table and one for a retail
+    /// read of a retail delta. Reverts `StaleQuote` otherwise, naming the block the last quote was
+    /// for.
+    function _quoteOf(uint256 pairKey, bool retail)
+        internal
+        view
+        returns (uint256 delta, uint256 mid, uint256[] memory table)
+    {
         PairQuote storage q = pairQuotes[pairKey];
         uint256 header = q.header;
         require(header >> 200 == _thisBlock(), StaleQuote(pairKey, header >> 208));
         delta = uint64(header >> 128);
         mid = uint8(header >> 192) & FLAG_WIDE_MID != 0 ? q.inlineExt[0] : uint256(uint128(header));
         table = _tableOf(q, header);
+        uint256 flags = uint8(header >> 192);
+        if (retail && flags & FLAG_RETAIL_DELTA != 0) delta = _ext(q, (flags & FLAG_WIDE_MID) + table.length);
     }
 
     /// @notice The top 56 bits of a header `update` stored in this block: its block number and
@@ -958,6 +1143,50 @@ contract PropAMM is
         require(!isUpdater[updater], UpdaterAlreadyAuthorized(updater));
         isUpdater[updater] = true;
         emit UpdaterAuthorized(updater);
+    }
+
+    /// @notice Adds a retail signer: from here on a swap a Facilitator makes with its attestation
+    /// behind it fills at the retail price.
+    /// @dev Adding a signer is trusting a venue to say which flow is retail. Reverts for one the
+    /// instance already has, so every event records a real change.
+    function addRetailSigner(address signer) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require(signer != address(0), InvalidRetailSigner());
+        require(!$.signers[signer], RetailSignerAlreadyAdded(signer));
+        $.signers[signer] = true;
+        emit RetailSignerAdded(signer);
+    }
+
+    /// @notice Removes a retail signer: every attestation it has signed stops working at once,
+    /// spent or not.
+    /// @dev Its spent nonces are kept, so adding the signer back does not revive an attestation
+    /// that was already used.
+    function removeRetailSigner(address signer) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require($.signers[signer], NotRetailSigner(signer));
+        $.signers[signer] = false;
+        emit RetailSignerRemoved(signer);
+    }
+
+    /// @notice Adds a Facilitator: from here on its swaps and quotes are asked for an attestation.
+    /// @dev Adding one is trusting it to report truthfully who signed an attestation and for
+    /// which account: one that lied could name any retail signer. Reverts for an address with
+    /// no code, which could not answer, and for one the instance already has, so every event
+    /// records a real change.
+    function addFacilitator(address facilitator) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require(facilitator.code.length > 0, InvalidFacilitator(facilitator));
+        require(!$.facilitators[facilitator], FacilitatorAlreadyAdded(facilitator));
+        $.facilitators[facilitator] = true;
+        emit FacilitatorAdded(facilitator);
+    }
+
+    /// @notice Removes a Facilitator: its swaps and quotes are priced like anyone else's.
+    function removeFacilitator(address facilitator) external onlyOwner {
+        RetailStorage storage $ = _retail();
+        require($.facilitators[facilitator], NotFacilitator(facilitator));
+        $.facilitators[facilitator] = false;
+        emit FacilitatorRemoved(facilitator);
     }
 
     /// @notice Withdraws ERC20 tokens from the contract to a specified address.

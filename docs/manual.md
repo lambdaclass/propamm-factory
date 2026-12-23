@@ -384,10 +384,90 @@ beyond it `_quote` reverts `SpreadTooWide`. Refusing withdraws the quote rather 
 reverting every fill. `--check`'s delta column prints whichever number applies, because it
 runs through the same function the service publishes with.
 
+### Retail flow: a better price for swaps a venue vouches for
+
+`delta` is what every taker pays. A pair that sets `retail_delta` also publishes a second,
+smaller half-spread, for swaps a retail venue has vouched for:
+
+```toml
+# 2 bp for retail flow, whatever `delta` everyone else is paying.
+retail_delta = "0.0002"
+```
+
+It is a fraction of the mid like `delta`, as fine as 0.000001 (a hundredth of a basis point).
+It is never published above `delta`: in a block where `delta` comes in lower, as the `feed`
+and `volatile` kinds can make it, retail pays that `delta`. The contract's fixed impact
+applies to retail fills as to any other.
+
+`retail_delta` is a floor, not a fixed value: when `mid` sits further than that from the market, retail pays that distance instead, up to `delta`. It does not widen with volatility: when `volatile` raises `delta`, retail stays where it was. The default limit on how far venues may disagree follows `delta`, so set `max_source_divergence` if retail needs a tighter one.
+
+A swap is retail when it comes through a Facilitator with an attestation behind it, signed by
+one of the PropAMM's retail signers: the keys of the venues you trust to say which flow is
+retail. The Facilitator is the contract the user calls. It checks that the attestation is for
+that user and that order, and the PropAMM asks it who signed. The owner lists both:
+
+```bash
+cast send $PROPAMM "addFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "addRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "removeRetailSigner(address)" $VENUE_SIGNER --rpc-url $RPC_URL --private-key $OWNER_KEY
+cast send $PROPAMM "removeFacilitator(address)" $FACILITATOR --rpc-url $RPC_URL --private-key $OWNER_KEY
+```
+
+Removing a signer stops every attestation it has signed at once. Whether a swap really is
+retail is the venue's word; the contract cannot check it. Each retail fill logs
+`RetailFill(signer, account, nonce, label)` before its `Swapped`, so a venue's flow can be
+measured and the venue removed. A Facilitator is trusted to report truthfully who signed and
+for which account, so list only one you would trust as you trust a signer.
+
+The venue signs one attestation per order, as EIP-712 typed data under the domain
+`(name "Facilitator", version "1", chainId, verifyingContract)` of the Facilitator:
+
+```
+RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAmountIn,uint256 expiry,uint256 nonce,bytes32 label)
+```
+
+- `account`: who the attestation is for, as the caller of the Facilitator or the recipient of
+  the output. It is what keeps an attestation copied out of the mempool from getting anyone
+  else the retail price, though a copy can still spend it (see
+  [Known limitations](retail-flow.md#known-limitations)). It must never be a contract anyone
+  can call: every swap made through that contract would pass as the account.
+- `tokenIn`, `tokenOut`: the pair and direction of the order.
+- `maxAmountIn`: the most the order may sell.
+- `expiry`: a timestamp a few seconds ahead. Short, since the price it buys is good for one
+  block at a time.
+- `nonce`: any number the signer has not used. An attestation is good for one swap on each
+  PropAMM: the swap that uses it spends the nonce there, whatever part of `maxAmountIn` it
+  filled. `retailNonceUsed(signer, nonce)` says whether one is spent.
+- `label`: anything the venue wants recorded with the fill, such as which of its products the
+  order came from. The contract logs it and does nothing else with it.
+
+The user approves the Facilitator for the token they sell and calls `Facilitator.swap`, which
+takes the PropAMM's address, `swap`'s arguments, the attestation and its 65-byte signature.
+`Facilitator.quote` and `Facilitator.quoteFillable` answer what that swap would get, and are
+meant to be simulated from the account that will send it.
+
+An attestation that does not hold is not an error: the swap fills at `delta`, and its
+`minAmountOut` is what stands between the taker and a price it did not expect. That goes for
+one that has expired, is for another pair or a smaller amount, names someone else, was signed
+by a key the PropAMM does not list, or has already been used.
+
+`swap`, `quote` and `quoteFillable` are the only entry points, and they keep their `IPropAMM`
+signatures: called by anyone but a listed Facilitator, they answer at `delta`, for one storage
+read. `swapPull` is never retail flow, whoever calls it.
+
+The retail delta rides in the update the pair already sends, as one more `ext` word under the
+header's `0x04` flag, after a wide `mid` and a size table when there are any. It costs one more
+storage write per update, and raises the update's gas limit by 25,000. The PropAMM has to be one
+that prices retail flow: `--check` and startup ask the target, and fail the pair when it does
+not answer. An update without a retail delta prices retail at `delta`.
+
+[Retail flow](retail-flow.md) explains the design: who checks what, and why.
+
 ### Size charges: a larger fill pays more
 
 `delta` is one number for every size. A pair that sets `size_charges` also publishes a table
-of what a fill pays on top of it for its size:
+of what a fill pays on top of it for its size. Retail flow pays the same table, on top of its
+retail delta:
 
 ```toml
 # Up to 10% of the vault at no charge, from 10% to 30% at 2 bp, everything past that at 5 bp.

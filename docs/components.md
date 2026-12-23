@@ -42,7 +42,8 @@ bit 255        208 207   200 199   192 191     128 127          0
 
 `delta` and `mid` are at 1e18, so an inline `mid` covers prices up to ~3.4e20 whole `token1` per
 `token0`. `version` is 1. Flag `0x01` is a `mid` too wide for 128 bits, which then travels as
-the quote's first `ext` word; flag `0x02` is a size table, whose words follow it (see below).
+the quote's first `ext` word; flag `0x02` is a size table, whose words follow it; flag `0x04` is
+a retail delta at 1e18, no greater than `delta`, whose word is the last (see below).
 Each feature takes the next flag bit and appends its words to `ext` in bit order, and an
 implementation rejects any bit it does not know. `meta` is the updater's own data (a quote id)
 and is not stored. A quote lands only from an updater, only in the block its
@@ -50,7 +51,8 @@ header names, and only while `block.timestamp <= maxTs`: the block number keeps 
 a later block that shares its timestamp, and `maxTs` from landing twelve seconds late after a
 missed slot. Everything a quote is priced on is checked before it is stored (the version, no
 unknown flag, a `delta` below one, a nonzero `mid`, a well-formed size table whose last row
-leaves `delta` plus its charge below one, exactly the `ext` its flags call for), so a
+leaves `delta` plus its charge below one, a retail delta no greater than `delta`, exactly the
+`ext` its flags call for), so a
 stored quote for this block is one `quote` prices from: a trade it then refuses (more than the
 vault holds, or an impact past the spread scale) it would refuse at that price from any quote.
 Three things are not caught on write and revert every trade while `isActive` answers true: a wide
@@ -94,11 +96,34 @@ mapping(address vault => mapping(address token => uint256)) public fills; // slo
 struct PairQuote {
     uint256 header;                          // base + 0
     uint256[4] inlineExt;                    // base + 1..4, the first four ext words
-    mapping(uint256 => uint256) overflowExt; // ext words past the fourth
+    mapping(uint256 => uint256) overflowExt; // base + 5, ext words past the fourth
+}
+
+// ERC-7201 namespace propamm.storage.Retail, at
+// R = 0xad4b548462be47602120b25424457b0f2bd449a5ba68a7b955fe60f3c8607b00
+struct RetailStorage {
+    mapping(address signer => bool) signers;                          // R + 0
+    mapping(address signer => mapping(uint256 word => uint256)) nonces; // R + 1
+    mapping(address facilitator => bool) facilitators;                // R + 2
 }
 ```
 
-Slots 0 to 3 keep their positions so earlier proxies upgrade in place; slot 2 still holds an upgraded proxy's registry address. `isUpdater` must never take slot 3: both are `mapping(address => bool)`, so every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays` pins slots 0 to 5 and `test_storage_fillsSitAfterTheQuotes` slot 6, and state added later goes after slot 6. `inlineExt` is a fixed array with no length slot, since the flags say how many `ext` words a quote has; a quote with no flags never touches it. Words a feature stops sending are left in place: they are never read without the flag that wrote them, and keeping them nonzero makes turning the feature back on cheaper (5,000 gas instead of 22,100).
+`base` is `keccak256(abi.encode(pairKey, 5))`. Word `i` of a quote's `ext` is stored at index `i`: slot `base + 1 + i` for the first four, slot `keccak256(abi.encode(i, base + 5))` from the fifth on. In a batch, `i` counts from the start of that pair's own words. Each feature's words come right after those of the lower flag bits the quote carries, so the index depends on the flags (`t = ceil(n / 6)` is how many words a table of `n` rows takes):
+
+| Flags | Wide `mid` | Size table | Retail delta |
+|---|---|---|---|
+| `0x00` | - | - | - |
+| `0x01` | 0 | - | - |
+| `0x02` | - | 0 to t - 1 | - |
+| `0x03` | 0 | 1 to t | - |
+| `0x04` | - | - | 0 |
+| `0x05` | 0 | - | 1 |
+| `0x06` | - | 0 to t - 1 | t |
+| `0x07` | 0 | 1 to t | t + 1 |
+
+An index can hold one feature's word in one quote and another's in the next. That is safe because an update writes every word its flags call for, and a quote is only read by its own flags and its own table's row count.
+
+Slots 0 to 3 keep their positions so earlier proxies upgrade in place; slot 2 still holds an upgraded proxy's registry address. `isUpdater` must never take slot 3: both are `mapping(address => bool)`, so every pauser would read as an updater. `test_storage_writesWhereTheLayoutSays` pins slots 0 to 5 and `test_storage_fillsSitAfterTheQuotes` slot 6, `test_storage_retailSitsInItsNamespace` the retail namespace and `test_aRetailDeltaIsStoredAfterTheSizeTableAndNothingOverlaps` the `ext` indexes. State added later goes after slot 6, or in a namespace of its own. `inlineExt` is a fixed array with no length slot, since the flags say how many `ext` words a quote has; a quote with no flags never touches it. Words a feature stops sending are left in place: they are never read without the flag that wrote them, and keeping them nonzero makes turning the feature back on cheaper (5,000 gas instead of 22,100).
 
 `maxTs` is a `uint64` compared with the full `block.timestamp`, so nothing in the write path wraps in 2106. With no quote for this block, `quote` and `swap` revert `StaleQuote`, naming the block the last quote was for. Since any updater may quote any pair, a leaked updater key can misprice every pair of the instance until `removeUpdater`, or `pause` within the block.
 
@@ -131,7 +156,18 @@ reads every capacity before any leg fills, so two instances it lists must not fi
 output token from the same vault: when one instance replaces another, take the old one off the
 router's venue list first.
 
-A fill pays the spread the update publishes plus a charge for its size. By default that is a
+A quote can also carry a retail delta (flag `0x04`): a smaller spread, paid in place of the published one
+by a swap a venue has vouched for. The venue signs an attestation for the order, and the user
+sends the swap through a `Facilitator` (`contracts/src/Facilitator.sol`), which checks that
+the attestation is for that user and that order and then calls the instance's ordinary
+`swap`. From inside `swap`, and `quote` and `quoteFillable`, the instance asks a caller that
+is one of its Facilitators (`addFacilitator`, `removeFacilitator`) who signed, and prices at
+the retail delta when the signer is one of its retail signers (`addRetailSigner`,
+`removeRetailSigner`) and the attestation's nonce is unspent. Every other call pays the
+published spread, through the same `IPropAMM` functions. See [Retail flow](retail-flow.md)
+for the design and "Retail flow" in [the manual](manual.md) for the settings.
+
+A fill pays the spread the update publishes, or the retail delta when it is retail, plus a charge for its size. By default that is a
 fixed impact, 1 bp for a fill worth the whole vault and in proportion below it. An update can
 carry a size table in its place (`SizeTable.sol`): rows of "up to this share of the vault,
 this much more", the part of a fill inside each row paying that row's charge. A block's fills

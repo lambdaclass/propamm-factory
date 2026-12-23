@@ -11,6 +11,7 @@ abstract contract Quotes is Test {
     uint256 internal constant UPDATE_VERSION = 1;
     uint256 internal constant FLAG_WIDE_MID = 0x01;
     uint256 internal constant FLAG_SIZE_TABLE = 0x02;
+    uint256 internal constant FLAG_RETAIL_DELTA = 0x04;
 
     /// A quote header from its fields, with no range checks, so tests can build bad ones.
     function _header(uint256 blockNumber, uint256 version, uint256 flags, uint256 delta, uint256 mid)
@@ -31,6 +32,56 @@ abstract contract Quotes is Test {
         } else {
             header = _header(vm.getBlockNumber(), UPDATE_VERSION, 0, delta, mid);
         }
+    }
+
+    /// `_quote` with a retail delta: its word goes after the wide `mid`, when there is one, under
+    /// `FLAG_RETAIL_DELTA`.
+    function _quoteWithRetail(uint256 delta, uint256 retailDelta, uint256 mid)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        (header, ext) = _quote(delta, mid);
+        return _withRetail(header, ext, retailDelta);
+    }
+
+    /// `_quoteWithTable` with a retail delta: its word is the last, after the table's.
+    function _quoteWithTableAndRetail(uint256 delta, uint256 retailDelta, uint256 mid, uint256[] memory rows)
+        internal
+        view
+        returns (uint256 header, uint256[] memory ext)
+    {
+        (header, ext) = _quoteWithTable(delta, mid, rows);
+        return _withRetail(header, ext, retailDelta);
+    }
+
+    /// A quote with a retail delta added as its last word.
+    function _withRetail(uint256 header, uint256[] memory base, uint256 retailDelta)
+        internal
+        pure
+        returns (uint256, uint256[] memory ext)
+    {
+        ext = new uint256[](base.length + 1);
+        for (uint256 i = 0; i < base.length; i++) {
+            ext[i] = base[i];
+        }
+        ext[base.length] = retailDelta;
+        return (header | (FLAG_RETAIL_DELTA << 192), ext);
+    }
+
+    /// One pair's quote for this block with a retail delta, sent by `updater`.
+    function _pushRetailQuote(
+        PropAMM amm,
+        address updater,
+        address tokenX,
+        address tokenY,
+        uint256 delta,
+        uint256 retailDelta,
+        uint256 mid
+    ) internal {
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(delta, retailDelta, mid);
+        vm.prank(updater);
+        amm.update(_keyOf(tokenX, tokenY), header, uint64(vm.getBlockTimestamp()), ext, "");
     }
 
     /// One size-table row: where it ends, in millionths of the vault (0 on the last row), and what

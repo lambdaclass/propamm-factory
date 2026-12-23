@@ -85,11 +85,11 @@ pub(crate) enum Landing {
 /// quote, wrong `asset_pairs` semantics and a missed slot that makes `maxTs` wrong all
 /// render identically to success until something reads the quote.
 ///
-/// `signed` is every `(delta, mid)` this pair signed for the block, all with `params`'s size
-/// table, which a quote must carry word for word to be its. The block alone cannot
-/// say whose update the pair holds: the instance takes a quote only in the block its header
-/// names, so every write to a pair in one block is stamped alike, and the price is what tells
-/// this pair's write from another key's.
+/// `signed` is every `(delta, mid, retail delta)` this pair signed for the block, all with
+/// `params`'s size table, which a quote must carry word for word to be its. The block alone
+/// cannot say whose update the pair holds: the instance takes a quote only in the block its
+/// header names, so every write to a pair in one block is stamped alike, and the price is what
+/// tells this pair's write from another key's.
 ///
 /// A price that is none of those is not yet another key's. This process is not the only
 /// thing that signs with this pair's key: the loop that ran before a restart or a reload
@@ -110,7 +110,7 @@ pub(crate) async fn verify_landed(
     opts: &SendOpts,
     params: &crate::update::UpdateParams,
     block: u64,
-    signed: &HashSet<(U256, U256)>,
+    signed: &HashSet<crate::update::QuoteValues>,
     signer: (Address, u64),
 ) -> Landing {
     let Ok(calldata) = latest_quote_calldata(params.lane) else {
@@ -211,7 +211,7 @@ fn held_at(
     block: u64,
     header: U256,
     ext: &[U256],
-    signed: &HashSet<(U256, U256)>,
+    signed: &HashSet<crate::update::QuoteValues>,
     table: Option<&crate::size_table::SizeTable>,
 ) -> Held {
     if header >> crate::update::BLOCK_SHIFT != U256::from(block) {
@@ -220,7 +220,7 @@ fn held_at(
     // A table other than the pair's is a shape it signs all the same, under its previous
     // settings before a reload or another process's: the key's nonce says whose it is.
     match crate::update::decode_quote(header, ext) {
-        Some(q) if q.table.as_ref() == table && signed.contains(&(q.delta, q.mid)) => Held::Signed,
+        Some(q) if q.table.as_ref() == table && signed.contains(&q.values) => Held::Signed,
         Some(_) => Held::Unsigned,
         None => Held::Unsignable,
     }
@@ -386,26 +386,45 @@ mod tests {
     #[test]
     fn a_price_this_pair_never_signed_is_a_foreign_write_not_a_landing() {
         const BLOCK: u64 = 1_000;
-        let quote = |delta: u64, mid: u64| (U256::from(delta), U256::from(mid));
+        let quote = |delta: u64, mid: u64| (U256::from(delta), U256::from(mid), None);
         let stored = |block: u64, delta: u64, mid: u64| {
-            crate::update::encode_quote(block, U256::from(delta), U256::from(mid), None).unwrap()
+            crate::update::encode_quote(block, U256::from(delta), U256::from(mid), None, None)
+                .unwrap()
         };
-        let held = |q: crate::update::EncodedQuote, signed: &HashSet<(U256, U256)>| {
+        let held = |q: crate::update::EncodedQuote, signed: &HashSet<update::QuoteValues>| {
             held_at(BLOCK, q.header, &q.ext, signed, None)
         };
         // Two versions signed during the block: the price moved once.
-        let signed: HashSet<(U256, U256)> = [quote(5, 4_000), quote(5, 4_001)].into();
+        let signed: HashSet<update::QuoteValues> = [quote(5, 4_000), quote(5, 4_001)].into();
 
         assert_eq!(held(stored(BLOCK, 5, 4_000), &signed), Held::Signed);
         assert_eq!(held(stored(BLOCK, 5, 4_001), &signed), Held::Signed);
         // A wide mid is read from `ext`.
         let wide = U256::from(u128::MAX) + 1;
-        let wide_signed: HashSet<(U256, U256)> = [(U256::from(5), wide)].into();
-        let q = crate::update::encode_quote(BLOCK, U256::from(5), wide, None).unwrap();
+        let wide_signed: HashSet<update::QuoteValues> = [(U256::from(5), wide, None)].into();
+        let q = crate::update::encode_quote(BLOCK, U256::from(5), wide, None, None).unwrap();
+        assert_eq!(held(q, &wide_signed), Held::Signed);
+        // So is a retail delta, and it is part of the price: the same `delta` and `mid` with
+        // another retail delta, or none, is not what this pair signed.
+        let retail = |r: u64| {
+            crate::update::encode_quote(
+                BLOCK,
+                U256::from(5),
+                U256::from(4_000),
+                None,
+                Some(U256::from(r)),
+            )
+            .unwrap()
+        };
+        let retail_signed: HashSet<update::QuoteValues> =
+            [(U256::from(5), U256::from(4_000), Some(U256::from(2)))].into();
+        assert_eq!(held(retail(2), &retail_signed), Held::Signed);
+        assert_eq!(held(retail(3), &retail_signed), Held::Unsigned);
         assert_eq!(
-            held_at(BLOCK, q.header, &q.ext, &wide_signed, None),
-            Held::Signed
+            held(stored(BLOCK, 5, 4_000), &retail_signed),
+            Held::Unsigned
         );
+        assert_eq!(held(retail(2), &signed), Held::Unsigned);
 
         // Another price for this block: the mid, the spread, or both.
         assert_eq!(held(stored(BLOCK, 5, 400_000), &signed), Held::Unsigned);
@@ -438,9 +457,9 @@ mod tests {
         let parse = |text: &str| crate::size_table::SizeTable::parse(text).unwrap();
         let (own, other) = (parse("10:0, rest:5"), parse("10:0, rest:6"));
         let (delta, mid) = (U256::from(5), U256::from(4_000));
-        let signed: HashSet<(U256, U256)> = [(delta, mid)].into();
+        let signed: HashSet<update::QuoteValues> = [(delta, mid, None)].into();
         let stored = |table: Option<&crate::size_table::SizeTable>| {
-            crate::update::encode_quote(BLOCK, delta, mid, table).unwrap()
+            crate::update::encode_quote(BLOCK, delta, mid, table, None).unwrap()
         };
         let held =
             |q: crate::update::EncodedQuote| held_at(BLOCK, q.header, &q.ext, &signed, Some(&own));
@@ -448,7 +467,7 @@ mod tests {
         assert_eq!(held(stored(Some(&own))), Held::Signed);
         assert_eq!(held(stored(None)), Held::Unsigned);
         assert_eq!(held(stored(Some(&other))), Held::Unsigned);
-        let moved = crate::update::encode_quote(BLOCK, delta, mid + 1, Some(&own)).unwrap();
+        let moved = crate::update::encode_quote(BLOCK, delta, mid + 1, Some(&own), None).unwrap();
         assert_eq!(held(moved), Held::Unsigned);
         // The top row charging the whole fill: PropAMM refuses it, so no updater signed it.
         let mut whole = stored(Some(&own));
@@ -477,7 +496,7 @@ mod tests {
             quote_id: false,
         };
         let (delta, mid) = (U256::from(5), U256::exp10(18));
-        let signed: HashSet<(U256, U256)> = [(delta, mid)].into();
+        let signed: HashSet<update::QuoteValues> = [(delta, mid, None)].into();
         // The mock's nonce is zero: this key landed nothing, so another price is not its own.
         let signer = (Address::from_slice(&[0x55; 20]), 0);
         let params = update::UpdateParams {
@@ -485,21 +504,22 @@ mod tests {
             lane: U256::from(7),
             chain_id: opts.chain_id,
             size_table: None,
+            retail_delta: None,
         };
         let read = || verify_landed(&client, &metrics, &opts, &params, 101, &signed, signer);
 
-        let own = update::encode_quote(101, delta, mid, None).unwrap();
+        let own = update::encode_quote(101, delta, mid, None, None).unwrap();
         rpc.set_latest_quote(own.header, own.ext);
         assert_eq!(read().await, Landing::Landed);
 
         rpc.set_latest_quote(U256::zero(), Vec::new());
         assert_eq!(read().await, Landing::Missed);
 
-        let older = update::encode_quote(100, delta, mid, None).unwrap();
+        let older = update::encode_quote(100, delta, mid, None, None).unwrap();
         rpc.set_latest_quote(older.header, older.ext);
         assert_eq!(read().await, Landing::Missed);
 
-        let other = update::encode_quote(101, delta, U256::exp10(19), None).unwrap();
+        let other = update::encode_quote(101, delta, U256::exp10(19), None, None).unwrap();
         rpc.set_latest_quote(other.header, other.ext.clone());
         assert_eq!(read().await, Landing::Foreign);
 
@@ -570,6 +590,32 @@ mod tests {
         assert_eq!(decode_latest_quote(&empty), Some((U256::from(7), vec![])));
         assert_eq!(decode_latest_quote(&[]), None);
         assert_eq!(decode_latest_quote(&word(7)), None);
+    }
+
+    /// What the send path signs for a pair with a retail delta is what `signed` keeps, so its
+    /// quote reads back as this pair's own, retail delta included.
+    #[test]
+    fn an_update_with_a_retail_delta_reads_as_landed() {
+        const BLOCK: u64 = 1_000;
+        let retail = Some(crate::retail::RetailDelta::parse("0.0002").unwrap());
+        let mid = U256::from(4_000u64) * U256::exp10(18);
+        let priced = update::Priced {
+            delta: U256::from(500_000_000_000_000u64),
+            mid,
+            feed_mid: mid,
+        };
+        let values = update::quote_values(retail, priced).unwrap();
+        let (delta, mid, retail_delta) = values;
+        assert!(retail_delta.is_some());
+        let signed: HashSet<update::QuoteValues> = [values].into();
+        let plain: HashSet<update::QuoteValues> = [(delta, mid, None)].into();
+        let table = crate::size_table::SizeTable::parse("10:0, rest:5").unwrap();
+        for table in [None, Some(&table)] {
+            let q = update::encode_quote(BLOCK, delta, mid, table, retail_delta).unwrap();
+            let held = |signed| held_at(BLOCK, q.header, &q.ext, signed, table);
+            assert_eq!(held(&signed), Held::Signed);
+            assert_eq!(held(&plain), Held::Unsigned);
+        }
     }
 
     /// A price this process did not sign is another key's only if this pair's key landed

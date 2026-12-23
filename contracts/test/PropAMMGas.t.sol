@@ -6,6 +6,8 @@ import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.s
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import {PropAMM} from "../src/PropAMM.sol";
 import {IPropAMMFillable} from "../src/interfaces/IPropAMMFillable.sol";
+import {Facilitator} from "../src/Facilitator.sol";
+import {IFacilitator} from "../src/interfaces/IFacilitator.sol";
 import {MockToken} from "./mocks/MockToken.sol";
 import {Quotes} from "./utils/Quotes.sol";
 
@@ -105,6 +107,9 @@ contract PropAMMGasTest is Quotes {
         // WETH/USDC with a `mid` too wide for the header, so `update_wideMid` writes over two
         // nonzero slots.
         _pushQuote(propAmm, updater, WETH, USDC, 5e14, 1e40);
+        // WETH/USDT with a retail delta of 2 bp, so `update_retailDelta` writes over two nonzero
+        // slots, and a retail swap reads it cold.
+        _pushRetailQuote(propAmm, updater, WETH, USDT, 5e14, 2e14, 1600e18);
         _pushTable(keys[3]);
     }
 
@@ -215,6 +220,17 @@ contract PropAMMGasTest is Quotes {
         }
     }
 
+    /// The same with a retail delta, as a pair that has one sends it every block: one more slot
+    /// written, over the one the last block's quote left.
+    function test_gas_updateOnePairWithARetailDelta() public {
+        _nextBlock();
+        (uint256 header, uint256[] memory ext) = _quoteWithRetail(6e14, 3e14, 1601e18);
+
+        vm.prank(updater);
+        propAmm.update(keys[0], header, uint64(vm.getBlockTimestamp()), ext, "");
+        vm.snapshotGasLastCall("update_retailDelta");
+    }
+
     /// Four pairs in one transaction, against four transactions of `update`: one proxy call and
     /// one base cost instead of four.
     function test_gas_updateManyFourPairs() public {
@@ -252,20 +268,24 @@ contract PropAMMGasTest is Quotes {
 
     /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
     /// listed pair's first, with a wide `mid` and no table, or the most rows a table of one, two
-    /// or three words holds, every slot it writes fresh, from cold, with the quote id it sends
-    /// as `meta`. `quote-updater` checks each limit against these figures
-    /// (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and CI that the committed
-    /// figures are the ones this test measures.
+    /// or three words holds, each with a retail delta and without, every slot it writes fresh,
+    /// from cold, with the quote id it sends as `meta`. `quote-updater` checks each limit against
+    /// these figures (`update::tests::the_gas_limit_covers_a_fresh_pairs_update`), and CI that
+    /// the committed figures are the ones this test measures.
     function test_gas_updateAFreshPair() public {
-        _freshUpdate(0, "update_wideMid_fresh");
-        _freshUpdate(6, "update_sizeTable6_fresh");
-        _freshUpdate(12, "update_sizeTable12_fresh");
-        _freshUpdate(18, "update_sizeTable18_fresh");
+        _freshUpdate(0, false, "update_wideMid_fresh");
+        _freshUpdate(6, false, "update_sizeTable6_fresh");
+        _freshUpdate(12, false, "update_sizeTable12_fresh");
+        _freshUpdate(18, false, "update_sizeTable18_fresh");
+        _freshUpdate(0, true, "update_wideMid_retail_fresh");
+        _freshUpdate(6, true, "update_sizeTable6_retail_fresh");
+        _freshUpdate(12, true, "update_sizeTable12_retail_fresh");
+        _freshUpdate(18, true, "update_sizeTable18_retail_fresh");
     }
 
-    /// WBTC/WETH, listed here and not in `setUp`, its update with `n` rows (none: no table)
-    /// measured and then undone.
-    function _freshUpdate(uint256 n, string memory name) internal {
+    /// WBTC/WETH, listed here and not in `setUp`, its update with `n` rows (none: no table) and,
+    /// when `retail`, a retail delta, measured and then undone.
+    function _freshUpdate(uint256 n, bool retail, string memory name) internal {
         uint256 before = vm.snapshotState();
         vm.prank(owner);
         propAmm.addPair(WBTC, WETH, vault);
@@ -274,7 +294,8 @@ contract PropAMMGasTest is Quotes {
             rows[i] = _row(i + 1 == n ? 0 : (i + 1) * 50_000, i * 100);
         }
         (uint256 header, uint256[] memory ext) = n == 0 ? _quote(6e14, 1e40) : _quoteWithTable(6e14, 1e40, rows);
-        assertEq(ext.length, 1 + (n + 5) / 6);
+        if (retail) (header, ext) = _withRetail(header, ext, 2e14);
+        assertEq(ext.length, 1 + (n + 5) / 6 + (retail ? 1 : 0));
         // `quote-updater`'s `meta`: version 1, then the quote id under tag 1, its largest.
         bytes memory meta = abi.encodePacked(uint8(1), uint8(1), type(uint64).max);
         // `addPair` warmed what the update reads; a transaction of its own starts cold. Read
@@ -315,6 +336,55 @@ contract PropAMMGasTest is Quotes {
         propAmm.swap(WETH, USDT, fill, out, trader, block.timestamp);
         vm.snapshotGasLastCall("swap");
 
+        assertEq(MockToken(USDT).balanceOf(trader), out);
+    }
+
+    /// The same leg as retail flow, through the Facilitator, for the record of what it costs
+    /// over `swap`: taking the input from the caller, recovering the signer, the PropAMM's
+    /// question to the Facilitator, the nonce's fresh storage word, and one more log.
+    function test_gas_swapThroughTheFacilitator() public {
+        (address signer, uint256 key) = makeAddrAndKey("venue");
+        Facilitator facilitator = new Facilitator();
+        vm.startPrank(owner);
+        propAmm.addRetailSigner(signer);
+        propAmm.addFacilitator(address(facilitator));
+        vm.stopPrank();
+
+        // Half of what the vault fills at `delta`: at the retail delta the whole of it would pay
+        // out more than the vault holds.
+        (uint256 fill,) = propAmm.quoteFillable(WETH, USDT, 10_000e18);
+        fill /= 2;
+        IFacilitator.RetailAttestation memory attestation = IFacilitator.RetailAttestation({
+            account: trader,
+            tokenIn: WETH,
+            tokenOut: USDT,
+            maxAmountIn: fill,
+            expiry: block.timestamp,
+            nonce: 1,
+            label: "app"
+        });
+        bytes32 structHash = keccak256(
+            abi.encode(
+                keccak256(
+                    "RetailAttestation(address account,address tokenIn,address tokenOut,uint256 maxAmountIn,uint256 expiry,uint256 nonce,bytes32 label)"
+                ),
+                attestation
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(key, keccak256(abi.encodePacked("\x19\x01", facilitator.domainSeparator(), structHash)));
+        MockToken(WETH).mint(trader, fill);
+        vm.prank(trader);
+        MockToken(WETH).approve(address(facilitator), fill);
+        uint256 plain = propAmm.quote(WETH, USDT, fill);
+
+        vm.prank(trader);
+        uint256 out = facilitator.swap(
+            address(propAmm), WETH, USDT, fill, 0, trader, block.timestamp, attestation, abi.encodePacked(r, s, v)
+        );
+        vm.snapshotGasLastCall("swap_throughTheFacilitator");
+
+        assertGt(out, plain);
         assertEq(MockToken(USDT).balanceOf(trader), out);
     }
 
