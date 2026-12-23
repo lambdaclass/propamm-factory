@@ -205,3 +205,19 @@ jobs:
           cp deploy/alertmanager/slack-webhook.example deploy/alertmanager/slack-webhook
           docker compose -f deploy/compose.yaml config --quiet
       - run: docker compose -f deploy/compose.yaml build updater
+
+  backoffice-ui:
+    name: Backoffice UI (test / build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backoffice-ui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          npm install -g "$(jq -r .packageManager package.json)"
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+          test -s dist/index.html

@@ -6,8 +6,8 @@
 // Every POST and PUT goes as `Content-Type: application/json`, the bodiless ones (halt,
 // resume, reload) included: the API refuses a change sent any other way. When
 // the backoffice takes a Google sign-in (auth.js), every request carries the ID token as
-// `Authorization: Bearer`. Never cookies (`credentials: "omit"`): a browser sends those on
-// its own, which is what a page on another site would use.
+// `Authorization: Bearer`. `credentials: "same-origin"` sends a same-origin reverse proxy's
+// session cookie (such as oauth2-proxy) while sending no credentials cross-origin.
 
 import { currentToken, refused } from "./auth.js";
 
@@ -19,7 +19,7 @@ let configured = "";
 /** Reads config.json and this browser's saved address. Called once, before the first view. */
 export async function configure() {
   try {
-    const res = await fetch("config.json", { cache: "no-store" });
+    const res = await fetch("config.json", { cache: "no-store", credentials: "same-origin" });
     if (res.ok) configured = normalize((await res.json()).api || "");
   } catch {
     // No config.json, or not JSON: the API is under this page's own origin.
@@ -120,7 +120,7 @@ function unreachable() {
 }
 
 async function request(method, path, body) {
-  const init = { method, cache: "no-store", credentials: "omit", headers: {} };
+  const init = { method, cache: "no-store", credentials: "same-origin", headers: {} };
   const token = currentToken();
   if (token) init.headers.Authorization = `Bearer ${token}`;
   if (method === "POST" || method === "PUT") {
