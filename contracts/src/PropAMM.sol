@@ -360,7 +360,8 @@ contract PropAMM is
         } else {
             uint256 held = IERC20(tokenIn).balanceOf(vault);
             IERC20(tokenIn).safeTransferFrom(payer, vault, amountIn);
-            amountIn = IERC20(tokenIn).balanceOf(vault) - held;
+            // At most the amount requested, even if the vault received more during the transfer.
+            amountIn = Math.min(amountIn, IERC20(tokenIn).balanceOf(vault) - held);
         }
 
         Pricing memory p = _pricing(tokenIn, tokenOut);
