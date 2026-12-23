@@ -85,10 +85,6 @@ contract StubFacilitator {
         (answer, fail) = (answer_, fail_);
     }
 
-    function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == type(IFacilitator).interfaceId || interfaceId == 0x01ffc9a7;
-    }
-
     function swap(PropAMM amm, address tokenIn, address tokenOut, uint256 amountIn, address recipient)
         external
         returns (uint256)
@@ -1653,13 +1649,9 @@ contract PropAMMRetailTest is Quotes {
     function test_settingTheFacilitatorLogsOnlyRealChanges() public {
         Facilitator other = new Facilitator(facOwner);
         vm.startPrank(owner);
-        // An address with no code, or a contract that is not a Facilitator.
+        // An address with no code.
         vm.expectRevert(abi.encodeWithSelector(InvalidFacilitator.selector, stranger));
         amm.setFacilitator(stranger);
-        vm.expectRevert(abi.encodeWithSelector(InvalidFacilitator.selector, address(amm)));
-        amm.setFacilitator(address(amm));
-        vm.expectRevert(abi.encodeWithSelector(InvalidFacilitator.selector, WETH));
-        amm.setFacilitator(WETH);
         vm.expectRevert(abi.encodeWithSelector(FacilitatorUnchanged.selector, address(fac)));
         amm.setFacilitator(address(fac));
 

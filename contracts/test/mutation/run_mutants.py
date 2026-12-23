@@ -686,19 +686,14 @@ MUTANTS = [
     ("retail: removing a signer leaves the count", PROPAMM, drop(f"{I8}$.signerCount--;\n")),
     ("access: setFacilitator", PROPAMM, open_to_anyone("function setFacilitator(address facilitator)")),
     (
-        "retail: a contract that is not a facilitator is set",
+        "retail: an address with no code is set as the facilitator",
         PROPAMM,
-        ("|| ERC165Checker.supportsInterface(facilitator, type(IFacilitator).interfaceId),", "|| true,"),
+        ("|| facilitator.code.length != 0,", "|| true,"),
     ),
     (
         "retail: the facilitator cannot be unset",
         PROPAMM,
-        ("facilitator == address(0) || ERC165Checker", "ERC165Checker"),
-    ),
-    (
-        "facilitator: does not report IFacilitator",
-        FACILITATOR,
-        ("interfaceId == type(IFacilitator).interfaceId || ", ""),
+        ("facilitator == address(0) || facilitator.code", "facilitator.code"),
     ),
     (
         "retail: the same facilitator is set again",

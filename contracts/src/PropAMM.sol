@@ -4,7 +4,6 @@ pragma solidity ^0.8.35;
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
 import "@openzeppelin/contracts/utils/math/Math.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
@@ -88,7 +87,7 @@ error InvalidRetailSigner();
 error RetailSignerAlreadyAdded(address signer);
 /// `removeRetailSigner` for an address that is not a retail signer.
 error NotRetailSigner(address signer);
-/// `setFacilitator` for a nonzero address that does not report `IFacilitator` through ERC-165.
+/// `setFacilitator` for a nonzero address with no code.
 error InvalidFacilitator(address facilitator);
 /// `setFacilitator` for the Facilitator the instance already has.
 error FacilitatorUnchanged(address facilitator);
@@ -1201,16 +1200,13 @@ contract PropAMM is
     /// @notice Sets the Facilitator asked for an attestation (see `_attested`), replacing the one
     /// before. Zero turns retail flow off.
     /// @dev Setting one is trusting it to report truthfully who signed an attestation and for
-    /// which account: one that lied could name any retail signer. Reverts for a nonzero address
-    /// that does not report `IFacilitator` through ERC-165, which catches a wrong address but
-    /// not a contract that lies, and for the one already set, so every event records a real
+    /// which account: one that lied could name any retail signer. All it has to have is
+    /// `attestation()`: with a contract that lacks it, every swap fills at `delta`. Reverts for a
+    /// nonzero address with no code, and for the one already set, so every event records a real
     /// change.
     function setFacilitator(address facilitator) external onlyOwner {
         RetailStorage storage $ = _retail();
-        require(
-            facilitator == address(0) || ERC165Checker.supportsInterface(facilitator, type(IFacilitator).interfaceId),
-            InvalidFacilitator(facilitator)
-        );
+        require(facilitator == address(0) || facilitator.code.length != 0, InvalidFacilitator(facilitator));
         require(facilitator != $.facilitator, FacilitatorUnchanged(facilitator));
         $.facilitator = facilitator;
         emit FacilitatorChanged(facilitator);
