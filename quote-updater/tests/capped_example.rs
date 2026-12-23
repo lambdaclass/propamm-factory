@@ -100,19 +100,17 @@ fn a_file_whose_capped_table_would_not_always_fit_is_refused() {
     let seven = "1:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10";
     let charges = |text: &str| Some(SizeCharges::parse(text).unwrap());
     assert_eq!(refused(&|pair| pair.size_table = charges(six)), Ok(()));
-    // At some room each of these comes to the other side's table, where the two are one.
+    // Capped at 20.0001%, `six` is `cut`, and two equal tables are one. At no other room.
     let sides = |selling: &str, buying: &str| {
         let table = |text: &str| SizeTable::parse(text).unwrap();
         let pair = sized(false);
         Some(pair.size_charges(&table(selling), &table(buying)).unwrap())
     };
-    let narrow = "0.0001:0, 2:1, 5:2, 10:3, 20:4, 30:5, rest:10";
     let cut = "1:0, 2:1, 5:2, 10:3, 20:4, 20.0001:5, rest:100";
-    let changes: [(Change, &str); 5] = [
+    let changes: [(Change, &str); 4] = [
         (&|pair| pair.size_table = None, "needs size_charges"),
         (&|pair| pair.sources = 0, "needs a symbol or sources"),
         (&|pair| pair.size_table = charges(seven), "4 words"),
-        (&|pair| pair.size_table = charges(narrow), "4 words"),
         (&|pair| pair.size_table = sides(six, cut), "4 words"),
     ];
     for (change, why) in changes {

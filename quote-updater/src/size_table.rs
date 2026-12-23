@@ -133,9 +133,13 @@ impl SizeCharges {
     /// side takes whole words of six rows, and a pair may publish three words.
     ///
     /// For the `validate` of a kind that computes them, whose rows can grow on some tick past
-    /// what fits: the count is all it depends on, so the most rows each side can come to says
-    /// whether every tick's tables fit.
+    /// what fits: when the most rows each side can come to pass, every tick's tables fit.
+    /// A table's `rest` is a row, so none has zero.
     pub fn check_rows(rows: [usize; 2]) -> Result<()> {
+        ensure!(
+            rows.iter().all(|&rows| rows > 0),
+            "a size table has at least one row, its rest, not {rows:?}"
+        );
         let words: usize = rows.iter().map(|rows| rows.div_ceil(ROWS_PER_WORD)).sum();
         ensure!(
             words <= MAX_WORDS,
@@ -1137,10 +1141,14 @@ mod tests {
         assert!(refusal.message().contains("more than the 18"), "{refusal}");
     }
 
-    /// What fits by its row count fits whatever the tables say, and by one row more does not:
+    /// What fits by its row count fits whatever the tables say, and with one row more does not:
     /// each side's rows take whole words.
     #[test]
     fn two_tables_fit_by_their_rows_alone() {
+        for none in [[0, 18], [18, 0], [0, 1], [0, 0]] {
+            let err = SizeCharges::check_rows(none).unwrap_err();
+            assert!(err.to_string().contains("at least one row"), "{err}");
+        }
         let of = |rows: usize, charge: f64| {
             SizeTable::from_rows((1..rows).map(|i| (i as f64 / 100.0, 0.0)), charge).unwrap()
         };

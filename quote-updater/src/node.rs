@@ -319,8 +319,7 @@ async fn confirm_and_verify(
     // transaction whose read-back does not match is not a success: see `verify_landed`'s
     // doc comment for why an unverifiable (or wrong) state must never render as a healthy
     // one. Moving this earlier would let a mismatch double-count as both `Landed` and
-    // `Mismatch`, and no test would catch it — the two `.inc()` calls are far enough apart
-    // in the function that nothing else enforces the ordering.
+    // `Mismatch`.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
     let table = quote.size_charges.map_or(String::new(), |table| {
@@ -561,8 +560,17 @@ mod tests {
             let err = push_update(&client, &live, &opts, true).await.unwrap_err();
             assert!(format!("{err:#}").contains("read-back mismatch"), "{err:#}");
             assert_eq!(recorder.take_quotes().len(), 0);
+            let pushes = |outcome| live.metrics.node_pushes(outcome).get();
+            assert_eq!(
+                (pushes(NodePush::Mismatch), pushes(NodePush::Landed)),
+                (1, 0)
+            );
             hold(&table);
             push_update(&client, &live, &opts, true).await.unwrap();
+            assert_eq!(
+                (pushes(NodePush::Mismatch), pushes(NodePush::Landed)),
+                (1, 1)
+            );
             let sent = rpc.raw_transactions();
             assert_eq!(sent.len(), 2);
             let stamped = update::stamped(&sent[1]);
