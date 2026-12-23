@@ -151,6 +151,10 @@ impl Factory for Fixed {
         Self::resolve(cfg, pair).map(drop)
     }
 
+    fn computes_size_charges(&self) -> bool {
+        false
+    }
+
     fn fields(&self) -> &'static [FormField] {
         FIELDS
     }

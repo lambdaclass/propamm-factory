@@ -220,6 +220,10 @@ impl Factory for Volatile {
         cfg.params(&pair.label).map(drop)
     }
 
+    fn computes_size_charges(&self) -> bool {
+        false
+    }
+
     fn fields(&self) -> &'static [FormField] {
         FIELDS
     }

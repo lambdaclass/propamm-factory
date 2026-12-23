@@ -209,7 +209,9 @@ pub fn tick_at<'a>(pair: &'a PairShape, market: Option<&'a Market>, now: Instant
 
 /// What the run does with a pricer's answer before it signs it: the core's backstop, the
 /// same function the lane calls after `price()`, over the tick's pair and market. A
-/// half-spread below one whole unit that fits its storage slot, and a nonzero mid. `Err`
+/// half-spread that, with the top size charge, is below one whole unit and fits its storage
+/// slot, and a nonzero mid. `Ok` is the output as the run publishes it, with the pair's own
+/// size charges when the pricer gave none. `Err`
 /// is the withdrawal the run would make in place of publishing, as the line it logs. The
 /// pair's `min_mid`/`max_mid` band is the file's, not the pricer's, and is not applied.
 ///
@@ -226,8 +228,7 @@ pub fn tick_at<'a>(pair: &'a PairShape, market: Option<&'a Market>, now: Instant
 /// ```
 pub fn backstop(out: PricerOutput, tick: &TickCtx) -> eyre::Result<PricerOutput> {
     crate::pricing::backstop(out, tick.market().ok(), tick.pair())
-        .map_err(|withdrawn| eyre::eyre!("{withdrawn}"))?;
-    Ok(out)
+        .map_err(|withdrawn| eyre::eyre!("{withdrawn}"))
 }
 
 /// A build context for `pair`, as a factory would get one, with none of the run's inputs:

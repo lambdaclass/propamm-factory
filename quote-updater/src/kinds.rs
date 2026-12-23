@@ -59,6 +59,7 @@ pub(crate) trait ErasedPricer: Send + Sync {
     fn fields(&self) -> &'static [FormField];
     fn form_help(&self) -> &'static str;
     fn summary(&self, table: &toml::Table) -> Result<String>;
+    fn computes_size_charges(&self) -> bool;
     fn build<'a>(
         &'a self,
         table: &'a toml::Table,
@@ -96,6 +97,10 @@ impl<F: Factory> ErasedPricer for F {
     fn summary(&self, table: &toml::Table) -> Result<String> {
         let cfg = typed::<F::Config>(table)?;
         Ok(Factory::summary(self, &cfg))
+    }
+
+    fn computes_size_charges(&self) -> bool {
+        Factory::computes_size_charges(self)
     }
 
     fn build<'a>(
@@ -448,6 +453,14 @@ impl Kinds {
         self.pricers.get(kind).map(|factory| factory.form_help())
     }
 
+    /// Whether `kind` may compute per-tick size charges (`Factory::computes_size_charges`).
+    /// Unregistered kinds fail closed (`true`).
+    pub(crate) fn computes_size_charges(&self, kind: &str) -> bool {
+        self.pricers
+            .get(kind)
+            .is_none_or(|factory| factory.computes_size_charges())
+    }
+
     /// One line for a pair's stanza: the kind, then its factory's summary of the stanza,
     /// for the `--check` report and the backoffice API's pair list. A stanza its kind cannot
     /// read, or an unregistered kind, shows the kind alone.
@@ -537,7 +550,7 @@ impl Kinds {
                     min_mid: spec.band.min,
                     max_mid: spec.band.max,
                     max_source_divergence: None,
-                    size_table: spec.size_table.clone(),
+                    size_table: spec.size_table,
                 };
                 guarded(kind, "validating", || factory.validate(table, &shape))
                     .wrap_err_with(|| format!("{at} (halted): [pairs.pricing] `{kind}`"))?;
@@ -644,10 +657,7 @@ mod tests {
 
     impl Pricer for P {
         fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-            Ok(PricerOutput {
-                delta: U256::zero(),
-                mid: U256::one(),
-            })
+            Ok(PricerOutput::new(U256::zero(), U256::one()))
         }
     }
 

@@ -55,9 +55,10 @@ impl RetailDelta {
     /// block whose `delta` has come in under the pair's `retail_delta` publishes that `delta`
     /// for retail too.
     pub(crate) fn effective(self, priced: crate::update::Priced) -> Result<U256> {
-        let millionths = u64::from(self.0).max(skew_millionths(priced.mid, priced.feed_mid)?);
+        let quote = priced.quote;
+        let millionths = u64::from(self.0).max(skew_millionths(quote.mid, priced.feed_mid)?);
         let scale = U256::exp10((crate::PRICE_DECIMALS - RETAIL_DECIMALS) as usize);
-        Ok((U256::from(millionths) * scale).min(priced.delta))
+        Ok((U256::from(millionths) * scale).min(quote.delta))
     }
 }
 
@@ -91,8 +92,7 @@ mod tests {
     fn published(retail: RetailDelta, delta: &str, mid: &str, feed_mid: &str) -> U256 {
         retail
             .effective(crate::update::Priced {
-                delta: price(delta),
-                mid: price(mid),
+                quote: crate::pricing::PricerOutput::new(price(delta), price(mid)),
                 feed_mid: price(feed_mid),
             })
             .unwrap()

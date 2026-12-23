@@ -2582,10 +2582,7 @@ pricing = { kind = "feed" }
 
         impl Pricer for One {
             fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: U256::exp10(18),
-                })
+                Ok(PricerOutput::new(U256::one(), U256::exp10(18)))
             }
         }
 

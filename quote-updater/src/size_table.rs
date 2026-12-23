@@ -20,11 +20,20 @@
 //! `size_charges_buying_base`): the update then also sets `FLAG_ASYM_TABLE`, and the second
 //! side's table follows the first's, and the retail delta when there is one. One table covers
 //! takers selling token0, the other takers selling token1 ([`SizeCharges`]).
+//!
+//! A pricer may put a table of its own in place of the pair's on any tick
+//! ([`crate::pricing::PricerOutput::with_size_charges`]), built from numbers with
+//! [`SizeTable::from_rows`].
 
 use ethrex_common::U256;
 use eyre::{Result, WrapErr, ensure};
 
-use crate::feed::parse_decimal_scaled;
+use crate::{
+    feed::parse_decimal_scaled,
+    pricing::Refusal,
+    update::UnusableKind,
+    volatile::{F64_DIGITS, fraction_scaled},
+};
 
 /// A row's end is published in millionths of the vault, so a percentage has four decimals.
 const PERCENT_DECIMALS: u32 = 4;
@@ -58,7 +67,8 @@ struct Row {
     charge: u32,
 }
 
-/// One size table, parsed and in order.
+/// One side's size table: rows of "up to this share of the vault, charge this much more",
+/// in order, the last running on without end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SizeTable {
     rows: Vec<Row>,
@@ -66,80 +76,150 @@ pub struct SizeTable {
 
 /// A pair's size charges as its updates carry them: one table both sides pay, or a table per
 /// side, which the update carries under `FLAG_ASYM_TABLE`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A pricer builds one with [`crate::pricing::PairShape::size_charges`], which knows which side
+/// sells the base.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SizeCharges {
-    /// The table takers selling token0 pay, then the one takers selling token1 pay: the same
-    /// table twice when both sides pay one, which an update carries once.
-    sides: [SizeTable; 2],
+    /// The tables' words: the table takers selling token0 pay, then, when the sides differ, the
+    /// one takers selling token1 pay. Zero past `len`.
+    words: [U256; MAX_WORDS],
+    /// How many of `words` are the first table's; all of them when both sides pay one table.
+    first: u8,
+    len: u8,
+}
+
+impl std::fmt::Debug for SizeCharges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SizeCharges({})", self.describe())
+    }
 }
 
 impl SizeCharges {
-    /// One table, `size_charges`, for both sides.
+    /// One table for both sides, as `size_charges` writes it: `10:0, 30:2, rest:5`.
     pub fn parse(text: &str) -> Result<SizeCharges> {
-        SizeTable::parse(text).map(SizeCharges::both)
+        SizeTable::parse(text).map(|table| SizeCharges::both(&table))
     }
 
-    pub(crate) fn both(table: SizeTable) -> SizeCharges {
+    pub(crate) fn both(table: &SizeTable) -> SizeCharges {
+        let words = table.words();
+        SizeCharges::pack(&words, words.len())
+    }
+
+    /// `words`, at most [`MAX_WORDS`] of them, the first `first` the first table's.
+    fn pack(words: &[U256], first: usize) -> SizeCharges {
+        let mut packed = [U256::zero(); MAX_WORDS];
+        packed[..words.len()].copy_from_slice(words);
         SizeCharges {
-            sides: [table.clone(), table],
+            words: packed,
+            first: first as u8,
+            len: words.len() as u8,
         }
     }
 
     /// A table for takers selling token0 and one for takers selling token1; two equal tables
     /// are one table both sides pay. Refuses two that take more than [`MAX_WORDS`] together.
-    pub fn by_side(side0: SizeTable, side1: SizeTable) -> Result<SizeCharges> {
-        let charges = SizeCharges {
-            sides: [side0, side1],
-        };
-        let words = charges.word_count();
+    pub(crate) fn by_side(side0: &SizeTable, side1: &SizeTable) -> Result<SizeCharges> {
+        if side0 == side1 {
+            return Ok(SizeCharges::both(side0));
+        }
+        SizeCharges::check_rows([side0.rows(), side1.rows()])?;
+        let first = side0.words();
+        let words = [first.as_slice(), &side1.words()].concat();
+        Ok(SizeCharges::pack(&words, first.len()))
+    }
+
+    /// Refuses two different tables of `rows` rows, one a side, that no update carries: each
+    /// side takes whole words of six rows, and a pair may publish three words.
+    ///
+    /// For the `validate` of a kind that computes them, whose rows can grow on some tick past
+    /// what fits: when the most rows each side can come to pass, every tick's tables fit.
+    /// A table's `rest` is a row, so none has zero.
+    pub fn check_rows(rows: [usize; 2]) -> Result<()> {
+        ensure!(
+            rows.iter().all(|&rows| rows > 0),
+            "a size table has at least one row, its rest, not {rows:?}"
+        );
+        let words: usize = rows.iter().map(|rows| rows.div_ceil(ROWS_PER_WORD)).sum();
         ensure!(
             words <= MAX_WORDS,
             "the two sides' tables take {words} words together, more than the {MAX_WORDS} a \
-             pair may publish: {} rows over both sides, six to a word for each side",
-            charges.sides[0].rows.len() + charges.sides[1].rows.len()
+             pair may publish: {} and {} rows, six to a word for each side",
+            rows[0],
+            rows[1]
         );
-        Ok(charges)
+        Ok(())
+    }
+
+    /// [`Self::by_side`] for the sides as a person names them: the table takers selling the
+    /// base pay and the one takers buying it pay, on a pair whose base is token1 when
+    /// `base_is_token1`.
+    pub(crate) fn by_base(
+        selling_base: &SizeTable,
+        buying_base: &SizeTable,
+        base_is_token1: bool,
+    ) -> Result<SizeCharges> {
+        if base_is_token1 {
+            SizeCharges::by_side(buying_base, selling_base)
+        } else {
+            SizeCharges::by_side(selling_base, buying_base)
+        }
+    }
+
+    /// The table takers selling token0 pay and the one takers selling token1 pay.
+    pub(crate) fn sides(&self) -> [SizeTable; 2] {
+        let [first, second] = self.words();
+        let table = |words: &[U256]| {
+            SizeTable::from_words(words)
+                .expect("the words are a table's own")
+                .0
+        };
+        let first = table(first);
+        let second = if self.asymmetric() {
+            table(second)
+        } else {
+            first.clone()
+        };
+        [first, second]
     }
 
     /// Whether the sides pay different tables, so the update carries both under
     /// `FLAG_ASYM_TABLE`.
     pub(crate) fn asymmetric(&self) -> bool {
-        self.sides[0] != self.sides[1]
+        self.first < self.len
     }
 
     /// The words of the first table, and of the second, none when both sides pay one. An
     /// update's `ext` carries the retail delta between them.
-    pub(crate) fn words(&self) -> [Vec<U256>; 2] {
-        let second = if self.asymmetric() {
-            self.sides[1].words()
-        } else {
-            Vec::new()
-        };
-        [self.sides[0].words(), second]
+    pub(crate) fn words(&self) -> [&[U256]; 2] {
+        let (first, second) = self.words[..usize::from(self.len)].split_at(usize::from(self.first));
+        [first, second]
     }
 
-    /// How many words the pair's tables take in an update.
+    /// How many words the tables take in an update.
     pub(crate) fn word_count(&self) -> usize {
-        self.words().iter().map(Vec::len).sum()
+        usize::from(self.len)
     }
 
     /// The most any part of a fill pays on top of `delta`, on either side.
     fn top_charge(&self, price_decimals: u32) -> U256 {
-        self.sides[0]
+        let [side0, side1] = self.sides();
+        side0
             .top_charge(price_decimals)
-            .max(self.sides[1].top_charge(price_decimals))
+            .max(side1.top_charge(price_decimals))
     }
 
     /// The charges as they are published: `10:0, 30:2, rest:5`, or each side's.
     pub(crate) fn describe(&self) -> String {
+        let [side0, side1] = self.sides();
         if self.asymmetric() {
             format!(
                 "takers selling token0 {}; selling token1 {}",
-                self.sides[0].describe(),
-                self.sides[1].describe()
+                side0.describe(),
+                side1.describe()
             )
         } else {
-            self.sides[0].describe()
+            side0.describe()
         }
     }
 }
@@ -219,6 +299,121 @@ impl SizeTable {
         Ok(table)
     }
 
+    /// A table from numbers, for a pricer that computes one: `rows` of (where the row ends, as
+    /// a share of the vault; what it charges, as a fraction of the fill), then what everything
+    /// past the last of them charges. `from_rows([(0.1, 0.0), (0.3, 0.0002)], 0.0005)` is
+    /// `10:0, 30:2, rest:5`.
+    ///
+    /// What a computed share can come to on some tick is taken, never against the vault:
+    ///
+    /// - a share is rounded down and a charge up, each to a millionth, from its first 15
+    ///   decimals: 0.3 is 30% though its `f64` is a little less;
+    /// - a row that covers nothing is left out: one that ends at or below zero, or where the
+    ///   row before it does. So a room of zero or less leaves only the charge past it;
+    /// - a share past the 104.8575% a row can hold ends there.
+    ///
+    /// Refuses what no share explains: a number that is not finite, a row that ends before the
+    /// one before it or charges less, once both are rounded, a charge below zero or not below
+    /// the whole fill, and more than 18 rows.
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = (f64, f64)>,
+        rest: f64,
+    ) -> Result<SizeTable, Refusal> {
+        SizeTable::built(rows, rest).map_err(uncomputable)
+    }
+
+    fn built(rows: impl IntoIterator<Item = (f64, f64)>, rest: f64) -> Result<SizeTable> {
+        let mut table = SizeTable { rows: Vec::new() };
+        let (mut last_end, mut last_charge) = (0, 0);
+        for (i, (end, charge)) in rows.into_iter().enumerate() {
+            let at = format!("row {} ({end}, {charge})", i + 1);
+            let end = end_millionths(end).wrap_err_with(|| at.clone())?;
+            let charge = charge_millionths(charge).wrap_err_with(|| at.clone())?;
+            ensure!(end >= last_end, "{at} ends before the row before it");
+            ensure!(
+                charge >= last_charge,
+                "{at} charges less than the row before it"
+            );
+            if end > last_end {
+                ensure!(
+                    table.rows.len() + 1 < MAX_ROWS,
+                    "more than the {MAX_ROWS} rows a pair may publish"
+                );
+                table.rows.push(Row { end, charge });
+            }
+            (last_end, last_charge) = (end, charge);
+        }
+        let charge = charge_millionths(rest).wrap_err("the charge past the last row")?;
+        ensure!(
+            charge >= last_charge,
+            "the charge past the last row, {rest}, is less than the last row's"
+        );
+        table.rows.push(Row { end: 0, charge });
+        ensure!(table.well_formed(), "{table:?} is not one PropAMM takes");
+        Ok(table)
+    }
+
+    /// This table up to `room`, a share of the vault, and no less than `over`, a fraction of
+    /// the fill, past it: how a pricer keeps the pair's own steps and makes a fill that would
+    /// go past some limit pay for it.
+    ///
+    /// ```
+    /// use quote_updater::prelude::*;
+    ///
+    /// let own = SizeTable::parse("10:0, 30:2, rest:5").unwrap();
+    /// // Room for 20% of the vault; 1% past it.
+    /// let capped = SizeTable::parse("10:0, 20:2, rest:100").unwrap();
+    /// assert_eq!(own.capped(0.2, 0.01).unwrap(), capped);
+    /// // No room left.
+    /// assert_eq!(own.capped(-0.3, 0.01).unwrap(), SizeTable::parse("rest:100").unwrap());
+    /// ```
+    ///
+    /// `room` and `over` are rounded as [`Self::from_rows`] rounds a row's, a room of zero or
+    /// less leaves none, and one past the 104.8575% a row can hold ends there. It makes no
+    /// fill impossible: every row charges less than the whole fill, so a taker who pays `over`
+    /// goes past `room`.
+    ///
+    /// Refuses a `room` that is not finite, which a share of an empty balance is, an `over`
+    /// below zero or not below the whole fill, and a result of more than 18 rows. It has at
+    /// most one row more than this table, which is what [`SizeCharges::check_rows`] needs to
+    /// know that it fits an update at any room.
+    pub fn capped(&self, room: f64, over: f64) -> Result<SizeTable, Refusal> {
+        end_millionths(room)
+            .wrap_err("the room")
+            .and_then(|room| self.cap(room, charge_millionths(over)?))
+            .map_err(uncomputable)
+    }
+
+    fn cap(&self, room: u32, over: u32) -> Result<SizeTable> {
+        let mut rows: Vec<Row> = Vec::new();
+        let mut from = 0;
+        for row in &self.rows {
+            let last = row.end == 0;
+            if from < room {
+                let end = if last { room } else { row.end.min(room) };
+                rows.push(Row { end, ..*row });
+            }
+            if last || row.end > room {
+                let charge = row.charge.max(over);
+                match rows.last_mut().filter(|before| before.charge == charge) {
+                    Some(before) => before.end = row.end,
+                    None => rows.push(Row {
+                        end: row.end,
+                        charge,
+                    }),
+                }
+            }
+            from = row.end;
+        }
+        ensure!(
+            rows.len() <= MAX_ROWS,
+            "more than the {MAX_ROWS} rows a pair may publish"
+        );
+        let table = SizeTable { rows };
+        ensure!(table.well_formed(), "{table:?} is not one PropAMM takes");
+        Ok(table)
+    }
+
     /// The table at the start of `words`, as `PropAMM` reads it from `ext`, and the words it
     /// takes; `None` for one this updater never publishes: no rows or more than `MAX_ROWS`,
     /// fewer words than its count calls for, a bit set outside its rows and count, or rows
@@ -293,6 +488,11 @@ impl SizeTable {
         }
     }
 
+    /// How many rows it has, `rest` included.
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
     /// The table as it is published: `10:0, 30:2, rest:5`.
     pub(crate) fn describe(&self) -> String {
         self.rows
@@ -333,6 +533,41 @@ pub(crate) fn check_spread(
         );
     }
     Ok(())
+}
+
+/// A non-negative fraction in millionths, rounded down or `up`, at the digits an `f64` of its
+/// size carries: 0.0002 is 200, not the 201 its last bit would round up to.
+fn millionths(fraction: f64, up: bool) -> Result<u64> {
+    let fine = fraction_scaled(fraction, F64_DIGITS as u32)?;
+    let step = U256::exp10(F64_DIGITS - 6);
+    let fine = if up { fine + step - 1 } else { fine };
+    u64::try_from(fine / step).map_err(|_| eyre::eyre!("{fraction} is out of range"))
+}
+
+fn uncomputable(err: eyre::Report) -> Refusal {
+    Refusal::core(
+        UnusableKind::DeltaOverflow,
+        format!("the pricer's size table: {err:#}"),
+    )
+}
+
+/// Where a row ends in millionths of the vault, rounded down: zero for a share below it, and
+/// the most a row holds for one past that. An infinite one is a share of an empty balance:
+/// taken as the most, it would drop the limit it was computed from.
+fn end_millionths(share: f64) -> Result<u32> {
+    ensure!(share.is_finite(), "the share {share} is not finite");
+    let end = millionths(share.clamp(0.0, MAX_END as f64 / WHOLE as f64), false)?;
+    Ok(end as u32)
+}
+
+/// A row's charge in millionths, rounded up, below the whole fill.
+fn charge_millionths(charge: f64) -> Result<u32> {
+    let scaled = millionths(charge, true)?;
+    ensure!(
+        scaled < WHOLE,
+        "a charge of {charge} leaves a fill in the row nothing"
+    );
+    Ok(scaled as u32)
 }
 
 /// A non-negative decimal as an integer at `decimals`: digits with at most one `.`, refusing
@@ -494,7 +729,7 @@ mod tests {
 
         let unit = U256::exp10(18);
         let top = U256::from(500_000_000_000_000u64);
-        let three = SizeCharges::both(three);
+        let three = SizeCharges::both(&three);
         check_spread(unit - top - 1, Some(&three), 18).unwrap();
         let err = format!(
             "{:#}",
@@ -574,7 +809,7 @@ mod tests {
     }
 
     fn by_side(side0: &str, side1: &str) -> SizeCharges {
-        SizeCharges::by_side(table(side0), table(side1)).unwrap()
+        SizeCharges::by_side(&table(side0), &table(side1)).unwrap()
     }
 
     /// Two different tables are published both, side 0's first; two equal tables are one table,
@@ -611,7 +846,7 @@ mod tests {
         assert_eq!(by_side(&rows(12), &rows(6)).word_count(), 3);
         let err = format!(
             "{:#}",
-            SizeCharges::by_side(table(&rows(7)), table(&rows(12))).unwrap_err()
+            SizeCharges::by_side(&table(&rows(7)), &table(&rows(12))).unwrap_err()
         );
         assert!(err.contains("take 4 words together"), "{err}");
         // Equal, they are one table: eighteen rows, three words.
@@ -636,5 +871,302 @@ mod tests {
             "takers selling token0 10:1, rest:5; selling token1 rest:9"
         );
         assert_eq!(by_side("rest:9", "rest:9").describe(), "rest:9");
+    }
+
+    fn rows(rows: &[(f64, f64)], rest: f64) -> SizeTable {
+        SizeTable::from_rows(rows.iter().copied(), rest).unwrap()
+    }
+
+    /// A table from numbers is the one the config would state for them: an `f64`'s last bit
+    /// neither loses a row a millionth nor charges one more.
+    #[test]
+    fn a_table_from_numbers_is_the_one_the_config_states() {
+        assert_eq!(
+            rows(&[(0.1, 0.0), (0.3, 0.0002)], 0.0005),
+            table("10:0, 30:2, rest:5")
+        );
+        assert_eq!(
+            rows(&[(0.1 + 0.2, 0.0001 + 0.0002)], 0.07),
+            table("30:3, rest:700")
+        );
+        for n in 1..10_000u64 {
+            let (end, charge) = (n as f64 / 1e4, n as f64 / 1e6);
+            assert_eq!(
+                rows(&[(end, charge)], charge).rows,
+                [
+                    Row {
+                        end: n as u32 * 100,
+                        charge: n as u32
+                    },
+                    Row {
+                        end: 0,
+                        charge: n as u32
+                    }
+                ]
+            );
+        }
+        // Past a millionth, the share down and the charge up.
+        assert_eq!(
+            rows(&[(0.123_456_9, 0.000_123_1)], 0.000_200_01).rows,
+            [
+                Row {
+                    end: 123_456,
+                    charge: 124
+                },
+                Row {
+                    end: 0,
+                    charge: 201
+                }
+            ]
+        );
+    }
+
+    /// What a computed share comes to on some tick is a table, not a refusal: no room, less
+    /// than none, less than a row can say, or more than the vault.
+    #[test]
+    fn a_share_out_of_a_rows_range_is_still_a_table() {
+        for none in [0.0, -0.0, -0.25, 9e-7] {
+            assert_eq!(rows(&[(none, 0.0)], 0.005), table("rest:50"), "{none}");
+            // The rows a cap cut to nothing go with it.
+            assert_eq!(
+                rows(&[(none, 0.0), (none, 0.0002)], 0.005),
+                table("rest:50"),
+                "{none}"
+            );
+        }
+        for all in [1.048_575, 1.05, 40.0] {
+            assert_eq!(
+                rows(&[(0.1, 0.0), (all, 0.0002), (all, 0.0003)], 0.005),
+                table("10:0, 104.8575:2, rest:50"),
+                "{all}"
+            );
+        }
+        assert_eq!(rows(&[], 0.0), table("rest:0"));
+    }
+
+    #[test]
+    fn a_table_no_share_explains_is_refused_as_the_spread() {
+        type Mistake<'a> = (&'a [(f64, f64)], f64, &'a str);
+        let mistakes: [Mistake; 12] = [
+            (
+                &[(f64::NAN, 0.0)],
+                0.0,
+                "row 1 (NaN, 0): the share NaN is not finite",
+            ),
+            (&[(f64::INFINITY, 0.0)], 0.0, "the share inf is not finite"),
+            (&[(f64::NEG_INFINITY, 0.0)], 0.0, "is not finite"),
+            (&[(0.3, 0.0), (0.1, 0.0)], 0.0, "row 2 (0.1, 0) ends before"),
+            (
+                &[(0.1, 0.0002), (0.3, 0.0)],
+                0.1,
+                "row 2 (0.3, 0) charges less",
+            ),
+            // Even in a row that covers nothing.
+            (&[(0.1, 0.1), (0.1, 0.2)], 0.15, "past the last row"),
+            (
+                &[(0.1, 0.0002)],
+                0.0001,
+                "past the last row, 0.0001, is less",
+            ),
+            (&[(0.1, f64::NAN)], 0.0, "not a non-negative"),
+            (&[(0.1, -0.0001)], 0.0, "not a non-negative"),
+            (&[(0.1, 0.0)], f64::INFINITY, "not a non-negative"),
+            (
+                &[(0.1, 0.0)],
+                0.999_999_1,
+                "leaves a fill in the row nothing",
+            ),
+            (&[(0.1, 1.0)], 1.0, "leaves a fill in the row nothing"),
+        ];
+        for (rows, rest, why) in mistakes {
+            let refusal = SizeTable::from_rows(rows.iter().copied(), rest).unwrap_err();
+            assert_eq!(refusal.reason(), "delta_overflow");
+            assert!(refusal.message().contains(why), "{refusal}");
+        }
+        let many = |n: u32| (1..=n).map(|i| (f64::from(i) / 100.0, 0.0));
+        let most = SizeTable::from_rows(many(17), 0.0).unwrap();
+        assert_eq!(most.rows.len(), MAX_ROWS);
+        let refusal = SizeTable::from_rows(many(18), 0.0).unwrap_err();
+        assert!(refusal.message().contains("more than the 18"), "{refusal}");
+    }
+
+    /// Whatever numbers a pricer gives, the table charges a fill no less than they do at any
+    /// share of the vault, and no more than a millionth over, but where a row's end or its
+    /// range was rounded away from under it.
+    #[test]
+    fn a_table_from_numbers_never_charges_less_than_they_do() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let at = |rows: &[(f64, f64)], rest: f64, share: f64| {
+            rows.iter()
+                .find(|&&(end, _)| share < end)
+                .map_or(rest, |&(_, charge)| charge)
+        };
+        for _ in 0..2_000 {
+            let mut asked: Vec<(f64, f64)> = Vec::new();
+            let (mut end, mut charge) = (unit() * 0.4 - 0.2, 0.0);
+            for _ in 0..(unit() * 6.0) as usize {
+                asked.push((end, charge));
+                end += unit() * 0.4;
+                charge += unit() * 0.001;
+            }
+            let table = rows(&asked, charge);
+            for _ in 0..50 {
+                let share = unit() * 1.2;
+                let want = at(&asked, charge, share);
+                let got = f64::from(charged(&table, (share * 1e6) as u32)) / 1e6;
+                assert!(got >= want - 1e-15, "{asked:?} at {share}: {got} < {want}");
+                let near_an_end = asked
+                    .iter()
+                    .any(|&(end, _)| (share < end) && (share > end - 1.1e-6 || share > 1.048_574));
+                assert!(
+                    got <= want + 1.1e-6 || near_an_end,
+                    "{asked:?} at {share}: {got} > {want}"
+                );
+            }
+        }
+    }
+
+    /// What `table` charges the unit of a fill that starts at `at`, in millionths of the vault.
+    fn charged(table: &SizeTable, at: u32) -> u32 {
+        let row = table.rows.iter().find(|row| row.end == 0 || at < row.end);
+        row.unwrap().charge
+    }
+
+    /// A capped table charges what the table did up to the room, and past it that or `over`,
+    /// whichever is more, at every share where either could change.
+    #[test]
+    fn a_capped_table_charges_as_before_up_to_the_room_and_no_less_than_over_past_it() {
+        for text in [
+            "rest:0",
+            "rest:5",
+            "10:0, 30:2, rest:5",
+            "1:1, 2:2, 3:2, 4:4, 90:5, rest:60",
+        ] {
+            let own = table(text);
+            for room in [
+                0u32, 1, 9_999, 10_000, 20_000, 25_000, 300_000, 900_000, 1_048_575,
+            ] {
+                for over in [0u32, 200, 300, 500, 6_000, 999_999] {
+                    let capped = own
+                        .capped(f64::from(room) / 1e6, f64::from(over) / 1e6)
+                        .unwrap();
+                    assert!(capped.rows() <= own.rows() + 1, "{text}: {capped:?}");
+                    let edges = own
+                        .rows
+                        .iter()
+                        .map(|row| row.end)
+                        .chain([0, room, 1_200_000]);
+                    for at in edges.flat_map(|edge| [edge.saturating_sub(1), edge, edge + 1]) {
+                        let before = charged(&own, at);
+                        let want = if at < room { before } else { before.max(over) };
+                        assert_eq!(
+                            charged(&capped, at),
+                            want,
+                            "{text} capped at {room}, {over} past it, at {at}: {capped:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cap spends no row it does not need: the rows past it that all charge `over` are one.
+    #[test]
+    fn a_capped_table_is_the_shortest_and_out_of_range_rooms_are_taken() {
+        let own = table("10:0, 30:2, rest:5");
+        let capped = |room, over| own.capped(room, over).unwrap();
+        assert_eq!(capped(0.05, 0.01), table("5:0, rest:100"));
+        assert_eq!(capped(0.05, 0.0003), table("5:0, 30:3, rest:5"));
+        assert_eq!(capped(0.05, 0.0001), table("5:0, 10:1, 30:2, rest:5"));
+        assert_eq!(capped(0.2, 0.0), own);
+        for none in [0.0, -0.0, -4.0, 9e-7] {
+            assert_eq!(capped(none, 0.01), table("rest:100"), "{none}");
+        }
+        for all in [1.048_576, 7.0] {
+            assert_eq!(
+                capped(all, 0.01),
+                table("10:0, 30:2, 104.8575:5, rest:100"),
+                "{all}"
+            );
+        }
+        for (room, over, why) in [
+            (f64::NAN, 0.01, "the room: the share NaN is not finite"),
+            (1.0 / 0.0, 0.01, "the room: the share inf is not finite"),
+            (-1.0 / 0.0, 0.01, "the room: the share -inf is not finite"),
+            (0.1, f64::NAN, "not a non-negative"),
+            (0.1, -0.01, "not a non-negative"),
+            (0.1, 1.0, "leaves a fill in the row nothing"),
+        ] {
+            let refusal = own.capped(room, over).unwrap_err();
+            assert_eq!(refusal.reason(), "delta_overflow");
+            assert!(refusal.message().contains(why), "{refusal}");
+        }
+        let full = (1..=17).map(|i| (f64::from(i) / 100.0, f64::from(i) / 1e4));
+        let full = SizeTable::from_rows(full, 0.0018).unwrap();
+        assert_eq!(full.rows.len(), MAX_ROWS);
+        assert_eq!(full.capped(0.165, 0.01).unwrap().rows.len(), MAX_ROWS);
+        // A cut inside the last row is a row more.
+        let refusal = full.capped(0.175, 0.01).unwrap_err();
+        assert!(refusal.message().contains("more than the 18"), "{refusal}");
+    }
+
+    /// What fits by its row count fits whatever the tables say, and with one row more does not:
+    /// each side's rows take whole words.
+    #[test]
+    fn two_tables_fit_by_their_rows_alone() {
+        for none in [[0, 18], [18, 0], [0, 1], [0, 0]] {
+            let err = SizeCharges::check_rows(none).unwrap_err();
+            assert!(err.to_string().contains("at least one row"), "{err}");
+        }
+        let of = |rows: usize, charge: f64| {
+            SizeTable::from_rows((1..rows).map(|i| (i as f64 / 100.0, 0.0)), charge).unwrap()
+        };
+        for (rows0, most) in [(1, 12), (6, 12), (7, 6), (12, 6)] {
+            for rows1 in [1, most, most + 1, MAX_ROWS] {
+                let (side0, side1) = (of(rows0, 0.001), of(rows1, 0.002));
+                assert_eq!((side0.rows(), side1.rows()), (rows0, rows1));
+                for (a, b) in [(&side0, &side1), (&side1, &side0)] {
+                    let fits = SizeCharges::check_rows([a.rows(), b.rows()]).is_ok();
+                    assert_eq!(fits, rows1 <= most, "{rows0} and {rows1}");
+                    assert_eq!(SizeCharges::by_side(a, b).is_ok(), fits);
+                }
+            }
+        }
+    }
+
+    /// Two equal sets of charges are one value however they were made, in a set too: what
+    /// was signed is found again by what is read back.
+    #[test]
+    fn size_charges_are_the_same_value_however_they_were_made() {
+        let read_back = by_side("10:0, 30:2, rest:5", "rest:3")
+            .words()
+            .map(|words| SizeTable::from_words(words).unwrap().0);
+        let made = [
+            by_side("10:0, 30:2, rest:5", "rest:3"),
+            SizeCharges::by_base(
+                &rows(&[(0.1, 0.0), (0.3, 0.0002)], 0.0005),
+                &table("rest:3"),
+                false,
+            )
+            .unwrap(),
+            SizeCharges::by_base(&table("rest:3"), &table("10:0, 30:2, rest:5"), true).unwrap(),
+            SizeCharges::by_side(&read_back[0], &read_back[1]).unwrap(),
+        ];
+        let set: std::collections::HashSet<SizeCharges> = made.into();
+        assert_eq!(set.len(), 1);
+        assert_eq!(
+            made[0].sides(),
+            [table("10:0, 30:2, rest:5"), table("rest:3")]
+        );
+        assert_eq!(
+            SizeCharges::both(&table("rest:3")).sides(),
+            [table("rest:3"), table("rest:3")]
+        );
     }
 }

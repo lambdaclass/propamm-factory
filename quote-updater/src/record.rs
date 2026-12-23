@@ -29,7 +29,7 @@ use ethrex_common::{Address, U256};
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::{NoTls, config::SslMode};
 
-use crate::supervisor::Shutdown;
+use crate::{pricing::SizeCharges, supervisor::Shutdown};
 
 /// A mid row at least this often while the price sits still, so a gap in the table means
 /// the recorder was down rather than the market was quiet. A row is otherwise written only
@@ -110,6 +110,9 @@ pub struct QuoteRow {
     pub feed_mid: f64,
     pub published_mid: f64,
     pub delta: f64,
+    /// The size charges the update carried, the pricer's or else the pair's: a column for
+    /// each side, in the form the file writes them (`10:0, 30:2, rest:5`).
+    pub size_charges: Option<SizeCharges>,
     /// The pricer's declared diagnostics as of this update, by name: the row's `terms`
     /// jsonb (the volatile kind's σ and its terms, a custom kind's own numbers). `None` for a
     /// kind that declares none.
@@ -378,6 +381,12 @@ impl Recorder {
     /// The configuration the pusher is running from now on. Rare, so unbounded.
     pub fn config(&self, snapshot: ConfigSnapshot) {
         lock(&self.0).configs.push(snapshot);
+    }
+
+    /// The quotes recorded since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_quotes(&self) -> Vec<QuoteRow> {
+        self.take().quotes.into_iter().map(|q| q.row).collect()
     }
 
     /// Everything left since the last call, keeping only `latest`, which outlives flushes.
@@ -1097,6 +1106,14 @@ async fn insert_tokens(
     Ok(())
 }
 
+/// A row's `size_charges0` and `size_charges1`: what takers selling token0 and token1 paid on
+/// top of `delta` for size, the same text twice when both sides paid one table.
+fn size_charges_text(row: &QuoteRow) -> [Option<String>; 2] {
+    row.size_charges.map_or([None, None], |charges| {
+        charges.sides().map(|side| Some(side.describe()))
+    })
+}
+
 /// One statement for the batch. Builder mode re-signs a block's update every time the feed
 /// moves inside the block's window, so the same block can arrive across several flushes;
 /// the newest wins, as it does inside one flush, and the row is the last quote sent for
@@ -1117,23 +1134,27 @@ async fn insert_quotes(
     let deltas: Vec<f64> = rows.iter().map(|r| r.delta).collect();
     // The pricer's diagnostics, as one jsonb per row (`with-serde_json-1`).
     let terms: Vec<Option<serde_json::Value>> = rows.iter().map(|r| r.terms.clone()).collect();
+    let charges: Vec<[Option<String>; 2]> = rows.iter().map(|r| size_charges_text(r)).collect();
+    let charges0: Vec<Option<&str>> = charges.iter().map(|c| c[0].as_deref()).collect();
+    let charges1: Vec<Option<&str>> = charges.iter().map(|c| c[1].as_deref()).collect();
     let balance0: Vec<Option<f64>> = quotes.iter().map(|q| q.balance0).collect();
     let balance1: Vec<Option<f64>> = quotes.iter().map(|q| q.balance1).collect();
     let ref_mids: Vec<Option<f64>> = quotes.iter().map(|q| q.ref_mid).collect();
     client
         .execute(
-            "insert into feed.quotes (prop_amm, lane, label, block_number, ts, feed_mid, published_mid, delta, balance0, balance1, ref_mid, terms)
-               select p, l::numeric, n, b, t, f, m, d, b0, b1, r, j
-               from unnest($1::text[], $2::text[], $3::text[], $4::int8[], $5::int8[], $6::float8[], $7::float8[], $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[])
-                 as r(p, l, n, b, t, f, m, d, b0, b1, r, j)
+            "insert into feed.quotes (prop_amm, lane, label, block_number, ts, feed_mid, published_mid, delta, balance0, balance1, ref_mid, terms, size_charges0, size_charges1)
+               select p, l::numeric, n, b, t, f, m, d, b0, b1, r, j, c0, c1
+               from unnest($1::text[], $2::text[], $3::text[], $4::int8[], $5::int8[], $6::float8[], $7::float8[], $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::jsonb[], $13::text[], $14::text[])
+                 as r(p, l, n, b, t, f, m, d, b0, b1, r, j, c0, c1)
                on conflict (prop_amm, lane, block_number) do update
                  set label = excluded.label, ts = excluded.ts, feed_mid = excluded.feed_mid,
                      published_mid = excluded.published_mid, delta = excluded.delta,
                      balance0 = excluded.balance0, balance1 = excluded.balance1,
-                     ref_mid = excluded.ref_mid, terms = excluded.terms",
+                     ref_mid = excluded.ref_mid, terms = excluded.terms,
+                     size_charges0 = excluded.size_charges0, size_charges1 = excluded.size_charges1",
             &[
                 &pools, &lanes, &labels, &blocks, &ts, &feed_mids, &published, &deltas, &balance0,
-                &balance1, &ref_mids, &terms,
+                &balance1, &ref_mids, &terms, &charges0, &charges1,
             ],
         )
         .await?;
@@ -1290,6 +1311,7 @@ mod tests {
             feed_mid: mid,
             published_mid: mid,
             delta: 0.0005,
+            size_charges: None,
             terms: None,
         };
         let stamp = |row: QuoteRow| Latest::default().stamp(row);
@@ -1346,6 +1368,7 @@ mod tests {
             feed_mid: 1.0,
             published_mid: 1.0,
             delta: 0.0005,
+            size_charges: None,
             terms: None,
         };
         let r = Recorder::new();
@@ -1389,6 +1412,39 @@ mod tests {
         assert_eq!(usdt.ref_mid, Some(1.0002));
     }
 
+    /// The size charges a row was published with, a column a side in the form the config
+    /// writes, so what reads one table's text reads either's.
+    #[test]
+    fn a_rows_size_charges_are_text_a_side_as_the_config_writes_them() {
+        let table = |text: &str| crate::pricing::SizeTable::parse(text).unwrap();
+        let row = |size_charges| QuoteRow {
+            prop_amm: Address::zero(),
+            lane: U256::from(1),
+            label: "A/B".into(),
+            block: 10,
+            ts: 1,
+            feed_mid: 1.0,
+            published_mid: 1.0,
+            delta: 0.0005,
+            size_charges,
+            terms: None,
+        };
+        let text = |charges| size_charges_text(&row(charges));
+        assert_eq!(text(None), [None, None]);
+        assert_eq!(
+            text(Some(SizeCharges::parse("10:0,30:2,rest:5").unwrap())),
+            [
+                Some("10:0, 30:2, rest:5".into()),
+                Some("10:0, 30:2, rest:5".into())
+            ]
+        );
+        let sides = SizeCharges::by_side(&table("4.25:0, rest:100"), &table("rest:2")).unwrap();
+        assert_eq!(
+            text(Some(sides)),
+            [Some("4.25:0, rest:100".into()), Some("rest:2".into())]
+        );
+    }
+
     /// A lane's declared diagnostics ride with its row as one JSON map, by name, bound as
     /// `jsonb`; a lane that declared none sends `null`. The map is what the row queued
     /// keeps, the newest per block winning as for every other column.
@@ -1416,6 +1472,7 @@ mod tests {
             feed_mid: 1.0,
             published_mid: 1.0,
             delta: 0.0005,
+            size_charges: None,
             terms,
         };
         let stamp = |row: QuoteRow| Latest::default().stamp(row);

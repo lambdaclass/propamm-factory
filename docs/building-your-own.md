@@ -80,6 +80,31 @@ What to know:
   bound. The `volatile` kind caps its tilt this way, and so do `examples/custom_pricer.rs`,
   `examples/tilted.rs` and `example/`'s `inventory_skew`. A model that widens one side
   instead of moving both (the `volatile` kind's inventory charge) cannot cross it at all.
+- **Size charges can be computed.** `PricerOutput::new(delta, mid)` publishes the pair's own
+  `size_charges`; `.with_size_charges(table)` publishes `table` in their place, for this tick.
+  `tick.pair().size_tables()?` is the pair's two tables, takers selling the base first, and
+  `tick.pair().size_charges(&selling_base, &buying_base)?` puts two back together in the order
+  the contract reads them, whichever way up the lane is. A `SizeTable` comes from
+  `SizeTable::from_rows([(share, charge), ..], rest)`, in fractions, or from another with
+  `table.capped(room, over)?`, its own charges up to `room` and at least `over` past it.
+  Rounding goes against the taker.
+  - The core refuses a computed table on a pair whose file states none: call `size_tables` in
+    `validate` too, so the file is refused instead.
+  - A kind that cannot compute its table (a stale vault reading) refuses the tick: the file's
+    table knows nothing of the bound it was computing. A room divided by an empty balance is
+    infinite, which `capped` refuses.
+  - Each side takes whole words of six rows, three words in all, and a cap can add a row to its
+    side. A table of seven rows for both sides fits an update, and capped on one side it does
+    not. `SizeCharges::check_rows([selling.rows() + 1, buying.rows()])?` in `validate` refuses
+    such a file, which `--check` alone sees only at the room it priced.
+  - Because a custom kind can publish a table per side even on a symmetric `size_charges`,
+    preflight probes the target for `FLAG_ASYM_TABLE`. A `Factory` that never calls
+    `with_size_charges` may override `computes_size_charges` to `false` so a symmetric pair can
+    still run on a single-table PropAMM (the core then refuses any computed table from it); a
+    `pricer_fn` inherits `true` and becomes a `Factory` if it needs that.
+
+  `examples/capped.rs` is a whole one, and "A table computed every tick" in
+  [the manual](manual.md) is what it does and does not promise.
 - **Builds do not block.** A `pricer_fn` closure runs synchronously inside the lane's build,
   so a fetch there stalls startup or the reload, and the 30s build limit cannot interrupt
   it. A pricer that must fetch before it can price, or whose stanza needs checking against

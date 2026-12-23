@@ -59,7 +59,7 @@ pub(crate) async fn push_update(
             return Err(err.into());
         }
     };
-    let (delta, mid) = (priced.delta, priced.mid);
+    let quote = priced.quote;
     let signer = &live.pair.signer;
     let params = live.update_params(opts.target, opts.chain_id);
 
@@ -95,7 +95,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
-            update::update_gas_limit(params.size_table.as_deref(), params.retail_delta.is_some()),
+            update::update_gas_limit(quote.size_charges.as_ref(), params.retail_delta.is_some()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -160,6 +160,7 @@ pub(crate) async fn push_update(
         calldata.into(),
         update::update_overrides(
             &params,
+            quote.size_charges.as_ref(),
             nonce,
             next_block_max_fee(parent_base_fee, priority_fee),
             priority_fee,
@@ -214,8 +215,9 @@ pub(crate) async fn push_update(
             block: parent.header.number + 1,
             ts: update::wall_clock_secs() as i64,
             feed_mid: to_f64(priced.feed_mid),
-            published_mid: to_f64(mid),
-            delta: to_f64(delta),
+            published_mid: to_f64(quote.mid),
+            delta: to_f64(quote.delta),
+            size_charges: quote.size_charges,
             terms: record::terms_from(&live.values.diagnostics_now()),
         });
     }
@@ -302,7 +304,6 @@ async fn confirm_and_verify(
     let want = Some(update::StoredQuote {
         block: stamp.block,
         values,
-        table: params.size_table.as_deref().cloned(),
     });
     if got != want {
         return Err(PostSendFailure {
@@ -316,19 +317,20 @@ async fn confirm_and_verify(
     // transaction whose read-back does not match is not a success: see `verify_landed`'s
     // doc comment for why an unverifiable (or wrong) state must never render as a healthy
     // one. Moving this earlier would let a mismatch double-count as both `Landed` and
-    // `Mismatch`, and no test would catch it — the two `.inc()` calls are far enough apart
-    // in the function that nothing else enforces the ordering.
+    // `Mismatch`.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
-    let (delta, mid, retail_delta) = values;
+    let (quote, retail_delta) = values;
     let retail = retail_delta.map_or(String::new(), |retail| format!(", retail delta {retail}"));
-    let table = params.size_table.as_ref().map_or(String::new(), |table| {
+    let table = quote.size_charges.map_or(String::new(), |table| {
         format!(" size charges {}", table.describe())
     });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid}{retail} for block {}{table}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {}, mid {}{retail} for block {}{table}{id}",
         params.target,
         params.lane,
+        quote.delta,
+        quote.mid,
         stamp.block
     );
     Ok(())
@@ -464,79 +466,137 @@ mod tests {
         );
     }
 
-    /// Node mode sends a pair with a size table at the gas limit its table needs, not the
-    /// default: the limit read back from the transaction it hands the node.
+    /// Node mode works from the table the update carries, the pair's or the pricer's own, with
+    /// a retail delta or without: its gas limit, read back from the transaction handed to the
+    /// node, the runway, what `latestQuote` is compared with, and the row recorded.
     #[tokio::test]
-    async fn node_mode_sends_at_the_size_tables_gas_limit() {
-        use crate::{rpc_mock::MockRpc, size_table::SizeCharges};
+    async fn node_mode_sends_reads_back_and_records_the_table_of_the_update() {
+        use crate::{
+            pricing::{
+                BuildCtx, Diagnostics, Pricer, PricerOutput, Refusal, SizeCharges, SizeTable,
+                TickCtx,
+            },
+            retail::RetailDelta,
+            rpc_mock::MockRpc,
+        };
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 
-        let rpc = MockRpc::spawn(100).await;
-        let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
-        let table = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
-        let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
-        let resolved = ResolvedPair {
-            pair: Pair {
-                tokens: (
-                    Address::from_slice(&[0xa0; 20]),
-                    Address::from_slice(&[0xda; 20]),
-                ),
-                lane: U256::from(9),
-                signer: Signer::from(LocalSigner::new(secret)),
-                label: "NODE/TABLE".to_owned(),
-                band: config::MidBand {
-                    min: None,
-                    max: None,
-                },
-            },
-            pricing: PricingSpec::fixed_for_tests("1", "0.0001"),
-            feeds: None,
-            invert: false,
-            retail_delta: None,
-            size_table: Some(table.clone()),
-            breaker: None,
-            guards: Vec::new(),
-        };
-        let metrics = metrics::Metrics::new().unwrap();
-        let live = build_live(
-            resolved,
-            &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
-            18,
-            &metrics,
-            (&client, Address::zero()),
-            &volatile::Histories::default(),
-            &crate::vault::InventoryReaders::default(),
-            None,
-            &crate::kinds::Kinds::shipped(),
-        )
-        .await
-        .unwrap()
-        .live;
-        let opts = SendOpts {
-            target: Address::from_slice(&[0x77; 20]),
-            chain_id: 1,
-            no_pin: false,
-            mine: false,
-            once: true,
-            requote_ms: 50,
-            disable_cross_region: false,
-            price_decimals: 18,
-            recorder: None,
-            quote_id: true,
-        };
-        // Sent, then stopped waiting for a receipt the mock does not serve.
-        let err = push_update(&client, &live, &opts, false)
-            .await
-            .expect_err("no receipt");
-        let sent = rpc.raw_transactions();
-        assert_eq!(sent.len(), 1, "{err:#}");
-        let stamped = update::stamped(&sent[0]);
-        assert_eq!(
-            stamped.gas_limit,
-            update::update_gas_limit(Some(&table), false)
+        struct Computed(SizeCharges);
+        impl Pricer for Computed {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::exp10(14), U256::exp10(18)).with_size_charges(self.0))
+            }
+        }
+
+        let own = SizeCharges::parse("10:0, 30:2, rest:5").unwrap();
+        let table = |text: &str| SizeTable::parse(text).unwrap();
+        let computed = SizeCharges::by_side(&table("4:0, rest:100"), &table("rest:2")).unwrap();
+        let mut kinds = crate::kinds::Kinds::shipped();
+        kinds.insert(
+            "computed",
+            crate::kinds::fn_factory(move |_: toml::Table, _: &mut BuildCtx| {
+                Ok(Computed(computed))
+            }),
         );
-        assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
-        assert_eq!(stamped.table, Some(table));
+        let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
+        let fixed = || PricingSpec::fixed_for_tests("1", "0.0001");
+        let custom = || PricingSpec::for_tests("computed", &[]);
+        let half_bp = Some(U256::from(5u64) * U256::exp10(13));
+        for (pricing, table, retail, words) in [
+            (fixed(), own, None, 1),
+            (custom(), computed, None, 2),
+            (fixed(), own, half_bp, 2),
+            (custom(), computed, half_bp, 3),
+        ] {
+            let rpc = MockRpc::spawn(100).await;
+            rpc.serve_receipts();
+            let hold = |table: &SizeCharges| {
+                let (delta, mid) = (U256::exp10(14), U256::exp10(18));
+                let held = update::encode_quote(101, delta, mid, Some(table), retail).unwrap();
+                rpc.set_latest_quote(held.header, held.ext);
+            };
+            let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
+            let recorder = record::Recorder::new();
+            let resolved = ResolvedPair {
+                pair: Pair {
+                    tokens: (
+                        Address::from_slice(&[0xa0; 20]),
+                        Address::from_slice(&[0xda; 20]),
+                    ),
+                    lane: U256::from(9),
+                    signer: Signer::from(LocalSigner::new(secret)),
+                    label: "NODE/TABLE".to_owned(),
+                    band: config::MidBand {
+                        min: None,
+                        max: None,
+                    },
+                },
+                pricing,
+                feeds: None,
+                invert: false,
+                retail_delta: retail.map(|_| RetailDelta::parse("0.00005").unwrap()),
+                size_table: Some(own),
+                breaker: None,
+                guards: Vec::new(),
+            };
+            let metrics = metrics::Metrics::new().unwrap();
+            let live = build_live(
+                resolved,
+                &venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned()),
+                18,
+                &metrics,
+                (&client, Address::zero()),
+                &volatile::Histories::default(),
+                &crate::vault::InventoryReaders::default(),
+                None,
+                &kinds,
+            )
+            .await
+            .unwrap()
+            .live;
+            let opts = SendOpts {
+                target: Address::from_slice(&[0x77; 20]),
+                chain_id: 1,
+                no_pin: false,
+                mine: false,
+                once: true,
+                requote_ms: 50,
+                disable_cross_region: false,
+                price_decimals: 18,
+                recorder: Some(recorder.clone()),
+                quote_id: true,
+            };
+            // The same price under another table is not the update sent.
+            hold(&SizeCharges::parse("rest:7").unwrap());
+            let err = push_update(&client, &live, &opts, true).await.unwrap_err();
+            assert!(format!("{err:#}").contains("read-back mismatch"), "{err:#}");
+            assert_eq!(recorder.take_quotes().len(), 0);
+            let pushes = |outcome| live.metrics.node_pushes(outcome).get();
+            assert_eq!(
+                (pushes(NodePush::Mismatch), pushes(NodePush::Landed)),
+                (1, 0)
+            );
+            hold(&table);
+            push_update(&client, &live, &opts, true).await.unwrap();
+            assert_eq!(
+                (pushes(NodePush::Mismatch), pushes(NodePush::Landed)),
+                (1, 1)
+            );
+            let sent = rpc.raw_transactions();
+            assert_eq!(sent.len(), 2);
+            let stamped = update::stamped(&sent[1]);
+            assert_eq!((stamped.table, stamped.retail_delta), (Some(table), retail));
+            let gas_limit = update::UPDATE_GAS_LIMIT + 25_000 * words;
+            assert_eq!(stamped.gas_limit, gas_limit, "{table:?}");
+            // The mock's key holds 100 ETH and its base fee is 1 gwei.
+            assert_eq!(
+                live.metrics.signer_runway_updates.get(),
+                (U256::exp10(11) / gas_limit).as_u64() as f64
+            );
+            let recorded = recorder.take_quotes();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].size_charges, Some(table));
+        }
     }
 
     #[tokio::test]

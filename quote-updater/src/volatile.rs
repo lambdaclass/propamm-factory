@@ -74,7 +74,7 @@ pub const MAX_INVENTORY_AGE: Duration = Duration::from_secs(60);
 /// the published fixed-point value. `f64` carries ~16 significant digits, so rounding at 15
 /// turns `1 − 0.001` back into exactly `0.999` rather than its binary neighbour, and a
 /// spread of a few bps keeps a dozen significant digits: far below the noise in σ.
-const F64_DIGITS: usize = 15;
+pub(crate) const F64_DIGITS: usize = 15;
 
 /// A finite `f64` knob. `f64` is not `Eq` because of NaN; every value here is checked
 /// finite at parse time, so equality is total and `PairSpec` keeps the derived `Eq` a
@@ -478,7 +478,8 @@ pub fn fraction_scaled(value: f64, decimals: u32) -> Result<U256> {
         value.is_finite() && value >= 0.0,
         "{value} is not a non-negative finite fraction"
     );
-    parse_decimal_scaled(&format!("{value:.F64_DIGITS$}"), decimals)
+    // `+ 0.0` makes a zero below zero, which prints with its sign, the plain one.
+    parse_decimal_scaled(&format!("{:.F64_DIGITS$}", value + 0.0), decimals)
 }
 
 /// The mid to publish: the market mid less the tilt, in lane orientation.

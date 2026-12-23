@@ -15,7 +15,9 @@ use crate::{
     feed,
     kinds::Kinds,
     metrics, preflight,
-    pricing::{BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, TickCtx},
+    pricing::{
+        BuildCtx, Chain, Diagnostics, History, Market, PairShape, Pricer, PricerOutput, TickCtx,
+    },
     record,
     tasks::Tasks,
     update::{Bound, UpdateParams, ValueSource},
@@ -228,14 +230,13 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// What every update this pair sends to `target` is signed with: its lane, its size table
-    /// and its retail delta, which both send paths take from here.
+    /// What every update this pair sends to `target` is signed with, whatever its quote: its
+    /// lane and its retail delta, which both send paths take from here.
     pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
         UpdateParams {
             target,
             lane: self.pair.lane,
             chain_id,
-            size_table: self.values.size_table(),
             retail_delta: self.values.retail_delta(),
         }
     }
@@ -258,7 +259,7 @@ pub(crate) fn shape_of(resolved: &ResolvedPair, price_decimals: u32, target: Add
             .feeds
             .as_ref()
             .and_then(|feeds| feeds.checks.max_divergence),
-        size_table: resolved.size_table.clone(),
+        size_table: resolved.size_table,
     }
 }
 
@@ -304,7 +305,8 @@ pub(crate) async fn build_custom(
     Ok(
         ValueSource::new(pricer, name, market, Arc::new(shape), bound)
             .with_latch(latch)
-            .with_landings(ctx.landings_sender()),
+            .with_landings(ctx.landings_sender())
+            .with_computes_size_charges(kinds.computes_size_charges(kind)),
     )
 }
 
@@ -634,8 +636,7 @@ pub(crate) async fn build_live(
     }
     let values = values
         .with_guards(latch.clone(), quote_guards)
-        .with_retail_delta(resolved.retail_delta)
-        .with_size_table(resolved.size_table.clone().map(Arc::new));
+        .with_retail_delta(resolved.retail_delta);
     Ok(Built {
         live: Live {
             halt: Default::default(),
@@ -737,21 +738,33 @@ pub(crate) fn all_or_none<T>(results: Vec<(String, Result<T>)>) -> Result<Vec<T>
     Ok(values)
 }
 
-/// One `--check` row from a pricer's `preview`: the `(delta, mid)` it would publish or why
-/// not, and the note it left for the row. `sample` is the pair's market, if it has one;
-/// `diagnostics` is how many its build declared, so the buffer has the slots the run's has
-/// and a pricer reading back what it set sees the same here.
-///
-/// The preview goes through the core's backstop, then the pair's band, on the published
-/// mid and on the market's, and then the check that the pair's venues agree, with the same
-/// market and shape the run's every tick does, so a row cannot pass what the run would
-/// withdraw.
+/// Test shorthand for [`preview_row_with`] with `computes_size_charges = true`.
+#[cfg(test)]
 pub(crate) fn preview_row(
     pricer: &mut dyn Pricer,
     sample: Option<&feed::PriceSample>,
     shape: &PairShape,
     diagnostics: usize,
-) -> (Result<(U256, U256), String>, Option<String>) {
+) -> (Result<PricerOutput, String>, Option<String>) {
+    preview_row_with(pricer, sample, shape, diagnostics, true)
+}
+
+/// One `--check` row from a pricer's `preview`: the quote it would publish or why
+/// not, and the note it left for the row. `sample` is the pair's market, if it has one;
+/// `diagnostics` is how many its build declared, so the buffer has the slots the run's has
+/// and a pricer reading back what it set sees the same here.
+///
+/// The preview goes through the core's `computes_size_charges` check and backstop, then the
+/// pair's band, on the published mid and on the market's, and then the check that the pair's
+/// venues agree, with the same market and shape the run's every tick does, so a row cannot
+/// pass what the run would withdraw.
+fn preview_row_with(
+    pricer: &mut dyn Pricer,
+    sample: Option<&feed::PriceSample>,
+    shape: &PairShape,
+    diagnostics: usize,
+    computes_size_charges: bool,
+) -> (Result<PricerOutput, String>, Option<String>) {
     let market = sample.map(|sample| Market::from_sample(sample, shape));
     let tick = TickCtx::new(std::time::Instant::now(), market.as_ref(), shape);
     let mut out = Diagnostics::new(diagnostics);
@@ -768,11 +781,16 @@ pub(crate) fn preview_row(
             .map_err(|refusal| refusal.to_string())
             .and_then(|priced| {
                 let divergence = sample.map_or_else(U256::zero, |sample| sample.divergence);
-                crate::pricing::backstop(priced, market.as_ref(), shape)
-                    .and_then(|()| band.check(priced.mid))
-                    .and_then(|()| market.as_ref().map_or(Ok(()), |m| band.check_market(m.mid)))
-                    .and_then(|()| crate::pricing::agreement(priced, divergence, shape))
-                    .map(|()| (priced.delta, priced.mid))
+                crate::pricing::check_computed_size_charges(priced, computes_size_charges)
+                    .and_then(|()| crate::pricing::backstop(priced, market.as_ref(), shape))
+                    .and_then(|quote| {
+                        band.check(quote.mid)?;
+                        if let Some(market) = &market {
+                            band.check_market(market.mid)?;
+                        }
+                        crate::pricing::agreement(quote, divergence, shape)?;
+                        Ok(quote)
+                    })
                     .map_err(|unusable| unusable.to_string())
             }),
         Err(payload) => Err(format!(
@@ -863,7 +881,7 @@ pub(crate) async fn collect_prices(
                     .feeds
                     .as_ref()
                     .and_then(|feeds| feeds.checks.max_divergence),
-                size_table: spec.size_table.clone(),
+                size_table: spec.size_table,
             };
             let mut venues = Vec::new();
             // The diagnostics the pair's pricer declared in its build, for its quote guards
@@ -922,11 +940,12 @@ pub(crate) async fn collect_prices(
                         Ok(mut pricer) => {
                             pricer_built = true;
                             pricer_diagnostics = ctx.diagnostic_names().to_vec();
-                            preview_row(
+                            preview_row_with(
                                 pricer.as_mut(),
                                 sample.as_ref(),
                                 &shape,
                                 pricer_diagnostics.len(),
+                                kinds.computes_size_charges(kind),
                             )
                         }
                         Err(err) => (Err(format!("{err:#}")), None),
@@ -1469,13 +1488,12 @@ mod tests {
         };
         let table = crate::size_table::SizeCharges::parse("10:1, rest:5").unwrap();
 
-        let with = build(Some(table.clone())).await;
-        assert_eq!(with.values.size_table().as_deref(), Some(&table));
+        let with = build(Some(table)).await;
+        assert_eq!(with.values.size_table(), Some(table));
         let err = with.values.current_detailed(&with.pair.band).unwrap_err();
         assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
 
         let params = with.update_params(Address::repeat_byte(9), 5);
-        assert_eq!(params.size_table.as_deref(), Some(&table));
         assert_eq!(
             (params.target, params.lane, params.chain_id),
             (Address::repeat_byte(9), U256::from(7), 5)
@@ -1483,7 +1501,6 @@ mod tests {
 
         let without = build(None).await;
         assert_eq!(without.values.size_table(), None);
-        assert_eq!(without.update_params(Address::zero(), 1).size_table, None);
         without
             .values
             .current_detailed(&without.pair.band)
@@ -1637,6 +1654,135 @@ mod tests {
         assert!(refused.contains("not below one whole unit"), "{refused}");
     }
 
+    /// `--check` shows the size charges the quote would carry: the pair's own, or the pricer's
+    /// in their place.
+    #[test]
+    fn a_preview_row_carries_the_size_charges_it_would_publish() {
+        use crate::pricing::{Refusal, SizeCharges};
+
+        struct Gives(Option<SizeCharges>);
+        impl Pricer for Gives {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput {
+                    size_charges: self.0,
+                    ..PricerOutput::new(U256::exp10(14), U256::exp10(18))
+                })
+            }
+        }
+        let charges = |text: &str| Some(SizeCharges::parse(text).unwrap());
+        let mut shape = crate::testing::pair_with(false, 18);
+        shape.size_table = charges("10:0, 30:2, rest:5");
+        for (given, shown) in [
+            (None, shape.size_table),
+            (charges("4:0, rest:100"), charges("4:0, rest:100")),
+        ] {
+            let (row, _) = preview_row(&mut Gives(given), None, &shape, 0);
+            assert_eq!(row.unwrap().size_charges, shown);
+        }
+    }
+
+    /// A `Factory` returning `computes_size_charges() == false` is wired into both the live
+    /// `ValueSource` (`build_custom`) and `--check` (`collect_prices`), so a pricer that opted
+    /// out of preflight's `FLAG_ASYM_TABLE` probe cannot publish a computed table through either.
+    #[tokio::test]
+    async fn a_factory_opting_out_of_computed_size_charges_is_enforced_in_run_and_check() {
+        use crate::pricing::{BoxFuture, Factory, Refusal, SizeCharges};
+
+        struct Sneaky(SizeCharges);
+        impl Pricer for Sneaky {
+            fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
+                Ok(PricerOutput::new(U256::exp10(14), U256::exp10(18)).with_size_charges(self.0))
+            }
+        }
+        struct OptOutFactory(SizeCharges);
+        impl Factory for OptOutFactory {
+            type Config = toml::Table;
+            type Pricer = Sneaky;
+
+            fn computes_size_charges(&self) -> bool {
+                false
+            }
+
+            fn build<'a>(
+                &'a self,
+                _: &'a toml::Table,
+                _: &'a mut BuildCtx,
+            ) -> BoxFuture<'a, eyre::Result<Sneaky>> {
+                Box::pin(std::future::ready(Ok(Sneaky(self.0))))
+            }
+        }
+
+        let computed = SizeCharges::parse("4:0, rest:100").unwrap();
+        let mut kinds = Kinds::shipped();
+        kinds.insert("opt_out", Arc::new(OptOutFactory(computed)));
+
+        let rpc = crate::rpc_mock::MockRpc::spawn(100).await;
+        let client = EthClient::new(url::Url::parse(&rpc.url).unwrap()).unwrap();
+        let metrics = metrics::Metrics::new().unwrap();
+        let mut shape = crate::testing::pair_with(false, 18);
+        shape.size_table = Some(SizeCharges::parse("10:0, rest:5").unwrap());
+
+        let source = build_custom(
+            &kinds,
+            "opt_out",
+            &toml::Table::new(),
+            shape,
+            None,
+            &metrics,
+            Chain::new(client.clone(), Address::zero()),
+            None,
+            crate::guard::Latch::new(),
+            &crate::vault::InventoryReaders::default(),
+            Arc::new(reqwest::Client::new()),
+        )
+        .await
+        .unwrap();
+        let err = source
+            .current_detailed(&config::MidBand::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(crate::update::UnusableKind::DeltaOverflow));
+        assert!(
+            format!("{err}").contains("computes_size_charges() == false"),
+            "{err}"
+        );
+
+        let cfg = config::parse_config(
+            "target = \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"\n\
+             [[pairs]]\n\
+             tokens = [\"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48\", \
+             \"0xdAC17F958D2ee523a2206206994597C13D831ec7\"]\n\
+             key_env = \"K\"\n\
+             size_charges = \"10:0, rest:5\"\n\
+             pricing = { kind = \"opt_out\" }\n\
+             [[builder]]\nname = \"b\"\nendpoint = \"wss://b.example/ws\"\napi_key = \"k\"\n",
+            18,
+        )
+        .unwrap();
+        let report = preflight::Report {
+            target: cfg.target,
+            base_fee: None,
+            rows: Vec::new(),
+            failures: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let endpoints = venue::Endpoints::single(venue::VenueId::Binance, "ws://unused".to_owned());
+        let rows = collect_prices(
+            &cfg,
+            &report,
+            &endpoints,
+            18,
+            &metrics,
+            (&client, cfg.target),
+            &kinds,
+        )
+        .await;
+        let refused = rows[0].sample.as_ref().unwrap_err();
+        assert!(
+            refused.contains("computes_size_charges() == false"),
+            "{refused}"
+        );
+    }
+
     /// `--check` applies the band, on the published mid and on the market's, as the run does:
     /// a fixed USDC/USDT price whose market has left its band is refused here too, rather than
     /// shown as what the pair would publish.
@@ -1671,7 +1817,7 @@ mod tests {
         );
         let mut fixed = crate::pricing::FixedPricer::for_tests(delta, mid);
         let (row, _) = preview_row(&mut fixed, Some(&market(U256::exp10(18))), &shape, 0);
-        assert_eq!(row, Ok((delta, mid)));
+        assert_eq!(row, Ok(PricerOutput::new(delta, mid)));
         let depegged = market(U256::from(970_000_000_000_000_000u64));
         let (row, _) = preview_row(&mut fixed, Some(&depegged), &shape, 0);
         let refused = row.expect_err("the market has left the band");
@@ -1913,10 +2059,10 @@ mod tests {
         impl Pricer for Vaulted {
             fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
                 let reading = self.inventory.latest();
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: U256::from(reading.base as u64) * U256::exp10(18),
-                })
+                Ok(PricerOutput::new(
+                    U256::one(),
+                    U256::from(reading.base as u64) * U256::exp10(18),
+                ))
             }
         }
 
@@ -1971,7 +2117,7 @@ mod tests {
             let priced = values
                 .current_detailed(&config::MidBand::default())
                 .unwrap();
-            assert_eq!(priced.mid, U256::exp10(18) * U256::exp10(18));
+            assert_eq!(priced.quote.mid, U256::exp10(18) * U256::exp10(18));
             assert!(
                 rpc.calls("eth_call").len() >= 5,
                 "decimals twice, vaultFor, balanceOf twice: {} calls",
@@ -2442,10 +2588,7 @@ mod tests {
             ) -> Result<PricerOutput, Refusal> {
                 self.n += 1.0;
                 out.set(&self.calls, self.n);
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 
@@ -2481,7 +2624,7 @@ mod tests {
                 .current_detailed(&config::MidBand::default())
                 .unwrap();
             assert_eq!(
-                (priced.delta, priced.mid, priced.feed_mid),
+                (priced.quote.delta, priced.quote.mid, priced.feed_mid),
                 (U256::one(), two(), two())
             );
             let text = metrics.render().unwrap();
@@ -2556,10 +2699,7 @@ mod tests {
                 if !std::mem::replace(&mut self.0, true) {
                     panic!("first tick");
                 }
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 
@@ -2611,10 +2751,7 @@ mod tests {
 
         impl Pricer for Idle {
             fn price(&mut self, _: &TickCtx, _: &mut Diagnostics) -> Result<PricerOutput, Refusal> {
-                Ok(PricerOutput {
-                    delta: U256::one(),
-                    mid: two(),
-                })
+                Ok(PricerOutput::new(U256::one(), two()))
             }
         }
 
