@@ -953,7 +953,7 @@ fn quote_from_book(
 
 /// A decimal number's digits before and after the point, and its exponent: everything
 /// [`parse_decimal_scaled`] checks about the text before it scales anything.
-fn decimal_parts(s: &str) -> Result<(&str, &str, i32)> {
+pub(crate) fn decimal_parts(s: &str) -> Result<(&str, &str, i32)> {
     // Exponent notation too (`8.31e-6`, `1E3`): JSON allows it and some venues print small
     // prices that way, and a number that is correct but spelled with an exponent must not
     // be refused as malformed. The exponent moves the decimal point; nothing else changes.

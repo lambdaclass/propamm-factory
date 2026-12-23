@@ -61,7 +61,7 @@ jobs:
   mutation:
     name: Contracts (mutation run)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     # Plants one bug at a time in PropAMM.sol and PropAMMFactory.sol (an owner check dropped,
     # a swap guard removed, the freshness window opened) and fails if the tests pass with any
     # of them: a suite can be green and still not notice a guard is gone. A change to the

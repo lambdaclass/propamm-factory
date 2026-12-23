@@ -37,6 +37,7 @@ import tempfile
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2]
 PROPAMM = "src/PropAMM.sol"
 FACTORY = "src/PropAMMFactory.sol"
+FACILITATOR = "src/Facilitator.sol"
 SIZE_TABLE = "src/SizeTable.sol"
 
 
@@ -59,6 +60,9 @@ I4 = " " * 4
 I8 = " " * 8
 I12 = " " * 12
 I16 = " " * 16
+
+NOT_ATTESTED = "return (false, signer, account, nonce, label);"
+UNSPENT = "$.nonces[signer][nonce >> 8] & (1 << (nonce & 0xff)) == 0"
 
 # (name, file, (old, new)), or a list of (old, new) where one bug takes more than one edit.
 MUTANTS = [
@@ -129,9 +133,9 @@ MUTANTS = [
         PROPAMM,
         (
             f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"{I8}bool retail = _spendAttestation(tokenIn, tokenOut, amountIn, recipient);",
             f"override nonReentrant returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"{I8}bool retail = _spendAttestation(tokenIn, tokenOut, amountIn, recipient);",
         ),
     ),
     (
@@ -139,9 +143,9 @@ MUTANTS = [
         PROPAMM,
         (
             f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"{I8}bool retail = _spendAttestation(tokenIn, tokenOut, amountIn, recipient);",
             f"override whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, address(this));",
+            f"{I8}bool retail = _spendAttestation(tokenIn, tokenOut, amountIn, recipient);",
         ),
     ),
     (
@@ -149,9 +153,9 @@ MUTANTS = [
         PROPAMM,
         (
             f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
             f"override nonReentrant returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
         ),
     ),
     (
@@ -159,9 +163,9 @@ MUTANTS = [
         PROPAMM,
         (
             f"override nonReentrant whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
             f"override whenNotPaused returns (uint256 amountOut) {{\n"
-            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender);",
+            f"{I8}return _swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline, msg.sender, false);",
         ),
     ),
     (
@@ -278,6 +282,425 @@ MUTANTS = [
             "mid = uint256(uint128(header));",
         ),
     ),
+    # Retail flow: the price.
+    (
+        "retail: a swap with an attestation behind it fills at delta",
+        PROPAMM,
+        ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), false);"),
+    ),
+    (
+        "retail: every swap fills at the retail delta",
+        PROPAMM,
+        ("recipient, deadline, address(this), retail);", "recipient, deadline, address(this), true);"),
+    ),
+    (
+        "retail: swapPull fills at the retail delta",
+        PROPAMM,
+        ("recipient, deadline, msg.sender, false);", "recipient, deadline, msg.sender, true);"),
+    ),
+    (
+        "retail: swapPull spends an attestation",
+        PROPAMM,
+        (
+            "recipient, deadline, msg.sender, false);",
+            "recipient, deadline, msg.sender, _spendAttestation(tokenIn, tokenOut, amountIn, recipient));",
+        ),
+    ),
+    (
+        "retail: quote prices a retail swap at delta",
+        PROPAMM,
+        ("return _quote(tokenIn, tokenOut, amountIn, retail);", "return _quote(tokenIn, tokenOut, amountIn, false);"),
+    ),
+    (
+        "retail: quoteFillable sizes a retail swap at delta",
+        PROPAMM,
+        ("return _quoteFillable(tokenIn, tokenOut, amountIn, retail);",
+         "return _quoteFillable(tokenIn, tokenOut, amountIn, false);"),
+    ),
+    # Retail flow: what the PropAMM takes from its Facilitator.
+    (
+        "retail: a facilitator that reverts is read",
+        PROPAMM,
+        (f"if (!ok || answer.length < 256) {NOT_ATTESTED}", f"if (answer.length < 256) {NOT_ATTESTED}"),
+    ),
+    (
+        "retail: a short answer is decoded",
+        PROPAMM,
+        (f"if (!ok || answer.length < 256) {NOT_ATTESTED}", f"if (!ok) {NOT_ATTESTED}"),
+    ),
+    (
+        "retail: an attestation for another tokenIn counts",
+        PROPAMM,
+        ("retail = attestedIn == tokenIn && ", "retail = "),
+    ),
+    (
+        "retail: an attestation for another tokenOut counts",
+        PROPAMM,
+        ("attestedOut == tokenOut && amountIn", "amountIn"),
+    ),
+    (
+        "retail: an attestation covers any amount",
+        PROPAMM,
+        ("amountIn <= maxAmountIn && trusted", "trusted"),
+    ),
+    (
+        "retail: an attestation does not cover its own maximum",
+        PROPAMM,
+        ("amountIn <= maxAmountIn", "amountIn < maxAmountIn"),
+    ),
+    (
+        "retail: anyone's signature counts",
+        PROPAMM,
+        (f"&& trusted\n{I12}&& {UNSPENT};", f"\n{I12}&& {UNSPENT};"),
+    ),
+    (
+        "retail: the Facilitator's list overrides the instance's own",
+        PROPAMM,
+        drop(f"{I8}if ($.signerCount > 0) trusted = $.signers[signer];\n"),
+    ),
+    (
+        "retail: a spent nonce is taken again",
+        PROPAMM,
+        (f"&& trusted\n{I12}&& {UNSPENT};", "&& trusted;"),
+    ),
+    (
+        "retail: a nonce is never spent",
+        PROPAMM,
+        drop(f"{I8}_retail().nonces[signer][nonce >> 8] |= 1 << (nonce & 0xff);\n"),
+    ),
+    (
+        "retail: spending a nonce spends its whole word",
+        PROPAMM,
+        ("_retail().nonces[signer][nonce >> 8] |= 1 << (nonce & 0xff);",
+         "_retail().nonces[signer][nonce >> 8] = type(uint256).max;"),
+    ),
+    (
+        "retail: nonces are shared between signers",
+        PROPAMM,
+        [
+            (UNSPENT, "$.nonces[address(0)][nonce >> 8] & (1 << (nonce & 0xff)) == 0"),
+            ("_retail().nonces[signer][nonce >> 8] |=", "_retail().nonces[address(0)][nonce >> 8] |="),
+        ],
+    ),
+    (
+        "retail: a swap that is not retail spends a nonce and logs a fill",
+        PROPAMM,
+        ("if (!retail || (msg.sender", "if ((msg.sender"),
+    ),
+    (
+        "retail: a swap with no retail delta published spends the nonce",
+        PROPAMM,
+        drop(
+            f"{I8}if (uint8(pairQuotes[_pairKey(tokenIn, tokenOut)].header >> 192) & FLAG_RETAIL_DELTA == 0) return false;\n"
+        ),
+    ),
+    (
+        "retail: a caller other than the Facilitator may pay anyone",
+        PROPAMM,
+        (
+            "if (!retail || (msg.sender != _retail().facilitator && recipient != account)) return false;",
+            "if (!retail) return false;",
+        ),
+    ),
+    (
+        "retail: the Facilitator itself must pay the account",
+        PROPAMM,
+        (
+            "if (!retail || (msg.sender != _retail().facilitator && recipient != account)) return false;",
+            "if (!retail || recipient != account) return false;",
+        ),
+    ),
+    (
+        "retail: a fill does not log its signer",
+        PROPAMM,
+        drop(f"{I8}emit RetailFill(signer, account, nonce, label);\n"),
+    ),
+    # Retail flow: what it takes for an attestation to hold at the Facilitator.
+    (
+        "facilitator: an expired attestation holds",
+        FACILITATOR,
+        drop(f"{I8}if (a.expiry < block.timestamp) return;\n"),
+    ),
+    (
+        "facilitator: an attestation expires a second early",
+        FACILITATOR,
+        ("if (a.expiry < block.timestamp) return;", "if (a.expiry <= block.timestamp) return;"),
+    ),
+    (
+        "facilitator: an attestation for another tokenIn holds",
+        FACILITATOR,
+        ("if (a.tokenIn != tokenIn || a.tokenOut != tokenOut) return;", "if (a.tokenOut != tokenOut) return;"),
+    ),
+    (
+        "facilitator: an attestation for another tokenOut holds",
+        FACILITATOR,
+        ("if (a.tokenIn != tokenIn || a.tokenOut != tokenOut) return;", "if (a.tokenIn != tokenIn) return;"),
+    ),
+    (
+        "facilitator: an attestation covers any amount",
+        FACILITATOR,
+        drop(f"{I8}if (amountIn > a.maxAmountIn) return;\n"),
+    ),
+    (
+        "facilitator: an attestation does not cover its own maximum",
+        FACILITATOR,
+        ("if (amountIn > a.maxAmountIn) return;", "if (amountIn >= a.maxAmountIn) return;"),
+    ),
+    (
+        "facilitator: an attestation holds for anyone",
+        FACILITATOR,
+        drop(f"{I8}if (a.account != msg.sender && a.account != recipient) return;\n"),
+    ),
+    (
+        "facilitator: the account may not call",
+        FACILITATOR,
+        ("if (a.account != msg.sender && a.account != recipient) return;", "if (a.account != recipient) return;"),
+    ),
+    (
+        "facilitator: the account may not receive",
+        FACILITATOR,
+        ("if (a.account != msg.sender && a.account != recipient) return;", "if (a.account != msg.sender) return;"),
+    ),
+    (
+        "facilitator: a malformed signature holds",
+        FACILITATOR,
+        drop(f"{I8}if (err != ECDSA.RecoverError.NoError) return;\n"),
+    ),
+    (
+        "facilitator: an attestation is good through every facilitator",
+        FACILITATOR,
+        ('keccak256("1"), block.chainid, address(this))', 'keccak256("1"), block.chainid, address(0))'),
+    ),
+    (
+        "facilitator: an attestation is good on every chain",
+        FACILITATOR,
+        ('keccak256("1"), block.chainid, address(this))', 'keccak256("1"), uint256(1), address(this))'),
+    ),
+    # Retail flow: what the Facilitator reports, and when.
+    ("facilitator: reports its caller as the account", FACILITATOR, ("_account = a.account;", "_account = msg.sender;")),
+    ("facilitator: reports no signer", FACILITATOR, drop(f"{I8}_signer = signer;\n")),
+    ("facilitator: reports no nonce", FACILITATOR, drop(f"{I8}_nonce = a.nonce;\n")),
+    ("facilitator: reports no label", FACILITATOR, drop(f"{I8}_label = a.label;\n")),
+    ("facilitator: reports no tokenIn", FACILITATOR, drop(f"{I8}_tokenIn = a.tokenIn;\n")),
+    ("facilitator: reports no tokenOut", FACILITATOR, drop(f"{I8}_tokenOut = a.tokenOut;\n")),
+    ("facilitator: reports no maximum", FACILITATOR, drop(f"{I8}_maxAmountIn = a.maxAmountIn;\n")),
+    ("facilitator: reports every signer as trusted", FACILITATOR, ("trustedSigners[_signer], _tokenIn", "true, _tokenIn")),
+    # Retail flow: the Facilitator's trusted signers.
+    ("access: addTrustedSigner", FACILITATOR, open_to_anyone("function addTrustedSigner(address signer)")),
+    ("access: removeTrustedSigner", FACILITATOR, open_to_anyone("function removeTrustedSigner(address signer)")),
+    (
+        "facilitator: the zero address is trusted",
+        FACILITATOR,
+        drop(f"{I8}require(signer != address(0), InvalidTrustedSigner());\n"),
+    ),
+    (
+        "facilitator: a trusted signer is added twice",
+        FACILITATOR,
+        drop(f"{I8}require(!trustedSigners[signer], TrustedSignerAlreadyAdded(signer));\n"),
+    ),
+    ("facilitator: a removed trusted signer stays", FACILITATOR, drop(f"{I8}trustedSigners[signer] = false;\n")),
+    (
+        "facilitator: removing a signer that is not trusted is logged",
+        FACILITATOR,
+        drop(f"{I8}require(trustedSigners[signer], NotTrustedSigner(signer));\n"),
+    ),
+    (
+        "facilitator: answers when no attestation holds",
+        FACILITATOR,
+        drop(f"{I8}require(_attested, NoAttestation());\n"),
+    ),
+    (
+        "facilitator: the attestation stands while the input moves",
+        FACILITATOR,
+        swap_lines(
+            f"{I8}IERC20(tokenIn).safeTransferFrom(msg.sender, propAMM, amountIn);",
+            f"{I8}_present(attestation_, signature, tokenIn, tokenOut, amountIn, recipient);",
+        ),
+    ),
+    (
+        "facilitator: through the router, the account may be only the caller",
+        FACILITATOR,
+        drop(f"{I8}if (a.account != recipient) return;\n"),
+    ),
+    (
+        "facilitator: keeps the input",
+        FACILITATOR,
+        ("safeTransferFrom(msg.sender, propAMM, amountIn);", "safeTransferFrom(msg.sender, address(this), amountIn);"),
+    ),
+    (
+        "facilitator: an attestation outlives its swap",
+        FACILITATOR,
+        (
+            f"IPropAMM(propAMM).swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline);\n{I8}_attested = false;\n",
+            "IPropAMM(propAMM).swap(tokenIn, tokenOut, amountIn, minAmountOut, recipient, deadline);\n",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its swapV1",
+        FACILITATOR,
+        (
+            f".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
+            ".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its swapViaVenueV1",
+        FACILITATOR,
+        (
+            f".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
+            ".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its quoteV1",
+        FACILITATOR,
+        (
+            f".quoteV1(tokenIn, tokenOut, amount);\n{I8}_attested = false;\n",
+            ".quoteV1(tokenIn, tokenOut, amount);\n",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its quoteVenueV1",
+        FACILITATOR,
+        (
+            f".quoteVenueV1(venue, tokenIn, tokenOut, amount);\n{I8}_attested = false;\n",
+            ".quoteVenueV1(venue, tokenIn, tokenOut, amount);\n",
+        ),
+    ),
+    (
+        "facilitator: swapV1 leaves the router approved",
+        FACILITATOR,
+        (
+            f".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n"
+            f"{I8}_refundUnused(tokenIn, router);\n",
+            f".swapV1(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
+        ),
+    ),
+    (
+        "facilitator: swapViaVenueV1 leaves the router approved",
+        FACILITATOR,
+        (
+            f".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n"
+            f"{I8}_refundUnused(tokenIn, router);\n",
+            f".swapViaVenueV1(venue, tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);\n{I8}_attested = false;\n",
+        ),
+    ),
+    (
+        "facilitator: the router's approval is not cleared",
+        FACILITATOR,
+        drop(f"{I8}IERC20(tokenIn).forceApprove(router, 0);\n"),
+    ),
+    (
+        "facilitator: keeps the input the router did not use",
+        FACILITATOR,
+        drop(f"{I8}if (left != 0) IERC20(tokenIn).safeTransfer(msg.sender, left);\n"),
+    ),
+    (
+        "facilitator: quoteV1 can be entered during a swap",
+        FACILITATOR,
+        (
+            "external override nonReentrant returns (uint256 bestQuote, address venue) {",
+            "external override returns (uint256 bestQuote, address venue) {",
+        ),
+    ),
+    (
+        "facilitator: quoteVenueV1 can be entered during a swap",
+        FACILITATOR,
+        (
+            "external override nonReentrant returns (uint256 amountOut, address quotedVenue) {",
+            "external override returns (uint256 amountOut, address quotedVenue) {",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its quote",
+        FACILITATOR,
+        (
+            f"IPropAMM(propAMM).quote(tokenIn, tokenOut, amountIn);\n{I8}_attested = false;\n",
+            "IPropAMM(propAMM).quote(tokenIn, tokenOut, amountIn);\n",
+        ),
+    ),
+    (
+        "facilitator: an attestation outlives its quoteFillable",
+        FACILITATOR,
+        (
+            f"quoteFillable(tokenIn, tokenOut, amountIn);\n{I8}_attested = false;\n",
+            "quoteFillable(tokenIn, tokenOut, amountIn);\n",
+        ),
+    ),
+    (
+        "facilitator: swap can be re-entered",
+        FACILITATOR,
+        (
+            f"external override nonReentrant returns (uint256 amountOut) {{\n{I8}IERC20(tokenIn)",
+            f"external override returns (uint256 amountOut) {{\n{I8}IERC20(tokenIn)",
+        ),
+    ),
+    (
+        "facilitator: quote can be entered during a swap",
+        FACILITATOR,
+        (
+            f"external override nonReentrant returns (uint256 amountOut) {{\n{I8}_present(",
+            f"external override returns (uint256 amountOut) {{\n{I8}_present(",
+        ),
+    ),
+    (
+        "facilitator: quoteFillable can be entered during a swap",
+        FACILITATOR,
+        (
+            "external override nonReentrant returns (uint256 fillableAmountIn, uint256 amountOut) {",
+            "external override returns (uint256 fillableAmountIn, uint256 amountOut) {",
+        ),
+    ),
+    (
+        "retail: state moves off its namespace",
+        PROPAMM,
+        ("0xad4b548462be47602120b25424457b0f2bd449a5ba68a7b955fe60f3c8607b00", "0xad4b548462be47602120b25424457b0f2bd449a5ba68a7b955fe60f3c8607c00"),
+    ),
+    # Retail flow: the signers and the Facilitators.
+    ("access: addRetailSigner", PROPAMM, open_to_anyone("function addRetailSigner(address signer)")),
+    ("access: removeRetailSigner", PROPAMM, open_to_anyone("function removeRetailSigner(address signer)")),
+    (
+        "retail: the zero address is added as a signer",
+        PROPAMM,
+        drop(f"{I8}require(signer != address(0), InvalidRetailSigner());\n"),
+    ),
+    (
+        "retail: a signer is added twice",
+        PROPAMM,
+        drop(f"{I8}require(!$.signers[signer], RetailSignerAlreadyAdded(signer));\n"),
+    ),
+    (
+        "retail: a removed signer stays",
+        PROPAMM,
+        drop(f"{I8}$.signers[signer] = false;\n"),
+    ),
+    (
+        "retail: removing a signer that is not one is logged",
+        PROPAMM,
+        (
+            f"{I8}require($.signers[signer], NotRetailSigner(signer));\n{I8}$.signers[signer] = false;\n",
+            f"{I8}$.signers[signer] = false;\n",
+        ),
+    ),
+    ("retail: adding a signer leaves the count", PROPAMM, drop(f"{I8}$.signerCount++;\n")),
+    ("retail: removing a signer leaves the count", PROPAMM, drop(f"{I8}$.signerCount--;\n")),
+    ("access: setFacilitator", PROPAMM, open_to_anyone("function setFacilitator(address facilitator)")),
+    (
+        "retail: an address with no code is set as the facilitator",
+        PROPAMM,
+        ("|| facilitator.code.length != 0,", "|| true,"),
+    ),
+    (
+        "retail: the facilitator cannot be unset",
+        PROPAMM,
+        ("facilitator == address(0) || facilitator.code", "facilitator.code"),
+    ),
+    (
+        "retail: the same facilitator is set again",
+        PROPAMM,
+        drop(f"{I8}require(facilitator != $.facilitator, FacilitatorUnchanged(facilitator));\n"),
+    ),
+    ("retail: setting a facilitator keeps the old one", PROPAMM, drop(f"{I8}$.facilitator = facilitator;\n")),
     ("price: empty vault", PROPAMM, drop(f"{I8}require(p.vaultBalance != 0, EmptyVault(tokenOut));\n")),
     ("price: spread reaches one", PROPAMM, drop(f"{I8}require(spread < SPREAD_SCALE, SpreadTooWide(spread));\n")),
     (
@@ -454,6 +877,96 @@ MUTANTS = [
         ),
     ),
     ("update: a wide mid is not stored", PROPAMM, drop(f"{I12}q.inlineExt[0] = wideMid;\n")),
+    # Retail flow: the retail delta a quote carries.
+    (
+        "update: the retail flag is refused",
+        PROPAMM,
+        (
+            "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;",
+            "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;",
+        ),
+    ),
+    (
+        "update: reads a retail delta past the end of ext",
+        PROPAMM,
+        (
+            f"{I12}require(cursor < ext.length, InvalidExtLength(cursor + 1, ext.length));\n"
+            f"{I12}uint256 retailDelta = ext[cursor];\n",
+            f"{I12}uint256 retailDelta = ext[cursor];\n",
+        ),
+    ),
+    (
+        "update: stores a retail delta above delta",
+        PROPAMM,
+        drop(f"{I12}require(retailDelta <= delta, RetailDeltaAboveDelta(retailDelta, delta));\n"),
+    ),
+    (
+        "update: a retail delta overwrites the quote's first word",
+        PROPAMM,
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, 0, retailDelta);"),
+    ),
+    (
+        "update: a retail delta overwrites the size table",
+        PROPAMM,
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, flags & FLAG_WIDE_MID, retailDelta);"),
+    ),
+    (
+        "update: a retail delta is stored at its place in the batch's ext",
+        PROPAMM,
+        ("_setExt(q, cursor - first, retailDelta);", "_setExt(q, cursor, retailDelta);"),
+    ),
+    (
+        "update: the retail word is not counted as read",
+        PROPAMM,
+        (
+            f"{I12}_setExt(q, cursor - first, retailDelta);\n{I12}cursor++;\n",
+            f"{I12}_setExt(q, cursor - first, retailDelta);\n",
+        ),
+    ),
+    (
+        "latestQuote: leaves the retail delta out",
+        PROPAMM,
+        ("ext = new uint256[](offset + words + (retailLast ? 1 : 0));", "ext = new uint256[](offset + words);"),
+    ),
+    (
+        "latestQuote: counts the retail delta twice beside a second table",
+        PROPAMM,
+        (
+            "& (FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE) == FLAG_RETAIL_DELTA;",
+            "& FLAG_RETAIL_DELTA != 0;",
+        ),
+    ),
+    (
+        "retail: everyone is priced at the retail delta",
+        PROPAMM,
+        (
+            "if (retail && uint8(header >> 192) & FLAG_RETAIL_DELTA != 0)",
+            "if (uint8(header >> 192) & FLAG_RETAIL_DELTA != 0)",
+        ),
+    ),
+    (
+        "retail: a retail delta is read without its flag",
+        PROPAMM,
+        ("if (retail && uint8(header >> 192) & FLAG_RETAIL_DELTA != 0)", "if (retail)"),
+    ),
+    (
+        "retail: the retail delta is read as if there were no wide mid",
+        PROPAMM,
+        ("delta = _ext(q, offset + words);", "delta = _ext(q, words);"),
+    ),
+    (
+        "retail: the retail delta is read from the size table",
+        PROPAMM,
+        ("delta = _ext(q, offset + words);", "delta = _ext(q, offset);"),
+    ),
+    (
+        "retail: the retail delta is looked for after the table of the side priced",
+        PROPAMM,
+        (
+            "(uint256 offset, uint256 words,) = _tableSpan(q, header, 0);",
+            "(uint256 offset, uint256 words,) = _tableSpan(q, header, side);",
+        ),
+    ),
     (
         "update: takes ext the flags do not call for",
         PROPAMM,
@@ -501,7 +1014,14 @@ MUTANTS = [
         PROPAMM,
         ("for (uint256 i = 0; i < ext.length; i++) {\n            ext[i] = _ext(q, i);", "for (uint256 i = 1; i < ext.length; i++) {\n            ext[i] = _ext(q, i);"),
     ),
-    ("latestQuote: omits the size table", PROPAMM, ("ext = new uint256[](offset + words);", "ext = new uint256[](offset);")),
+    (
+        "latestQuote: omits the size table",
+        PROPAMM,
+        (
+            "ext = new uint256[](offset + words + (retailLast ? 1 : 0));",
+            "ext = new uint256[](offset + (retailLast ? 1 : 0));",
+        ),
+    ),
     (
         "latestQuote: omits the second table",
         PROPAMM,
@@ -511,8 +1031,8 @@ MUTANTS = [
         "latestQuote: omits all but the second table's first word",
         PROPAMM,
         (
-            "ext = new uint256[](offset + words);",
-            "ext = new uint256[](offset + (uint8(header >> 192) & FLAG_ASYM_TABLE != 0 ? 1 : words));",
+            "ext = new uint256[](offset + words + (retailLast ? 1 : 0));",
+            "ext = new uint256[](offset + (uint8(header >> 192) & FLAG_ASYM_TABLE != 0 ? 1 : words) + (retailLast ? 1 : 0));",
         ),
     ),
     # Size tables: what `update` stores, and how a stored table prices.
@@ -539,7 +1059,7 @@ MUTANTS = [
         "size table: stored over a wide mid",
         PROPAMM,
         (
-            "if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);",
+            "if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - first, delta);",
             "if (flags & FLAG_SIZE_TABLE != 0) cursor = _storeTable(q, ext, cursor, 0, delta);",
         ),
     ),
@@ -751,20 +1271,25 @@ MUTANTS = [
         ),
     ),
     (
-        "asym table: the reserved retail flag is taken",
+        "asym table: the next flag, not yet a feature, is taken",
         PROPAMM,
-        ("SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;", "SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE | 0x04;"),
+        ("| FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;", "| FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE | 0x10;"),
+    ),
+    (
+        "asym table: read from the retail delta's word",
+        PROPAMM,
+        drop(f"{I12}if (flags & FLAG_RETAIL_DELTA != 0) offset++;\n"),
     ),
     (
         "asym table: the second table is neither checked nor stored",
         PROPAMM,
-        drop(f"{I8}if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);\n"),
+        drop(f"{I8}if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - first, delta);\n"),
     ),
     (
         "asym table: stored over the first table",
         PROPAMM,
         (
-            "if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - start, delta);",
+            "if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, cursor - first, delta);",
             "if (flags & FLAG_ASYM_TABLE != 0) cursor = _storeTable(q, ext, cursor, flags & FLAG_WIDE_MID, delta);",
         ),
     ),
@@ -786,7 +1311,7 @@ MUTANTS = [
             ),
         ],
     ),
-    ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, tokenIn < tokenOut ? 0 : 1);", "_quoteOf(p.pairKey, 0);")),
+    ("asym table: every direction prices as side 0", PROPAMM, ("_quoteOf(p.pairKey, tokenIn < tokenOut ? 0 : 1, retail);", "_quoteOf(p.pairKey, 0, retail);")),
     # Layout: an upgraded instance's slots keep what they held.
     ("layout: the retired registry slot is reused", PROPAMM, drop(f"{I4}address private __DEPRECATED_oracle;\n")),
     (

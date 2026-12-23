@@ -369,6 +369,16 @@ max_deviation = "0.002"
 # See "Venues that disagree" in docs/manual.md.
 # max_source_divergence = "0.0005"
 
+# Optional, and off unless set: the half-spread retail flow pays in place of `delta`, as a
+# fraction of the mid like `delta` (here 2 bp), as fine as 0.000001. A swap is retail when the
+# Facilitator the PropAMM has set (`setFacilitator`) holds an attestation for it signed by a
+# key the PropAMM trusts: one of its retail signers (`addRetailSigner`), or, when it has none,
+# one on the Facilitator's list; every other swap keeps paying `delta`. It is never published
+# above `delta`: in a block where `delta` comes in lower, retail pays that `delta`. Needs a
+# PropAMM that prices retail flow, which `--check` asks. With two or more venues, set
+# `max_source_divergence` too.
+# See "Retail flow" in docs/manual.md.
+# retail_delta = "0.0002"
 # Optional, and off unless set: what a fill pays on top of `delta` for its size. Rows of
 # percent:bps, each a share of the vault and the charge on the part of a fill inside it: here
 # up to 10% of the vault at no charge, from 10% to 30% at 2 bp, the rest at 5 bp. Each part of

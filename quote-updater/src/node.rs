@@ -17,7 +17,6 @@ use crate::{
     landing::{decode_latest_quote, latest_quote_calldata, runway_check},
     metrics::NodePush,
     pair::{Live, SendOpts},
-    pricing::PricerOutput,
     quote_id, record,
     rpc::{bounded, call_view, raw_rpc},
     update::{self, BLOCK_TIME_SECS, UpdateParams, UpdateStamp, next_block_max_fee},
@@ -96,7 +95,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
-            update::update_gas_limit(quote.size_charges.as_ref()),
+            update::update_gas_limit(quote.size_charges.as_ref(), params.retail_delta.is_some()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -134,7 +133,8 @@ pub(crate) async fn push_update(
     }
 
     let quote_id = opts.quote_id.then(quote_id::mint);
-    let calldata = update::update_calldata(&params, &stamp, &quote, quote_id)?;
+    let values = update::quote_values(params.retail_delta, priced)?;
+    let calldata = update::update_calldata(&params, &stamp, values, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -194,7 +194,7 @@ pub(crate) async fn push_update(
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
     if let Err(err) = confirm_and_verify(
-        client, live, opts, &params, tx_hash, &stamp, &quote, quote_id,
+        client, live, opts, &params, tx_hash, &stamp, values, quote_id,
     )
     .await
     {
@@ -260,7 +260,7 @@ async fn confirm_and_verify(
     params: &UpdateParams,
     tx_hash: H256,
     stamp: &UpdateStamp,
-    quote: &PricerOutput,
+    values: update::QuoteValues,
     quote_id: Option<u64>,
 ) -> Result<()> {
     let label = &live.pair.label;
@@ -303,9 +303,7 @@ async fn confirm_and_verify(
     let got = update::decode_quote(header, &ext);
     let want = Some(update::StoredQuote {
         block: stamp.block,
-        delta: quote.delta,
-        mid: quote.mid,
-        table: quote.size_charges,
+        values,
     });
     if got != want {
         return Err(PostSendFailure {
@@ -322,11 +320,13 @@ async fn confirm_and_verify(
     // `Mismatch`.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
+    let (quote, retail_delta) = values;
+    let retail = retail_delta.map_or(String::new(), |retail| format!(", retail delta {retail}"));
     let table = quote.size_charges.map_or(String::new(), |table| {
         format!(" size charges {}", table.describe())
     });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {}, mid {} for block {}{table}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {}, mid {}{retail} for block {}{table}{id}",
         params.target,
         params.lane,
         quote.delta,
@@ -413,6 +413,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),
@@ -465,13 +466,17 @@ mod tests {
         );
     }
 
-    /// Node mode works from the table the update carries, the pair's or the pricer's own: its
-    /// gas limit, read back from the transaction handed to the node, the runway, what
-    /// `latestQuote` is compared with, and the row recorded.
+    /// Node mode works from the table the update carries, the pair's or the pricer's own, with
+    /// a retail delta or without: its gas limit, read back from the transaction handed to the
+    /// node, the runway, what `latestQuote` is compared with, and the row recorded.
     #[tokio::test]
     async fn node_mode_sends_reads_back_and_records_the_table_of_the_update() {
         use crate::{
-            pricing::{BuildCtx, Diagnostics, Pricer, Refusal, SizeCharges, SizeTable, TickCtx},
+            pricing::{
+                BuildCtx, Diagnostics, Pricer, PricerOutput, Refusal, SizeCharges, SizeTable,
+                TickCtx,
+            },
+            retail::RetailDelta,
             rpc_mock::MockRpc,
         };
         use ethrex_l2_rpc::signer::{LocalSigner, Signer};
@@ -494,15 +499,20 @@ mod tests {
             }),
         );
         let secret = secp256k1::SecretKey::from_slice(&[0x46; 32]).unwrap();
-        for (pricing, table, words) in [
-            (PricingSpec::fixed_for_tests("1", "0.0001"), own, 1),
-            (PricingSpec::for_tests("computed", &[]), computed, 2),
+        let fixed = || PricingSpec::fixed_for_tests("1", "0.0001");
+        let custom = || PricingSpec::for_tests("computed", &[]);
+        let half_bp = Some(U256::from(5u64) * U256::exp10(13));
+        for (pricing, table, retail, words) in [
+            (fixed(), own, None, 1),
+            (custom(), computed, None, 2),
+            (fixed(), own, half_bp, 2),
+            (custom(), computed, half_bp, 3),
         ] {
             let rpc = MockRpc::spawn(100).await;
             rpc.serve_receipts();
             let hold = |table: &SizeCharges| {
-                let held = update::encode_quote(101, U256::exp10(14), U256::exp10(18), Some(table))
-                    .unwrap();
+                let (delta, mid) = (U256::exp10(14), U256::exp10(18));
+                let held = update::encode_quote(101, delta, mid, Some(table), retail).unwrap();
                 rpc.set_latest_quote(held.header, held.ext);
             };
             let client = EthClient::new(Url::parse(&rpc.url).unwrap()).unwrap();
@@ -524,6 +534,7 @@ mod tests {
                 pricing,
                 feeds: None,
                 invert: false,
+                retail_delta: retail.map(|_| RetailDelta::parse("0.00005").unwrap()),
                 size_table: Some(own),
                 breaker: None,
                 guards: Vec::new(),
@@ -574,7 +585,7 @@ mod tests {
             let sent = rpc.raw_transactions();
             assert_eq!(sent.len(), 2);
             let stamped = update::stamped(&sent[1]);
-            assert_eq!(stamped.table, Some(table));
+            assert_eq!((stamped.table, stamped.retail_delta), (Some(table), retail));
             let gas_limit = update::UPDATE_GAS_LIMIT + 25_000 * words;
             assert_eq!(stamped.gas_limit, gas_limit, "{table:?}");
             // The mock's key holds 100 ETH and its base fee is 1 gwei.
@@ -615,6 +626,7 @@ mod tests {
             pricing: PricingSpec::for_tests("low", &[]),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),

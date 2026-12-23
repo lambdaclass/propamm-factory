@@ -49,6 +49,8 @@ struct State {
     code: String,
     /// What `isUpdater(address)` answers, as return data: a true bool unless set.
     is_updater: Vec<u8>,
+    /// What `retailSigners(address)` answers, as return data: a false bool unless set.
+    retail_signers: Vec<u8>,
     /// What the target's `latestQuote` answers for any pair: its header and `ext`. Zero, an
     /// unwritten quote, until `set_latest_quote`.
     latest_quote: (U256, Vec<U256>),
@@ -109,6 +111,7 @@ impl MockRpc {
             nonce: 0,
             code: "0x6001600052".to_owned(),
             is_updater: encode_calldata("r(bool)", &[Value::Bool(true)]).unwrap()[4..].to_vec(),
+            retail_signers: vec![0u8; 32],
             latest_quote: (U256::zero(), Vec::new()),
             receipts: false,
             latest_quote_blocks: Vec::new(),
@@ -320,6 +323,11 @@ impl MockRpc {
         self.state.lock().unwrap().is_updater = ret;
     }
 
+    /// What `retailSigners(address)` returns from now on, as raw return data.
+    pub(crate) fn set_retail_signers(&self, ret: Vec<u8>) {
+        self.state.lock().unwrap().retail_signers = ret;
+    }
+
     /// What `eth_getTransactionCount` answers from now on.
     pub(crate) fn set_nonce(&self, nonce: u64) {
         self.state.lock().unwrap().nonce = nonce;
@@ -526,7 +534,8 @@ impl State {
             // it to pass.
             "eth_getCode" => serde_json::json!(self.code),
             // A view call, dispatched on the selector. Served: the PropAMM's isUpdater
-            // (yes unless `set_is_updater`) and pairVaults, which preflight reads; vaultFor
+            // (yes unless `set_is_updater`), retailSigners (no unless `set_retail_signers`)
+            // and pairVaults, which preflight reads; vaultFor
             // and an ERC-20's balanceOf, which the volatile inventory reads; and the
             // PropAMM's latestQuote, which the quote loop reads back. Anything else is an
             // error. All as the bare ABI encoding (no selector) an eth_call returns.
@@ -596,6 +605,12 @@ impl State {
                     return Some(serde_json::json!(format!(
                         "0x{}",
                         hex::encode(&self.is_updater)
+                    )));
+                }
+                if data.starts_with(&selector("retailSigners(address)", 1)) {
+                    return Some(serde_json::json!(format!(
+                        "0x{}",
+                        hex::encode(&self.retail_signers)
                     )));
                 }
                 let encoded = if data.starts_with(&pair_vaults[..4])

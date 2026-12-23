@@ -230,12 +230,14 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// What every update this pair sends to `target` is signed with, whatever its quote.
+    /// What every update this pair sends to `target` is signed with, whatever its quote: its
+    /// lane and its retail delta, which both send paths take from here.
     pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
         UpdateParams {
             target,
             lane: self.pair.lane,
             chain_id,
+            retail_delta: self.values.retail_delta(),
         }
     }
 }
@@ -534,11 +536,11 @@ pub(crate) async fn build_live(
     //   fails every comparison those rules make, including `time() - NaN > 30`.
     // - `signer_balance_wei` rides with the runway: same recording site, same cadence, same
     //   never-recorded-until-then. NaN, and it now carries the weight the runway's +Inf used
-    //   to: `PusherSignerNearlyDry` is a `predict_linear` over this series, and one NaN
-    //   sample anywhere in its window makes the whole range return nothing, so a pair
-    //   stalled on an RPC outage cannot page an operator to top up a key that is fine. It
-    //   also keeps the "Signer balance" panel honest, where a registered 0 reads as an empty
-    //   key and NaN draws a gap. The pair goes NaN together for the same reason
+    //   to: `PusherSignerNearlyDry` divides this series by the lane's burn, and NaN over
+    //   anything is NaN, never below a week, so a pair stalled on an RPC outage cannot page
+    //   an operator to top up a key that is fine. It also keeps the "Signer balance" panel
+    //   honest, where a registered 0 reads as an empty key and NaN draws a gap. The pair goes
+    //   NaN together for the same reason
     //   `runway_check` writes them together: a balance with no runway beside it invites
     //   exactly the arithmetic an operator should not be doing by hand.
     //
@@ -613,6 +615,13 @@ pub(crate) async fn build_live(
     // Both sides' kinds, for `guards{pair,kind}` and the removal that retires it.
     let mut guard_kinds = guard_kinds;
     guard_kinds.extend(quote_guards.iter().map(|guard| guard.kind));
+    if let Some(retail) = &resolved.retail_delta {
+        tracing::info!(
+            "[{}] retail delta, the half-spread attested retail flow pays: {}",
+            resolved.pair.label,
+            retail.describe()
+        );
+    }
     if let Some(table) = &resolved.size_table {
         let base = if table.asymmetric() {
             format!(" (the base is token{})", u8::from(resolved.invert))
@@ -625,7 +634,9 @@ pub(crate) async fn build_live(
             table.describe()
         );
     }
-    let values = values.with_guards(latch.clone(), quote_guards);
+    let values = values
+        .with_guards(latch.clone(), quote_guards)
+        .with_retail_delta(resolved.retail_delta);
     Ok(Built {
         live: Live {
             halt: Default::default(),
@@ -1453,6 +1464,7 @@ mod tests {
                 pricing: config::PricingSpec::fixed_for_tests("1", "0.99995"),
                 feeds: None,
                 invert: false,
+                retail_delta: None,
                 size_table,
                 breaker: None,
                 guards: Vec::new(),
@@ -1532,6 +1544,7 @@ mod tests {
             pricing: config::PricingSpec::fixed_for_tests("1", "0"),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),
@@ -1575,7 +1588,7 @@ mod tests {
         );
         assert!(
             text.contains(r#"quote_updater_signer_balance_wei{pair="STATIC/TEST"} NaN"#),
-            "PusherSignerNearlyDry (predict_linear over this series) must not be able to \
+            "PusherSignerNearlyDry (this series over the lane's burn) must not be able to \
              fire on this pair, and the panel must not read an empty key: {text}"
         );
         assert!(

@@ -353,23 +353,30 @@ mod tests {
             }
 
             // A signer that visibly drains. The page this is here to demonstrate is
-            // PusherSignerNearlyDry, and since that rule became a `predict_linear` over the
-            // balance the thing to tune is the *slope*, not the size of the tank: a fixture
-            // that merely starts low now fires at t=0 and demonstrates nothing. Draining
-            // 12_000 updates over 608_400s — a week plus an hour — puts the key a shade over
-            // seven days from empty at t=0 and exactly a week out an hour in, so with the
-            // rule's `for: 30m` the page lands ~1h30m into a run. Long enough not to be
-            // noise, short enough to sit and watch a page-severity rule fire for real.
+            // PusherSignerNearlyDry, which divides the balance by the lane's landings over
+            // 24h, each priced at a fixed ALERT_UPDATE_GAS × ALERT_BASE_FEE_WEI, so the thing
+            // to tune is the tank against the landings above (28 blocks in 29, 87 in 90 of
+            // those). `rate` divides by its full 24h window, so on a Prometheus with no
+            // history for this series the burn reads t/24h of its true value and the week
+            // line sits at seven times the time elapsed: a tank of 8h of landings, draining
+            // as it goes, meets it an hour in. With the rule's `for: 30m` the page lands
+            // ~1h30m into a run. A Prometheus already holding a day of this series reads the
+            // full rate at once, and pages ~30m in.
             //
-            // One update every ~51s is also roughly what a lane landing on one block in four
-            // looks like, so the runway series stays a number an operator would recognise
-            // rather than a ramp chosen to cross a line.
-            const FIXTURE_DRAIN_PER_SEC: f64 = 12_000.0 / 608_400.0;
-            let runway = (12_000f64 - t as f64 * FIXTURE_DRAIN_PER_SEC).max(0.0);
-            self.m.signer_runway_updates.set(runway);
-            // One update's worth of gas at a plausible base fee, so the two series stay
-            // consistent with each other the way preflight derives them.
-            self.m.signer_balance_wei.set(runway * 2.1e13);
+            // The runway is what preflight would export for that balance on a day at the
+            // reference fee, so the Runway panel reads as it would in production.
+            const LANDED_PER_SEC: f64 = (28.0 / 29.0) * (87.0 / 90.0);
+            const PER_UPDATE_WEI: f64 =
+                (crate::landing::ALERT_UPDATE_GAS * crate::landing::ALERT_BASE_FEE_WEI) as f64;
+            const TANK_SECS: f64 = 8.0 * 3600.0;
+            let balance = (LANDED_PER_SEC * (TANK_SECS - t as f64)).max(0.0) * PER_UPDATE_WEI;
+            let runway = crate::preflight::runway_updates(
+                ethrex_common::U256::from(balance as u128),
+                crate::update::UPDATE_GAS_LIMIT,
+                ethrex_common::U256::from(crate::landing::ALERT_BASE_FEE_WEI),
+            );
+            self.m.signer_runway_updates.set(runway as f64);
+            self.m.signer_balance_wei.set(balance);
 
             for (i, b) in self.builders.iter().enumerate() {
                 b.seq.set(t as f64);
@@ -434,8 +441,8 @@ mod tests {
     ///   writes at construction: NaN feed gauges, a NaN balance and a +Inf runway. It
     ///   stands in for a pair stalled inside `drive` before its first runway check, which is
     ///   the exact case `PusherSignerNearlyDry` would otherwise page on — through the NaN
-    ///   balance, since that rule is a `predict_linear` over the balance and one NaN sample
-    ///   makes the whole range return nothing. A local `make price-service` run cannot
+    ///   balance, since that rule divides the balance by the lane's burn and NaN over
+    ///   anything is NaN. A local `make price-service` run cannot
     ///   easily produce it; the whole point of the sentinels is that no rule here can see
     ///   this pair at all.
     #[tokio::test]

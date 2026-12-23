@@ -17,6 +17,7 @@ use url::Url;
 use crate::{
     breaker::{BreakerConfig, WindowConfig, percent},
     feed::{format_scaled, parse_decimal_scaled},
+    retail::RetailDelta,
     size_table::{SizeCharges, SizeTable},
     venue::VenueId,
 };
@@ -358,6 +359,10 @@ pub struct RawPair {
     pub min_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mid: Option<String>,
+    /// The half-spread retail flow pays in place of `delta`, as a fraction of the mid:
+    /// `"0.0002"`. See [`RetailDelta`]. Blank: retail pays `delta` like everyone else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retail_delta: Option<String>,
     /// What a fill pays on top of `delta` for its size, as rows `percent:bps` of the vault:
     /// `"10:0, 30:2, rest:5"`. See [`SizeCharges`]. Blank: the contract's own fixed impact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -819,10 +824,14 @@ fn parse_feeds(raw: &RawPair, price_decimals: u32, at: &str) -> Result<Option<Fe
     }))
 }
 
-/// Refuses a pair whose `max_source_lag_ms`, `max_source_divergence` or size charges the
-/// file parser would refuse, with the same message: for the backoffice, which checks an edit
-/// before writing it. A pair not setting them is not looked at, so nothing else changes there.
+/// Refuses a pair whose `retail_delta`, size charges, `max_source_lag_ms` or
+/// `max_source_divergence` the file parser would refuse, with the same message: for the
+/// backoffice, which checks an edit before writing it. A pair setting none of them is not
+/// looked at.
 pub(crate) fn check_source_keys(raw: &RawPair) -> Result<()> {
+    if let Some(text) = &raw.retail_delta {
+        RetailDelta::parse(text).wrap_err("this pair: invalid retail_delta")?;
+    }
     // Which side sells the base moves no table between sides' checks, so either will do.
     parse_size_charges(raw, false, "this pair")?;
     if raw.max_source_lag_ms.is_none() && raw.max_source_divergence.is_none() {
@@ -1070,6 +1079,9 @@ pub struct PairSpec {
     /// no `symbol`/`sources`, which only a kind that reads no market can price.
     pub feeds: Option<Feeds>,
     pub band: MidBand,
+    /// The pair's `retail_delta`, published with every update; `None` leaves retail flow
+    /// paying `delta`, which is the default.
+    pub retail_delta: Option<RetailDelta>,
     /// The pair's size charges (`size_charges` and the per-side keys), published with every
     /// update; `None` leaves fills to the contract's fixed impact, which is the default.
     pub size_table: Option<SizeCharges>,
@@ -1383,6 +1395,21 @@ pub fn config_from_raw(
 
         let guards = parse_guards(raw_pair, &at)?;
 
+        let retail_delta = raw_pair
+            .retail_delta
+            .as_deref()
+            .map(|text| {
+                // Published at the 1e18 PropAMM reads `delta` at, and capped at `delta`.
+                ensure!(
+                    price_decimals == crate::PRICE_DECIMALS,
+                    "{at}: retail_delta needs price-decimals of {}, the scale PropAMM reads \
+                     delta at and the one a retail delta is held under",
+                    crate::PRICE_DECIMALS
+                );
+                RetailDelta::parse(text).wrap_err_with(|| format!("{at}: invalid retail_delta"))
+            })
+            .transpose()?;
+
         let size_table = parse_size_charges(raw_pair, invert, &at)?;
 
         let spec = PairSpec {
@@ -1392,6 +1419,7 @@ pub fn config_from_raw(
             pricing,
             feeds,
             band,
+            retail_delta,
             size_table,
             breaker,
             guards,
@@ -1457,6 +1485,8 @@ pub struct ResolvedPair {
     pub feeds: Option<Feeds>,
     /// The lane's orientation, which the feed it spawns and every kind's `PairShape` carry.
     pub invert: bool,
+    /// The pair's retail delta, which its `ValueSource` carries to both send paths.
+    pub retail_delta: Option<RetailDelta>,
     /// The pair's size charges, which its `ValueSource` carries to both send paths.
     pub size_table: Option<SizeCharges>,
     /// The settings a live breaker is built from, which the caller does exactly once.
@@ -1552,6 +1582,7 @@ pub fn resolve_pairs<F: Fn(&str) -> Option<String>>(
             pricing: spec.pricing,
             feeds: spec.feeds,
             invert: spec.invert,
+            retail_delta: spec.retail_delta,
             size_table: spec.size_table,
             guards: spec.guards,
             breaker: spec.breaker,
@@ -1808,6 +1839,56 @@ pricing = {{ kind = "feed" }}
             config.pairs[2].lane,
             u256_hex("0x4aafb64a36177dc82e7ace74cf60cc655659bc049da9533b5f7a6881bea995c6")
         );
+    }
+
+    /// `retail_delta` is parsed with the pair, survives the backoffice's round-trip as
+    /// written, and one the update cannot carry fails the file, naming the pair.
+    #[test]
+    fn a_pairs_retail_delta_is_parsed_and_a_bad_one_fails_the_file() {
+        let with = |line: &str| {
+            three_pair_toml().replacen(
+                "key_env = \"K_WETH_USDC\"",
+                &format!("key_env = \"K_WETH_USDC\"\n{line}"),
+                1,
+            )
+        };
+        let text = with("retail_delta = \"0.0002\"");
+        let config = parse_config(&text, 18).unwrap();
+        assert_eq!(
+            config.pairs[0].retail_delta,
+            Some(RetailDelta::parse("0.0002").unwrap())
+        );
+        assert_eq!(
+            config.pairs[1].retail_delta, None,
+            "off unless a pair sets it"
+        );
+        // A change to it is a change to the pair: a reload rebuilds the lane.
+        let other = parse_config(&with("retail_delta = \"0.0003\""), 18).unwrap();
+        assert_ne!(config.pairs[0], other.pairs[0]);
+
+        let raw: RawConfig = toml::from_str(&text).unwrap();
+        let written = render_raw(&raw).unwrap();
+        assert!(written.contains("retail_delta = \"0.0002\""), "{written}");
+
+        let refused = |line: &str, decimals: u32| {
+            format!("{:#}", parse_config(&with(line), decimals).err().unwrap())
+        };
+        let err = refused("retail_delta = \"0.00000025\"", 18);
+        assert!(
+            err.contains("pair 1: invalid retail_delta") && err.contains("6 decimal places"),
+            "{err}"
+        );
+        // It is held under `delta` at the scale PropAMM reads, and no other.
+        let err = refused("retail_delta = \"0.0002\"", 8);
+        assert!(
+            err.contains("retail_delta needs price-decimals of 18"),
+            "{err}"
+        );
+        // The backoffice checks an edit before it writes the file, with the same parser.
+        let mut raw_pair = raw.pairs[0].clone();
+        raw_pair.retail_delta = Some("1.5".to_owned());
+        let err = format!("{:#}", check_source_keys(&raw_pair).unwrap_err());
+        assert!(err.contains("invalid retail_delta"), "{err}");
     }
 
     #[test]

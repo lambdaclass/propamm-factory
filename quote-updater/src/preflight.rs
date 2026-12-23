@@ -855,6 +855,7 @@ use eyre::Result;
 
 const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
+const RETAIL_SIGNERS_SIG: &str = "retailSigners(address)";
 const FILLS_SIG: &str = "fills(address,address)";
 const UNSUPPORTED_UPDATE_FLAGS_SIG: &str = "UnsupportedUpdateFlags(uint256)";
 
@@ -875,13 +876,14 @@ fn asym_table_probe_calldata(lane: U256, block: u64) -> Result<Vec<u8>> {
         target: Address::zero(),
         lane,
         chain_id: 0,
+        retail_delta: None,
     };
     let stamp = crate::update::UpdateStamp {
         block,
         ts: u64::MAX,
         parent_base_fee: 0,
     };
-    crate::update::update_calldata(&params, &stamp, &quote, None)
+    crate::update::update_calldata(&params, &stamp, (quote, None), None)
 }
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
@@ -1105,7 +1107,10 @@ pub async fn build_report(
                     updater,
                     balance.ok(),
                     base_fee,
-                    crate::update::update_gas_limit(spec.size_table.as_ref()),
+                    crate::update::update_gas_limit(
+                        spec.size_table.as_ref(),
+                        spec.retail_delta.is_some(),
+                    ),
                 );
                 row.runway = runway;
                 row.warnings.extend(warning);
@@ -1172,6 +1177,24 @@ pub async fn build_report(
                     row.failures.extend(asym_table_failure(
                         config.target,
                         probe.as_ref().map_err(String::as_str),
+                    ));
+                }
+            }
+            // A PropAMM without retail flow refuses every update that carries a retail delta. Only
+            // one with retail flow has `retailSigners`, so any clean answer means it is supported.
+            if spec.retail_delta.is_some() {
+                let calldata =
+                    encode_calldata(RETAIL_SIGNERS_SIG, &[Value::Address(Address::zero())])?;
+                let answer = call_view(client, config.target, calldata, None, None)
+                    .await
+                    .ok();
+                if clean_bool(answer.as_deref()).is_none() {
+                    row.failures.push(format!(
+                        "this pair sets retail_delta, and retailSigners(0x0) on {:#x} did not \
+                         answer: either the PropAMM does not price retail flow, and would refuse \
+                         every update published with a retail delta (upgrade it, or remove \
+                         retail_delta), or the call itself failed",
+                        config.target
                     ));
                 }
             }
@@ -2034,6 +2057,43 @@ mod tests {
         assert_eq!(table_failures(&report), Vec::<String>::new());
     }
 
+    /// A pair with `retail_delta` fails on a target that does not answer `retailSigners` with
+    /// a clean bool, whether or not its vault could be read; a pair without one is not asked.
+    #[tokio::test]
+    async fn a_pair_with_a_retail_delta_fails_on_a_target_without_retail_flow() {
+        use crate::rpc_mock::MockRpc;
+        let rpc = MockRpc::spawn(100).await;
+        let without = one_pair_config(false);
+        let mut with = one_pair_config(false);
+        with.pairs[0].retail_delta = Some(crate::retail::RetailDelta::parse("0.0001").unwrap());
+        let retail_failures = |report: &Report| {
+            report.rows[0]
+                .failures
+                .iter()
+                .filter(|f| f.contains("retailSigners"))
+                .count()
+        };
+
+        let report = report_against(&rpc, &with).await;
+        assert_eq!(retail_failures(&report), 0, "{:?}", report.rows[0].failures);
+
+        let mut dirty = vec![0u8; 32];
+        dirty[0] = 1;
+        for ret in [Vec::new(), dirty, vec![0u8; 64]] {
+            rpc.set_retail_signers(ret.clone());
+            let report = report_against(&rpc, &with).await;
+            assert_eq!(retail_failures(&report), 1, "{}", hex::encode(&ret));
+            assert!(!report.ok());
+        }
+
+        rpc.set_revert("retailSigners(address)", Vec::new());
+        assert_eq!(retail_failures(&report_against(&rpc, &with).await), 1);
+        assert_eq!(retail_failures(&report_against(&rpc, &without).await), 0);
+
+        rpc.set_revert("pairVaults(uint256)", Vec::new());
+        assert_eq!(retail_failures(&report_against(&rpc, &with).await), 1);
+    }
+
     /// A vault balance, or the vault itself, that could not be read fails a pair with
     /// `size_charges`, whose bound it leaves unknown, and only warns for one without.
     #[tokio::test]
@@ -2245,7 +2305,7 @@ mod tests {
         assert_eq!(*lane, sym_custom.pairs[0].lane);
         assert_eq!(stored.block, 100);
         assert_eq!(*max_ts, U256::from(u64::MAX));
-        assert!(stored.table.unwrap().asymmetric());
+        assert!(stored.values.0.size_charges.unwrap().asymmetric());
 
         // Single-table PropAMM: answers `fills`, reverts `update` with UnsupportedUpdateFlags.
         let rpc = MockRpc::spawn(100).await;
@@ -2459,6 +2519,7 @@ mod tests {
         for (name, flag) in [
             ("FLAG_WIDE_MID", crate::update::FLAG_WIDE_MID),
             ("FLAG_SIZE_TABLE", crate::update::FLAG_SIZE_TABLE),
+            ("FLAG_RETAIL_DELTA", crate::update::FLAG_RETAIL_DELTA),
             ("FLAG_ASYM_TABLE", crate::update::FLAG_ASYM_TABLE),
         ] {
             assert_eq!(
@@ -2466,17 +2527,18 @@ mod tests {
                 [format!("uint256 constant {name} = {flag:#04x};")]
             );
         }
-        // The mask the contract takes is these three and nothing more, as the updater's is.
+        // The mask the contract takes is these four and nothing more, as the updater's is.
         assert_eq!(
             declarations(source, "constant SUPPORTED_FLAGS"),
             [
-                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;"
+                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;"
             ]
         );
         assert_eq!(
             crate::update::SUPPORTED_FLAGS,
             crate::update::FLAG_WIDE_MID
                 | crate::update::FLAG_SIZE_TABLE
+                | crate::update::FLAG_RETAIL_DELTA
                 | crate::update::FLAG_ASYM_TABLE
         );
         assert_eq!(
@@ -3146,7 +3208,7 @@ mod tests {
         let (plain, _) = runway_row(updater, Some(balance), Some(base_fee), UPDATE_GAS_LIMIT);
         assert_eq!(plain, Some(1_000));
         let table = crate::size_table::SizeCharges::parse("10:0, rest:5").unwrap();
-        let limit = crate::update::update_gas_limit(Some(&table));
+        let limit = crate::update::update_gas_limit(Some(&table), false);
         let (with_table, _) = runway_row(updater, Some(balance), Some(base_fee), limit);
         assert_eq!(with_table, Some(balance.as_u64() / (limit * 1_000_000_000)),);
         assert!(with_table < plain);
