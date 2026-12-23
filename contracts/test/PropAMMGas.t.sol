@@ -54,6 +54,13 @@ contract PropAMMGasTest is Quotes {
     /// header, two cold storage reads on the instance, plus the tokens' decimals and the vault's
     /// balance. A call out to a registry, the way an instance used to price, would not fit.
     uint256 constant QUOTE_BUDGET = 33_000;
+    /// What the updater's whole transaction for one pair may cost, with no size table or a
+    /// three-row one at a narrow mid: the 21,000 base, its calldata and the call.
+    /// PusherSignerNearlyDry prices every landed update at this much gas
+    /// (deploy/alerts/quote-updater.rules.yml; landing.rs pins the two together), so an update
+    /// of these shapes that grows past it is spending more than that page counts. A bigger
+    /// table, or a table and a wide mid, already costs more; the rule says so.
+    uint256 constant UPDATE_TX_GAS_BUDGET = 45_000;
 
     address owner = makeAddr("owner");
     address vault = makeAddr("vault");
@@ -191,9 +198,12 @@ contract PropAMMGasTest is Quotes {
     function test_gas_updateOnePair() public {
         _nextBlock();
         (uint256 header, uint256[] memory ext) = _quote(6e14, 1601e18);
+        uint64 ts = uint64(vm.getBlockTimestamp());
         vm.prank(updater);
-        propAmm.update(keys[0], header, uint64(vm.getBlockTimestamp()), ext, "");
-        vm.snapshotGasLastCall("update");
+        propAmm.update(keys[0], header, ts, ext, "");
+        uint256 used = vm.snapshotGasLastCall("update");
+        uint256 txGas = 21_000 + _calldataGas(abi.encodeCall(PropAMM.update, (keys[0], header, ts, ext, ""))) + used;
+        assertLt(txGas, UPDATE_TX_GAS_BUDGET, "an update transaction exceeds the gas the signer alert prices");
     }
 
     /// The same with a `mid` too wide for the header: one more slot written.
@@ -201,9 +211,19 @@ contract PropAMMGasTest is Quotes {
         _nextBlock();
         (uint256 header, uint256[] memory ext) = _quote(6e14, 1e40 + 1);
 
+        uint64 ts = uint64(vm.getBlockTimestamp());
         vm.prank(updater);
-        propAmm.update(keys[1], header, uint64(vm.getBlockTimestamp()), ext, "");
-        vm.snapshotGasLastCall("update_wideMid");
+        propAmm.update(keys[1], header, ts, ext, "");
+        uint256 used = vm.snapshotGasLastCall("update_wideMid");
+        uint256 txGas = 21_000 + _calldataGas(abi.encodeCall(PropAMM.update, (keys[1], header, ts, ext, ""))) + used;
+        assertLt(txGas, UPDATE_TX_GAS_BUDGET, "a wide-mid update transaction exceeds the gas the signer alert prices");
+    }
+
+    /// EIP-2028: 4 gas a zero byte, 16 a nonzero one.
+    function _calldataGas(bytes memory data) internal pure returns (uint256 gas) {
+        for (uint256 i = 0; i < data.length; i++) {
+            gas += data[i] == 0 ? 4 : 16;
+        }
     }
 
     /// Four pairs in one transaction, against four transactions of `update`: one proxy call and
@@ -233,9 +253,12 @@ contract PropAMMGasTest is Quotes {
     function test_gas_updateOnePairWithASizeTable() public {
         _nextBlock();
         (uint256 header, uint256[] memory ext) = _quoteWithTable(6e14, 1e18 + 1, _steps());
+        uint64 ts = uint64(vm.getBlockTimestamp());
         vm.prank(updater);
-        propAmm.update(keys[3], header, uint64(vm.getBlockTimestamp()), ext, "");
-        vm.snapshotGasLastCall("update_sizeTable");
+        propAmm.update(keys[3], header, ts, ext, "");
+        uint256 used = vm.snapshotGasLastCall("update_sizeTable");
+        uint256 txGas = 21_000 + _calldataGas(abi.encodeCall(PropAMM.update, (keys[3], header, ts, ext, ""))) + used;
+        assertLt(txGas, UPDATE_TX_GAS_BUDGET, "a size-table update transaction exceeds the gas the signer alert prices");
     }
 
     /// The most an update `quote-updater` sends can cost, for each gas limit it sets: a newly
