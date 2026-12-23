@@ -1,8 +1,8 @@
 //! A quote updater whose size charges follow the vault: `capped`, a fixed half-spread that
 //! buys the base at the pair's own size charges until the vault holds what the operator
 //! allows of it, and charges takers `over` for whatever would take it past. The table is
-//! computed on every tick, so a cheap row always ends where the room left does. A pair opts
-//! in with:
+//! computed on every tick, so a cheap row ends where the room left in the last vault reading
+//! does. A pair opts in with:
 //!
 //! ```toml
 //! size_charges = "10:0, 30:2, rest:5"   # what a fill pays while it stays under the cap
@@ -15,8 +15,14 @@
 //! ```
 //!
 //! It is a price, not a limit: a table cannot refuse a fill, so a taker who pays `over` goes
-//! past the cap. And it is as fresh as the vault reading it is computed from: a block's update
-//! signed before the last block's fill was read offers the same room again.
+//! past the cap. It is as fresh as the vault reading it is computed from: each block signed
+//! from the same reading (up to 60s old if reads fail) offers the same room again. Because a
+//! row's end is applied to the vault's live quote balance at the block's first fill, a
+//! quote-token top-up (especially onto a low or dust balance) or another pair on the same
+//! vault taking in that quote token before the next reading scales the cheap room
+//! proportionally — halt the pair before a large top-up. Two `capped` pairs sharing a vault
+//! and base across different quote tokens are counted separately on chain, so each offers its
+//! full room.
 
 use std::time::Duration;
 

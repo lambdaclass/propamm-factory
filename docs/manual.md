@@ -514,11 +514,17 @@ the room it is `rest:100`.
   one that does not read them reverts every update.
 - **It is a price, not a limit.** No table refuses a fill. A taker who pays `over` takes the
   vault past the cap.
-- **It is as old as the reading behind it.** The vault is read every 12 seconds, and a new
-  reading does not publish by itself: the next market move or block does. Inside one block the
-  contract carries the table on from fill to fill, so a second fill does not get the cheap row
-  again. The next block's update can still offer it, if it was computed before the vault was
-  read again, and the vault then passes the cap by up to that row.
+- **It is as old as the reading behind it, and expressed as a share of the vault.** The vault
+  is read every 12 seconds, and a new reading does not publish by itself: the next market move
+  or block does. Inside one block the contract carries the table on from fill to fill, so a
+  second fill does not get the cheap row again. Each later block quoted from the same reading
+  can still offer that room (`capped` accepts readings up to 60 seconds old if reads fail), so
+  the vault can pass the cap by up to that row per block. Because the contract applies the
+  row's share to the vault's live quote balance at the block's first fill, a quote-token top-up
+  (especially onto a low or dust balance) or another pair on the same vault taking in that
+  quote token before the next reading scales the cheap room proportionally — halt the pair
+  before a large top-up. Likewise, two `capped` pairs sharing a vault and base across different
+  quote tokens are counted separately on chain, so each offers its full room.
 - **A new table is a new update.** A table that changes is signed and sent even when the mid
   and spread did not move, and each of its words that changed costs about 2,800 gas more than one
   that did not.
