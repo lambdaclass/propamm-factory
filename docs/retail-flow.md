@@ -55,7 +55,7 @@ sequenceDiagram
    the most it may sell until the call returns.
 5. The Facilitator calls the PropAMM's ordinary `swap`.
 6. Inside `swap`, the PropAMM asks the Facilitator it has set `attestation()`.
-7. If the attestation covers the leg (same pair and direction, amount within `maxAmountIn`), the signer is trusted and the nonce is unspent, the swap is retail: the PropAMM spends the nonce, logs `RetailFill(signer, account, nonce, label)` and prices at the retail delta.
+7. If the attestation covers the leg (same pair and direction, amount within `maxAmountIn`), the signer is trusted and the nonce is unspent, the swap is retail: the PropAMM spends the nonce, logs `RetailFill(signer, account, nonce, label)` and prices at the retail delta. If the pair's quote carries no retail delta, the swap fills at `delta` like any other: no nonce is spent and no `RetailFill` is logged.
 8. The output goes from the PropAMM to the recipient, as in any swap.
 
 A quote works the same way, through `Facilitator.quote` or `Facilitator.quoteFillable`, and
@@ -193,9 +193,9 @@ published.
 
 Gas, measured with mock tokens:
 
-- On a PropAMM with no Facilitator set, a swap or a quote pays one more storage read.
-- With a Facilitator set, every swap and quote asks it, whoever the caller is: a static call to the Facilitator, which reverts when no attestation is up. Not measured yet.
-- A retail swap through `Facilitator.swap` costs about 133,800 gas, against about 67,100 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
+- On a PropAMM with no Facilitator set, a quote pays one more storage read. A swap pays a check for a retail delta, about 570 gas, and that same read if the pair's quote carries one.
+- With a Facilitator set, every quote asks it, and so does every swap on a pair whose quote carries a retail delta, whoever the caller is: a static call to the Facilitator, which reverts when no attestation is up. Not measured yet.
+- A retail swap through `Facilitator.swap` costs about 134,400 gas, against about 67,600 for a plain `swap`. The difference is taking the input from the user, recovering the signer, the PropAMM's question to the Facilitator, reading the retail delta, the nonce's storage word and one more log.
 - The retail delta rides in the price update the pair already sends, as one more `ext` word:
   an update with one costs about 19,400 gas, against about 13,900 without.
 

@@ -374,8 +374,9 @@ contract PropAMM is
     /// quote's retail delta in place of `delta` (see `_quoteOf`), spends the attestation's
     /// nonce and logs a `RetailFill`. Everything else about it is the
     /// same swap: the same push payment, the same checks and the same `Swapped`. An attestation
-    /// that does not make the swap retail is no error: the swap fills at `delta`, and
-    /// `minAmountOut` is what stands between the taker and a price it did not expect.
+    /// that does not make the swap retail, or a quote with no retail delta, is no error: the
+    /// swap fills at `delta` and no nonce is spent. `minAmountOut` is what stands between the
+    /// taker and a price it did not expect.
     function swap(
         address tokenIn,
         address tokenOut,
@@ -444,6 +445,8 @@ contract PropAMM is
         internal
         returns (bool retail)
     {
+        // With no retail delta published there is no retail price to give: the attestation is kept.
+        if (uint8(pairQuotes[_pairKey(tokenIn, tokenOut)].header >> 192) & FLAG_RETAIL_DELTA == 0) return false;
         address signer;
         address account;
         uint256 nonce;

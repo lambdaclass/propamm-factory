@@ -441,6 +441,20 @@ contract PropAMMRetailTest is Quotes {
         assertEq(out, plainOut);
     }
 
+    /// A swap under a quote with no retail delta fills like anyone else's and keeps the
+    /// attestation, which is good once a retail delta is published.
+    function test_aSwapWithoutARetailDeltaKeepsTheAttestation() public {
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        _publishWithoutRetail(DELTA);
+        _plain(user, recipient, 1e18, a, signature);
+        assertFalse(amm.retailNonceUsed(signer, 0));
+
+        _publish(DELTA, RETAIL);
+        _retail(user, recipient, 1e18, a, signature);
+        assertTrue(amm.retailNonceUsed(signer, 0));
+    }
+
     /// The flag tells a retail delta of zero from none at all.
     function test_aRetailDeltaOfZeroIsOne() public {
         _publish(DELTA, 0);

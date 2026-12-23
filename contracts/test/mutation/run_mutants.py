@@ -388,6 +388,13 @@ MUTANTS = [
         ("if (!retail || (msg.sender", "if ((msg.sender"),
     ),
     (
+        "retail: a swap with no retail delta published spends the nonce",
+        PROPAMM,
+        drop(
+            f"{I8}if (uint8(pairQuotes[_pairKey(tokenIn, tokenOut)].header >> 192) & FLAG_RETAIL_DELTA == 0) return false;\n"
+        ),
+    ),
+    (
         "retail: a caller other than the Facilitator may pay anyone",
         PROPAMM,
         (
