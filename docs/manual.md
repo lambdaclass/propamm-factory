@@ -399,7 +399,7 @@ It is never published above `delta`: in a block where `delta` comes in lower, as
 and `volatile` kinds can make it, retail pays that `delta`. The contract's fixed impact
 applies to retail fills as to any other.
 
-`retail_delta` is a floor, not a fixed value: when `mid` sits further than that from the market, retail pays that distance instead, up to `delta`. It does not widen with volatility: when `volatile` raises `delta`, retail stays where it was. The default limit on how far venues may disagree follows `delta`, so set `max_source_divergence` if retail needs a tighter one.
+`retail_delta` is a floor, not a fixed value: when `mid` sits further than that from the market, retail pays that distance instead, up to `delta`. It does not widen with volatility: when `volatile` raises `delta`, retail stays where it was. The default limit on how far venues may disagree follows `delta`, so it loosens when `volatile` raises `delta` while retail still pays its own small spread. A venue that froze can then move the price by more than retail pays without the quote being withdrawn. On a pair with two or more venues, set `max_source_divergence` along with `retail_delta` (see "Venues that disagree").
 
 A swap is retail when it comes through the Facilitator the PropAMM has set, directly or through the router, with an attestation behind it signed by a trusted key: one of the PropAMM's retail signers, or, if it has none, one on the Facilitator's list. The Facilitator is the contract the user calls. It checks that the attestation is for that user and that order, and the PropAMM asks it who signed. The owner adds its own signers, if it wants any, and then sets the Facilitator (zero turns retail flow off):
 
