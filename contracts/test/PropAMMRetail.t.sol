@@ -14,13 +14,19 @@ import {
     RetailSignerAlreadyAdded,
     NotRetailSigner,
     InvalidFacilitator,
-    FacilitatorAlreadyAdded,
-    NotFacilitator,
+    FacilitatorUnchanged,
     RetailDeltaAboveDelta,
     InvalidExtLength,
     InsufficientOutput
 } from "../src/PropAMM.sol";
-import {Facilitator, NoAttestation} from "../src/Facilitator.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {
+    Facilitator,
+    NoAttestation,
+    InvalidTrustedSigner,
+    TrustedSignerAlreadyAdded,
+    NotTrustedSigner
+} from "../src/Facilitator.sol";
 import {IFacilitator} from "../src/interfaces/IFacilitator.sol";
 import {IPropAMM} from "../src/interfaces/IPropAMM.sol";
 import {MockToken} from "./mocks/MockToken.sol";
@@ -35,6 +41,10 @@ contract ProbeAMM {
     address public signer;
     uint256 public nonce;
     bytes32 public label;
+    bool public trusted;
+    address public attestedIn;
+    address public attestedOut;
+    uint256 public maxAmountIn;
     uint256 public held;
 
     function swap(address tokenIn, address, uint256, uint256, address, uint256) external returns (uint256) {
@@ -54,8 +64,11 @@ contract ProbeAMM {
     }
 
     function _ask() internal {
-        try IFacilitator(msg.sender).attestation() returns (address a, address s, uint256 n, bytes32 l) {
+        try IFacilitator(msg.sender).attestation() returns (
+            address a, address s, uint256 n, bytes32 l, bool t, address i, address o, uint256 m
+        ) {
             (attested, account, signer, nonce, label) = (true, a, s, n, l);
+            (trusted, attestedIn, attestedOut, maxAmountIn) = (t, i, o, m);
         } catch {
             attested = false;
         }
@@ -95,6 +108,79 @@ contract StubFacilitator {
     }
 }
 
+/// Stands where the router would: quotes and swaps on the one propAMM it knows, as its caller,
+/// pulling the input from its own caller and pushing it to the propAMM. `payTo` makes it send
+/// the output somewhere other than where it was asked to, as a router that cheats would.
+/// `shortBy` makes it pull and sell less than it was asked to.
+contract MockRouter {
+    PropAMM immutable amm;
+    address public payTo;
+    uint256 public shortBy;
+
+    constructor(PropAMM amm_) {
+        amm = amm_;
+    }
+
+    function setPayTo(address payTo_) external {
+        payTo = payTo_;
+    }
+
+    function setShortBy(uint256 shortBy_) external {
+        shortBy = shortBy_;
+    }
+
+    function quoteV1(address tokenIn, address tokenOut, uint256 amount) external view returns (uint256, address) {
+        return (amm.quote(tokenIn, tokenOut, amount), address(amm));
+    }
+
+    function swapV1(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline
+    ) external payable returns (uint256, address) {
+        return _swap(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
+    }
+
+    function quoteVenueV1(address venue, address tokenIn, address tokenOut, uint256 amount)
+        external
+        view
+        returns (uint256, address)
+    {
+        require(venue == address(amm));
+        return (amm.quote(tokenIn, tokenOut, amount), venue);
+    }
+
+    function swapViaVenueV1(
+        address venue,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline
+    ) external payable returns (uint256, address) {
+        require(venue == address(amm));
+        return _swap(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline);
+    }
+
+    function _swap(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline
+    ) internal returns (uint256, address) {
+        uint256 pulled = amountIn - shortBy;
+        IERC20(tokenIn).transferFrom(msg.sender, address(amm), pulled);
+        address to = payTo == address(0) ? recipient : payTo;
+        return (amm.swap(tokenIn, tokenOut, pulled, amountOutMin, to, deadline), address(amm));
+    }
+}
+
 /// Retail flow: an update that carries a retail delta, the Facilitator that checks a venue's
 /// attestation against the swap it comes with, and the PropAMM that asks the Facilitator and
 /// prices by the answer. One WETH/USDT pair, a vault holding both.
@@ -113,6 +199,7 @@ contract PropAMMRetailTest is Quotes {
 
     address owner = makeAddr("owner");
     address updater = makeAddr("updater");
+    address facOwner = makeAddr("facilitator owner");
     address vault = makeAddr("vault");
     address recipient = makeAddr("recipient");
     address user = makeAddr("user");
@@ -135,11 +222,11 @@ contract PropAMMRetailTest is Quotes {
         MockToken(USDT).mint(vault, VAULT_USDT);
         MockToken(WETH).mint(vault, 40_000e18);
 
-        fac = new Facilitator();
+        fac = new Facilitator(facOwner);
         (signer, signerKey) = makeAddrAndKey("venue");
         vm.startPrank(owner);
         amm.addRetailSigner(signer);
-        amm.addFacilitator(address(fac));
+        amm.setFacilitator(address(fac));
         vm.stopPrank();
 
         _publish(DELTA, RETAIL);
@@ -350,6 +437,20 @@ contract PropAMMRetailTest is Quotes {
         assertEq(out, plainOut);
     }
 
+    /// A swap under a quote with no retail delta fills like anyone else's and keeps the
+    /// attestation, which is good once a retail delta is published.
+    function test_aSwapWithoutARetailDeltaKeepsTheAttestation() public {
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        _publishWithoutRetail(DELTA);
+        _plain(user, recipient, 1e18, a, signature);
+        assertFalse(amm.retailNonceUsed(signer, 0));
+
+        _publish(DELTA, RETAIL);
+        _retail(user, recipient, 1e18, a, signature);
+        assertTrue(amm.retailNonceUsed(signer, 0));
+    }
+
     /// The flag tells a retail delta of zero from none at all.
     function test_aRetailDeltaOfZeroIsOne() public {
         _publish(DELTA, 0);
@@ -473,7 +574,8 @@ contract PropAMMRetailTest is Quotes {
     function test_storage_retailSitsInItsNamespace() public {
         uint256 root = uint256(keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1))) & ~uint256(0xff);
         assertEq(vm.load(address(amm), keccak256(abi.encode(signer, root))), bytes32(uint256(1)));
-        assertEq(vm.load(address(amm), keccak256(abi.encode(address(fac), root + 2))), bytes32(uint256(1)));
+        assertEq(vm.load(address(amm), bytes32(root + 2)), bytes32(uint256(uint160(address(fac)))));
+        assertEq(vm.load(address(amm), bytes32(root + 3)), bytes32(uint256(1)));
 
         // Nonce 258 is bit 2 of word 1.
         _publish(DELTA, RETAIL);
@@ -647,7 +749,7 @@ contract PropAMMRetailTest is Quotes {
         fac.swap(address(amm), WETH, USDT, 4e18, 0, recipient, block.timestamp, a, signature);
     }
 
-    /// `swap` called by anyone else is priced as it always was, and nobody is asked anything.
+    /// `swap` called by anyone else fills at delta: the Facilitator has no attestation up.
     function test_aSwapFromAnyoneElseFillsAtDelta() public {
         MockToken(WETH).mint(address(amm), 4e18);
         vm.prank(user);
@@ -656,8 +758,8 @@ contract PropAMMRetailTest is Quotes {
 
     /// A Facilitator the instance has not been told to believe is anyone else: the same
     /// attestation, signed for it by the same venue, buys nothing through it.
-    function test_onlyAListedFacilitatorIsAsked() public {
-        Facilitator other = new Facilitator();
+    function test_onlyTheSetFacilitatorIsAsked() public {
+        Facilitator other = new Facilitator(facOwner);
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
         bytes memory signature = _sign(signerKey, address(other), a);
         uint256 plain = amm.quote(WETH, USDT, 4e18);
@@ -672,7 +774,7 @@ contract PropAMMRetailTest is Quotes {
         assertFalse(amm.retailNonceUsed(signer, 0));
 
         vm.prank(owner);
-        amm.addFacilitator(address(other));
+        amm.setFacilitator(address(other));
         plain = amm.quote(WETH, USDT, 4e18);
         vm.prank(user);
         assertGt(other.swap(address(amm), WETH, USDT, 4e18, 0, recipient, block.timestamp, a, signature), plain);
@@ -752,7 +854,7 @@ contract PropAMMRetailTest is Quotes {
         PropAMM second = _deploy();
         vm.startPrank(owner);
         second.addRetailSigner(signer);
-        second.addFacilitator(address(fac));
+        second.setFacilitator(address(fac));
         vm.stopPrank();
         _pushRetailQuote(second, updater, WETH, USDT, DELTA, RETAIL, MID);
 
@@ -791,6 +893,26 @@ contract PropAMMRetailTest is Quotes {
 
         a = _attestation(user, 0);
         _retail(1e18, a);
+    }
+
+    /// The Facilitator puts up no attestation for another pair, whatever the propAMM checks.
+    function test_theFacilitatorPutsUpNoAttestationForAnotherPair() public {
+        ProbeAMM probe = new ProbeAMM();
+        MockToken(WETH).mint(user, 2e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(fac), 2e18);
+
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        a.tokenIn = address(0xdead);
+        vm.prank(user);
+        fac.swap(address(probe), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, _sign(a));
+        assertFalse(probe.attested());
+
+        a = _attestation(user, 0);
+        a.tokenOut = address(0xdead);
+        vm.prank(user);
+        fac.swap(address(probe), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, _sign(a));
+        assertFalse(probe.attested());
     }
 
     function test_anAttestationExpires() public {
@@ -843,11 +965,11 @@ contract PropAMMRetailTest is Quotes {
     }
 
     /// An attestation is signed for one Facilitator on one chain, and is good nowhere else, even
-    /// where the same signer and both Facilitators are trusted.
+    /// where the same signer is trusted and the other Facilitator is the one set.
     function test_anAttestationIsForOneFacilitatorAndChain() public {
-        Facilitator other = new Facilitator();
+        Facilitator other = new Facilitator(facOwner);
         vm.prank(owner);
-        amm.addFacilitator(address(other));
+        amm.setFacilitator(address(other));
         assertNotEq(other.domainSeparator(), fac.domainSeparator());
 
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
@@ -859,6 +981,8 @@ contract PropAMMRetailTest is Quotes {
         vm.prank(user);
         assertEq(other.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature), plain);
 
+        vm.prank(owner);
+        amm.setFacilitator(address(fac));
         bytes32 here = fac.domainSeparator();
         vm.chainId(block.chainid + 1);
         assertNotEq(fac.domainSeparator(), here);
@@ -904,6 +1028,9 @@ contract PropAMMRetailTest is Quotes {
         assertEq(probe.signer(), signer);
         assertEq(probe.nonce(), 11);
         assertEq(probe.label(), LABEL);
+        assertEq(probe.attestedIn(), WETH);
+        assertEq(probe.attestedOut(), USDT);
+        assertEq(probe.maxAmountIn(), 10e18);
         assertEq(probe.held(), 3e18);
 
         vm.prank(user);
@@ -926,6 +1053,23 @@ contract PropAMMRetailTest is Quotes {
         fac.quote(address(probe), WETH, USDT, 1e18, recipient, a, signature);
         assertTrue(probe.attested());
         assertEq(probe.signer(), other);
+        assertFalse(probe.trusted());
+    }
+
+    /// `trusted` says whether the signer is on the Facilitator's own list.
+    function test_theFacilitatorReportsWhetherItTrustsTheSigner() public {
+        ProbeAMM probe = new ProbeAMM();
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        vm.prank(user);
+        fac.quote(address(probe), WETH, USDT, 1e18, recipient, a, signature);
+        assertFalse(probe.trusted());
+
+        vm.prank(facOwner);
+        fac.addTrustedSigner(signer);
+        vm.prank(user);
+        fac.quote(address(probe), WETH, USDT, 1e18, recipient, a, signature);
+        assertTrue(probe.trusted());
     }
 
     /// The account it reports is the one the attestation names, which need not be its caller.
@@ -993,6 +1137,14 @@ contract PropAMMRetailTest is Quotes {
         fac.quoteFillable(address(amm), WETH, USDT, 1e18, recipient, a, signature);
         vm.expectRevert(NoAttestation.selector);
         fac.attestation();
+        vm.prank(user);
+        fac.quoteV1(address(new MockRouter(amm)), WETH, USDT, 1e18, recipient, a, signature);
+        vm.expectRevert(NoAttestation.selector);
+        fac.attestation();
+        a = _attestation(user, 1);
+        _swapV1(new MockRouter(amm), user, user, 1e18, a, _sign(a));
+        vm.expectRevert(NoAttestation.selector);
+        fac.attestation();
     }
 
     /// The input is paid before the attestation is put up: a token that calls out while it moves
@@ -1049,6 +1201,49 @@ contract PropAMMRetailTest is Quotes {
         vm.prank(user);
         vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
         fac.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
+
+        address router = address(new MockRouter(amm));
+        ReentrantToken(WETH)
+            .arm(
+                address(fac), abi.encodeCall(IFacilitator.quoteV1, (router, WETH, USDT, 1e18, recipient, a, signature))
+            );
+        vm.prank(user);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        fac.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
+
+        ReentrantToken(WETH)
+            .arm(
+                address(fac),
+                abi.encodeCall(
+                    IFacilitator.swapV1, (router, WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature)
+                )
+            );
+        vm.prank(user);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        fac.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
+
+        ReentrantToken(WETH)
+            .arm(
+                address(fac),
+                abi.encodeCall(
+                    IFacilitator.quoteVenueV1, (router, address(amm), WETH, USDT, 1e18, recipient, a, signature)
+                )
+            );
+        vm.prank(user);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        fac.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
+
+        ReentrantToken(WETH)
+            .arm(
+                address(fac),
+                abi.encodeCall(
+                    IFacilitator.swapViaVenueV1,
+                    (router, address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature)
+                )
+            );
+        vm.prank(user);
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        fac.swap(address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
     }
 
     // ------------------------------------------------------------------
@@ -1058,14 +1253,27 @@ contract PropAMMRetailTest is Quotes {
     function _stub() internal returns (StubFacilitator stub) {
         stub = new StubFacilitator();
         vm.prank(owner);
-        amm.addFacilitator(address(stub));
+        amm.setFacilitator(address(stub));
+    }
+
+    /// What a Facilitator answers for an attestation of `signer_` selling up to 10 WETH for USDT.
+    function _answer(address account, address signer_, uint256 nonce, bool trusted)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encode(account, signer_, nonce, LABEL, trusted, WETH, USDT, uint256(10e18));
+    }
+
+    function _answer(address account, address signer_, uint256 nonce) internal pure returns (bytes memory) {
+        return _answer(account, signer_, nonce, false);
     }
 
     /// A Facilitator's answer is taken as it comes: it is trusted for the account and for the
-    /// signer, which is what listing one means.
-    function test_aListedFacilitatorsAnswerIsBelieved() public {
+    /// signer, which is what setting one means.
+    function test_theFacilitatorsAnswerIsBelieved() public {
         StubFacilitator stub = _stub();
-        stub.set(abi.encode(user, signer, uint256(9), LABEL), false);
+        stub.set(_answer(user, signer, 9), false);
         assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
 
         MockToken(WETH).mint(address(amm), 4e18);
@@ -1081,9 +1289,9 @@ contract PropAMMRetailTest is Quotes {
         StubFacilitator stub = _stub();
         uint256 plain = amm.quote(WETH, USDT, 4e18);
 
-        stub.set(abi.encode(user, signer, uint256(9), LABEL), true);
+        stub.set(_answer(user, signer, 9), true);
         assertEq(stub.quote(amm, WETH, USDT, 4e18), plain);
-        stub.set(abi.encode(user, signer, uint256(9)), false);
+        stub.set(abi.encode(user, signer, uint256(9), LABEL, false, WETH, USDT), false);
         assertEq(stub.quote(amm, WETH, USDT, 4e18), plain);
         stub.set("", false);
         assertEq(stub.quote(amm, WETH, USDT, 4e18), plain);
@@ -1099,7 +1307,7 @@ contract PropAMMRetailTest is Quotes {
     /// Facilitator with an attestation `swap` would take.
     function test_swapPullFillsAtDelta() public {
         StubFacilitator stub = _stub();
-        stub.set(abi.encode(user, signer, uint256(9), LABEL), false);
+        stub.set(_answer(user, signer, 9), false);
         MockToken(WETH).mint(address(stub), 4e18);
 
         vm.startPrank(address(stub));
@@ -1109,11 +1317,271 @@ contract PropAMMRetailTest is Quotes {
         assertFalse(amm.retailNonceUsed(signer, 9));
     }
 
-    /// A signer the instance does not trust, reported by a Facilitator it does.
+    /// A signer the instance does not trust, reported by a Facilitator it does. With signers of
+    /// its own, the instance's list is the only one that counts, whatever the Facilitator says.
     function test_aFacilitatorsWordForAnUntrustedSignerBuysNothing() public {
         StubFacilitator stub = _stub();
-        stub.set(abi.encode(user, stranger, uint256(9), LABEL), false);
+        stub.set(_answer(user, stranger, 9), false);
         assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
+        stub.set(_answer(user, stranger, 9, true), false);
+        assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
+    }
+
+    /// With no signers of its own, the instance goes by the Facilitator's `trusted`.
+    function test_withNoSignersOfItsOwnTheFacilitatorsWordCounts() public {
+        StubFacilitator stub = _stub();
+        vm.prank(owner);
+        amm.removeRetailSigner(signer);
+        assertEq(amm.retailSignerCount(), 0);
+
+        stub.set(_answer(user, stranger, 9, false), false);
+        assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, DELTA + _impact(4)));
+        stub.set(_answer(user, stranger, 9, true), false);
+        assertEq(stub.quote(amm, WETH, USDT, 4e18), _usdt(4, RETAIL + _impact(4)));
+    }
+
+    /// Another tokenIn, tokenOut or direction, or more than the attested amount, is priced at
+    /// `delta` even though the attestation is up.
+    function test_aSwapTheAttestationDoesNotCoverIsPricedAtDelta() public {
+        StubFacilitator stub = _stub();
+        uint256 plainBack = amm.quote(USDT, WETH, 6_400e6);
+        uint256 plainOne = amm.quote(WETH, USDT, 1e18);
+        uint256 plainOver = amm.quote(WETH, USDT, 10e18 + 1);
+
+        stub.set(_answer(user, signer, 9), false);
+        assertEq(stub.quote(amm, USDT, WETH, 6_400e6), plainBack);
+        assertEq(stub.quote(amm, WETH, USDT, 10e18 + 1), plainOver);
+        assertEq(stub.quote(amm, WETH, USDT, 10e18), _usdt(10, RETAIL + _impact(10)));
+
+        stub.set(abi.encode(user, signer, 9, LABEL, false, address(0xdead), USDT, uint256(10e18)), false);
+        assertEq(stub.quote(amm, WETH, USDT, 1e18), plainOne);
+        stub.set(abi.encode(user, signer, 9, LABEL, false, WETH, address(0xdead), uint256(10e18)), false);
+        assertEq(stub.quote(amm, WETH, USDT, 1e18), plainOne);
+    }
+
+    // ------------------------------------------------------------------
+    // Through the router
+    // ------------------------------------------------------------------
+
+    /// The router quotes the propAMM as its own caller, and the propAMM still finds the
+    /// attestation the Facilitator put up. The router asked directly quotes like anyone else.
+    function test_quoteV1ThroughTheRouterIsRetail() public {
+        MockRouter router = new MockRouter(amm);
+        (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
+        vm.prank(user);
+        (uint256 quoted, address venue) = fac.quoteV1(address(router), WETH, USDT, 4e18, user, a, signature);
+        assertEq(quoted, _usdt(4, RETAIL + _impact(4)));
+        assertEq(venue, address(amm));
+        assertFalse(amm.retailNonceUsed(signer, a.nonce));
+
+        (uint256 plain,) = router.quoteV1(WETH, USDT, 4e18);
+        assertEq(plain, _usdt(4, DELTA + _impact(4)));
+    }
+
+    /// An attestation that does not hold for the order is not put up for the router either.
+    function test_quoteV1WithAnAttestationThatDoesNotHoldIsPlain() public {
+        MockRouter router = new MockRouter(amm);
+        (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
+        vm.prank(stranger);
+        (uint256 quoted,) = fac.quoteV1(address(router), WETH, USDT, 4e18, stranger, a, signature);
+        assertEq(quoted, amm.quote(WETH, USDT, 4e18));
+    }
+
+    /// `caller` selling `amountIn` WETH through the Facilitator and `router`, the output going
+    /// to `to`.
+    function _swapV1(
+        MockRouter router,
+        address caller,
+        address to,
+        uint256 amountIn,
+        IFacilitator.RetailAttestation memory a,
+        bytes memory signature
+    ) internal returns (uint256 out) {
+        MockToken(WETH).mint(caller, amountIn);
+        vm.prank(caller);
+        MockToken(WETH).approve(address(fac), amountIn);
+        vm.prank(caller);
+        (out,) = fac.swapV1(address(router), WETH, USDT, amountIn, 0, to, block.timestamp, a, signature);
+    }
+
+    function test_swapV1ThroughTheRouterFillsAtTheRetailPrice() public {
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 7);
+        bytes memory signature = _sign(a);
+        uint256 quoted = _usdt(4, RETAIL + _impact(4));
+
+        MockToken(WETH).mint(user, 4e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(fac), 4e18);
+        vm.expectEmit(address(amm));
+        emit PropAMM.RetailFill(signer, user, 7, LABEL);
+        vm.expectEmit(address(amm));
+        emit IPropAMM.Swapped(address(router), WETH, USDT, 4e18, quoted, user);
+        vm.prank(user);
+        (uint256 out, address venue) =
+            fac.swapV1(address(router), WETH, USDT, 4e18, 0, user, block.timestamp, a, signature);
+
+        assertEq(out, quoted);
+        assertEq(venue, address(amm));
+        assertEq(MockToken(USDT).balanceOf(user), quoted);
+        assertTrue(amm.retailNonceUsed(signer, 7));
+        // Nothing stays on the way, and the router keeps no approval.
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+    }
+
+    /// The router is not the Facilitator, so the propAMM requires the output to go to the
+    /// attested account: a user who calls with their own attestation and sends the output
+    /// elsewhere fills at `delta` through the router.
+    function test_throughTheRouterTheOutputMustGoToTheAccount() public {
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        uint256 plain = amm.quote(WETH, USDT, 1e18);
+        assertEq(_swapV1(router, user, recipient, 1e18, a, signature), plain);
+        assertFalse(amm.retailNonceUsed(signer, 0));
+        // Paid by someone else, to the account, it is retail.
+        assertGt(_swapV1(router, stranger, user, 1e18, a, signature), plain);
+    }
+
+    /// Through the router, a quote is what the swap fills at: the retail price when the output
+    /// goes to the account, `delta` when the account only calls.
+    function test_throughTheRouterTheQuoteIsWhatTheSwapGets() public {
+        assertEq(_quoteThenSwapV1(user, 0), _usdt(4, RETAIL + _impact(4)));
+        assertEq(_quoteThenSwapV1(recipient, 1), _usdt(4, DELTA + _impact(4)));
+        assertEq(_quoteThenSwapViaVenueV1(user, 2), _usdt(4, RETAIL + _impact(4)));
+        assertEq(_quoteThenSwapViaVenueV1(recipient, 3), _usdt(4, DELTA + _impact(4)));
+    }
+
+    /// `user` quotes and then swaps 4 WETH through the router under their own attestation, the
+    /// output going to `to`. Undone afterwards, so each call starts from the same vault.
+    function _quoteThenSwapV1(address to, uint256 nonce) internal returns (uint256 quoted) {
+        uint256 snapshot = vm.snapshotState();
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, nonce);
+        bytes memory signature = _sign(a);
+        vm.prank(user);
+        (quoted,) = fac.quoteV1(address(router), WETH, USDT, 4e18, to, a, signature);
+        assertEq(_swapV1(router, user, to, 4e18, a, signature), quoted);
+        vm.revertToState(snapshot);
+    }
+
+    /// The same, on the venue the user picks.
+    function _quoteThenSwapViaVenueV1(address to, uint256 nonce) internal returns (uint256 quoted) {
+        uint256 snapshot = vm.snapshotState();
+        address router = address(new MockRouter(amm));
+        IFacilitator.RetailAttestation memory a = _attestation(user, nonce);
+        bytes memory signature = _sign(a);
+        MockToken(WETH).mint(user, 4e18);
+        vm.startPrank(user);
+        MockToken(WETH).approve(address(fac), 4e18);
+        (quoted,) = fac.quoteVenueV1(router, address(amm), WETH, USDT, 4e18, to, a, signature);
+        (uint256 out,) =
+            fac.swapViaVenueV1(router, address(amm), WETH, USDT, 4e18, 0, to, block.timestamp, a, signature);
+        vm.stopPrank();
+        assertEq(out, quoted);
+        vm.revertToState(snapshot);
+    }
+
+    /// A router that pays itself, or anyone but the account, while the attestation is up
+    /// gets the price everyone else gets, and leaves the nonce for the user.
+    function test_aRouterThatPaysSomeoneElseGetsNoRetail() public {
+        MockRouter router = new MockRouter(amm);
+        router.setPayTo(stranger);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        uint256 plain = amm.quote(WETH, USDT, 1e18);
+        assertEq(_swapV1(router, user, user, 1e18, a, signature), plain);
+        assertEq(MockToken(USDT).balanceOf(stranger), plain);
+        assertFalse(amm.retailNonceUsed(signer, 0));
+    }
+
+    /// The venue the caller picks is quoted at the retail price, as `quoteV1` quotes the best one.
+    function test_quoteVenueV1ThroughTheRouterIsRetail() public {
+        MockRouter router = new MockRouter(amm);
+        (IFacilitator.RetailAttestation memory a, bytes memory signature) = _forQuote(WETH, USDT, 4e18);
+        vm.prank(user);
+        (uint256 quoted, address venue) =
+            fac.quoteVenueV1(address(router), address(amm), WETH, USDT, 4e18, user, a, signature);
+        assertEq(quoted, _usdt(4, RETAIL + _impact(4)));
+        assertEq(venue, address(amm));
+        assertFalse(amm.retailNonceUsed(signer, a.nonce));
+        vm.expectRevert(NoAttestation.selector);
+        fac.attestation();
+    }
+
+    function test_swapViaVenueV1ThroughTheRouterFillsAtTheRetailPrice() public {
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 7);
+        bytes memory signature = _sign(a);
+        uint256 quoted = _usdt(4, RETAIL + _impact(4));
+
+        MockToken(WETH).mint(user, 4e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(fac), 4e18);
+        vm.expectEmit(address(amm));
+        emit PropAMM.RetailFill(signer, user, 7, LABEL);
+        vm.prank(user);
+        (uint256 out, address venue) =
+            fac.swapViaVenueV1(address(router), address(amm), WETH, USDT, 4e18, 0, user, block.timestamp, a, signature);
+
+        assertEq(out, quoted);
+        assertEq(venue, address(amm));
+        assertEq(MockToken(USDT).balanceOf(user), quoted);
+        assertTrue(amm.retailNonceUsed(signer, 7));
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+        vm.expectRevert(NoAttestation.selector);
+        fac.attestation();
+    }
+
+    /// A router that pulls less than it was approved for keeps no approval, and what it left
+    /// goes back to the caller, not to the recipient.
+    function test_aRouterThatPullsLessKeepsNoApprovalAndTheRestGoesBack() public {
+        MockRouter router = new MockRouter(amm);
+        router.setShortBy(1);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        _swapV1(router, user, recipient, 1e18, a, _sign(a));
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+        assertEq(MockToken(WETH).balanceOf(user), 1);
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
+
+        a = _attestation(user, 1);
+        bytes memory signature = _sign(a);
+        MockToken(WETH).mint(user, 1e18);
+        vm.startPrank(user);
+        MockToken(WETH).approve(address(fac), 1e18);
+        fac.swapViaVenueV1(address(router), address(amm), WETH, USDT, 1e18, 0, recipient, block.timestamp, a, signature);
+        vm.stopPrank();
+        assertEq(MockToken(WETH).allowance(address(fac), address(router)), 0);
+        assertEq(MockToken(WETH).balanceOf(user), 2);
+        assertEq(MockToken(WETH).balanceOf(address(fac)), 0);
+    }
+
+    /// The router called directly, with no attestation up, fills like anyone else.
+    function test_theRouterCalledDirectlyFillsAtDelta() public {
+        MockRouter router = new MockRouter(amm);
+        uint256 plain = amm.quote(WETH, USDT, 1e18);
+        MockToken(WETH).mint(user, 1e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(router), 1e18);
+        vm.prank(user);
+        (uint256 out,) = router.swapV1(WETH, USDT, 1e18, 0, user, block.timestamp);
+        assertEq(out, plain);
+    }
+
+    function test_swapV1TakesTheInputFromItsCaller() public {
+        MockRouter router = new MockRouter(amm);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        MockToken(WETH).mint(user, 1e18);
+        vm.prank(user);
+        MockToken(WETH).approve(address(fac), 1e18 - 1);
+        vm.prank(user);
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, address(fac), 1e18 - 1, 1e18)
+        );
+        fac.swapV1(address(router), WETH, USDT, 1e18, 0, user, block.timestamp, a, signature);
     }
 
     // ------------------------------------------------------------------
@@ -1170,59 +1638,108 @@ contract PropAMMRetailTest is Quotes {
         _retail(user, recipient, 1e18, a, signature);
     }
 
-    function test_onlyTheOwnerManagesFacilitators() public {
-        Facilitator other = new Facilitator();
+    function test_onlyTheOwnerSetsTheFacilitator() public {
+        Facilitator other = new Facilitator(facOwner);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, stranger));
-        amm.addFacilitator(address(other));
-        vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, stranger));
-        amm.removeFacilitator(address(fac));
-        assertTrue(amm.facilitators(address(fac)));
-        assertFalse(amm.facilitators(address(other)));
+        amm.setFacilitator(address(other));
+        assertEq(amm.retailFacilitator(), address(fac));
     }
 
-    function test_addingAndRemovingAFacilitatorLogsOnlyRealChanges() public {
-        Facilitator other = new Facilitator();
+    function test_settingTheFacilitatorLogsOnlyRealChanges() public {
+        Facilitator other = new Facilitator(facOwner);
         vm.startPrank(owner);
-        // An address with no code could not answer.
+        // An address with no code.
         vm.expectRevert(abi.encodeWithSelector(InvalidFacilitator.selector, stranger));
-        amm.addFacilitator(stranger);
-        vm.expectRevert(abi.encodeWithSelector(FacilitatorAlreadyAdded.selector, address(fac)));
-        amm.addFacilitator(address(fac));
-        vm.expectRevert(abi.encodeWithSelector(NotFacilitator.selector, address(other)));
-        amm.removeFacilitator(address(other));
+        amm.setFacilitator(stranger);
+        vm.expectRevert(abi.encodeWithSelector(FacilitatorUnchanged.selector, address(fac)));
+        amm.setFacilitator(address(fac));
 
         vm.expectEmit(address(amm));
-        emit PropAMM.FacilitatorAdded(address(other));
-        amm.addFacilitator(address(other));
-        assertTrue(amm.facilitators(address(other)));
+        emit PropAMM.FacilitatorChanged(address(other));
+        amm.setFacilitator(address(other));
+        assertEq(amm.retailFacilitator(), address(other));
         vm.expectEmit(address(amm));
-        emit PropAMM.FacilitatorRemoved(address(other));
-        amm.removeFacilitator(address(other));
-        assertFalse(amm.facilitators(address(other)));
+        emit PropAMM.FacilitatorChanged(address(0));
+        amm.setFacilitator(address(0));
+        assertEq(amm.retailFacilitator(), address(0));
+        vm.expectRevert(abi.encodeWithSelector(FacilitatorUnchanged.selector, address(0)));
+        amm.setFacilitator(address(0));
         vm.stopPrank();
     }
 
-    /// A removed Facilitator's swaps fill like anyone else's.
-    function test_aRemovedFacilitatorIsNoLongerAsked() public {
+    /// With no Facilitator set, its swaps fill like anyone else's.
+    function test_anUnsetFacilitatorIsNoLongerAsked() public {
         IFacilitator.RetailAttestation memory a = _attestation(user, 0);
         bytes memory signature = _sign(a);
         vm.prank(owner);
-        amm.removeFacilitator(address(fac));
+        amm.setFacilitator(address(0));
         _plain(user, recipient, 1e18, a, signature);
 
         vm.prank(owner);
-        amm.addFacilitator(address(fac));
+        amm.setFacilitator(address(fac));
         _retail(user, recipient, 1e18, a, signature);
     }
 
-    /// Retail state lives at its ERC-7201 location, worked out here from the namespace id.
-    function test_retailStateLivesAtItsNamespace() public view {
-        bytes32 location =
-            keccak256(abi.encode(uint256(keccak256("propamm.storage.Retail")) - 1)) & ~bytes32(uint256(0xff));
-        // `signers` is the struct's first field and `facilitators` its third.
-        assertEq(vm.load(address(amm), keccak256(abi.encode(signer, location))), bytes32(uint256(1)));
-        assertEq(vm.load(address(amm), keccak256(abi.encode(address(fac), uint256(location) + 2))), bytes32(uint256(1)));
+    function test_theSignerCountFollowsAddsAndRemoves() public {
+        assertEq(amm.retailSignerCount(), 1);
+        vm.startPrank(owner);
+        amm.addRetailSigner(stranger);
+        assertEq(amm.retailSignerCount(), 2);
+        amm.removeRetailSigner(signer);
+        amm.removeRetailSigner(stranger);
+        assertEq(amm.retailSignerCount(), 0);
+        vm.stopPrank();
+    }
+
+    /// An instance with no signers of its own goes by the Facilitator's list, and stops going
+    /// by it as soon as it has one.
+    function test_withNoSignersOfItsOwnTheFacilitatorsListCounts() public {
+        vm.prank(owner);
+        amm.removeRetailSigner(signer);
+        IFacilitator.RetailAttestation memory a = _attestation(user, 0);
+        bytes memory signature = _sign(a);
+        _plain(user, recipient, 1e18, a, signature);
+
+        vm.prank(facOwner);
+        fac.addTrustedSigner(signer);
+        _retail(user, recipient, 1e18, a, signature);
+
+        vm.prank(owner);
+        amm.addRetailSigner(stranger);
+        a = _attestation(user, 1);
+        _plain(user, recipient, 1e18, a, _sign(a));
+    }
+
+    function test_onlyTheFacilitatorsOwnerManagesItsSigners() public {
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        fac.addTrustedSigner(signer);
+        vm.prank(facOwner);
+        fac.addTrustedSigner(signer);
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        fac.removeTrustedSigner(signer);
+        assertTrue(fac.trustedSigners(signer));
+    }
+
+    function test_addingAndRemovingATrustedSignerLogsOnlyRealChanges() public {
+        vm.startPrank(facOwner);
+        vm.expectRevert(InvalidTrustedSigner.selector);
+        fac.addTrustedSigner(address(0));
+        vm.expectRevert(abi.encodeWithSelector(NotTrustedSigner.selector, signer));
+        fac.removeTrustedSigner(signer);
+
+        vm.expectEmit(address(fac));
+        emit Facilitator.TrustedSignerAdded(signer);
+        fac.addTrustedSigner(signer);
+        assertTrue(fac.trustedSigners(signer));
+        vm.expectRevert(abi.encodeWithSelector(TrustedSignerAlreadyAdded.selector, signer));
+        fac.addTrustedSigner(signer);
+        vm.expectEmit(address(fac));
+        emit Facilitator.TrustedSignerRemoved(signer);
+        fac.removeTrustedSigner(signer);
+        assertFalse(fac.trustedSigners(signer));
+        vm.stopPrank();
     }
 }
