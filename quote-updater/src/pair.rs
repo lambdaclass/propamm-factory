@@ -228,14 +228,15 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// What every update this pair sends to `target` is signed with: its lane and its size
-    /// table, which both send paths take from here.
+    /// What every update this pair sends to `target` is signed with: its lane, its size table
+    /// and its retail delta, which both send paths take from here.
     pub(crate) fn update_params(&self, target: Address, chain_id: u64) -> UpdateParams {
         UpdateParams {
             target,
             lane: self.pair.lane,
             chain_id,
             size_table: self.values.size_table(),
+            retail_delta: self.values.retail_delta(),
         }
     }
 }
@@ -612,6 +613,13 @@ pub(crate) async fn build_live(
     // Both sides' kinds, for `guards{pair,kind}` and the removal that retires it.
     let mut guard_kinds = guard_kinds;
     guard_kinds.extend(quote_guards.iter().map(|guard| guard.kind));
+    if let Some(retail) = &resolved.retail_delta {
+        tracing::info!(
+            "[{}] retail delta, the half-spread attested retail flow pays: {}",
+            resolved.pair.label,
+            retail.describe()
+        );
+    }
     if let Some(table) = &resolved.size_table {
         let base = if table.asymmetric() {
             format!(" (the base is token{})", u8::from(resolved.invert))
@@ -626,6 +634,7 @@ pub(crate) async fn build_live(
     }
     let values = values
         .with_guards(latch.clone(), quote_guards)
+        .with_retail_delta(resolved.retail_delta)
         .with_size_table(resolved.size_table.clone().map(Arc::new));
     Ok(Built {
         live: Live {
@@ -1436,6 +1445,7 @@ mod tests {
                 pricing: config::PricingSpec::fixed_for_tests("1", "0.99995"),
                 feeds: None,
                 invert: false,
+                retail_delta: None,
                 size_table,
                 breaker: None,
                 guards: Vec::new(),
@@ -1517,6 +1527,7 @@ mod tests {
             pricing: config::PricingSpec::fixed_for_tests("1", "0"),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),

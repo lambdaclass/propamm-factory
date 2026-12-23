@@ -95,7 +95,7 @@ pub(crate) async fn push_update(
             live.pair.signer.address(),
             balance,
             Some(U256::from(parent_base_fee)),
-            update::update_gas_limit(live.values.size_table().as_deref()),
+            update::update_gas_limit(params.size_table.as_deref(), params.retail_delta.is_some()),
         );
         if let Some(alert) = check.alert {
             tracing::warn!("[{}] {alert}", live.pair.label);
@@ -133,7 +133,8 @@ pub(crate) async fn push_update(
     }
 
     let quote_id = opts.quote_id.then(quote_id::mint);
-    let calldata = update::update_calldata(&params, &stamp, delta, mid, quote_id)?;
+    let values = update::quote_values(params.retail_delta, priced)?;
+    let calldata = update::update_calldata(&params, &stamp, values, quote_id)?;
     // Nonce from the pending block, not latest (the SDK's default): the pool can hold
     // queued transactions from this account (an earlier tick's, or a user's on the
     // no-mining anvil), and the latest-block count would reuse their nonce and collide.
@@ -192,14 +193,7 @@ pub(crate) async fn push_update(
     // plain `?` throughout; the one classification point below is what makes a future `?`
     // added inside it safe by default (`NodePush::Failed`) instead of silently uncounted.
     if let Err(err) = confirm_and_verify(
-        client,
-        live,
-        opts,
-        &params,
-        tx_hash,
-        &stamp,
-        (delta, mid),
-        quote_id,
+        client, live, opts, &params, tx_hash, &stamp, values, quote_id,
     )
     .await
     {
@@ -264,7 +258,7 @@ async fn confirm_and_verify(
     params: &UpdateParams,
     tx_hash: H256,
     stamp: &UpdateStamp,
-    (delta, mid): (U256, U256),
+    values: update::QuoteValues,
     quote_id: Option<u64>,
 ) -> Result<()> {
     let label = &live.pair.label;
@@ -307,8 +301,7 @@ async fn confirm_and_verify(
     let got = update::decode_quote(header, &ext);
     let want = Some(update::StoredQuote {
         block: stamp.block,
-        delta,
-        mid,
+        values,
         table: params.size_table.as_deref().cloned(),
     });
     if got != want {
@@ -327,11 +320,13 @@ async fn confirm_and_verify(
     // in the function that nothing else enforces the ordering.
     live.metrics.node_pushes(NodePush::Landed).inc();
     let id = quote_id.map_or(String::new(), |id| format!(" quote_id {id:#x}"));
+    let (delta, mid, retail_delta) = values;
+    let retail = retail_delta.map_or(String::new(), |retail| format!(", retail delta {retail}"));
     let table = params.size_table.as_ref().map_or(String::new(), |table| {
         format!(" size charges {}", table.describe())
     });
     tracing::info!(
-        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid} for block {}{table}{id}",
+        "[{label}] verified via latestQuote on {:#x}: lane {} -> delta {delta}, mid {mid}{retail} for block {}{table}{id}",
         params.target,
         params.lane,
         stamp.block
@@ -416,6 +411,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.000000000000000001"),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),
@@ -496,6 +492,7 @@ mod tests {
             pricing: PricingSpec::fixed_for_tests("1", "0.0001"),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: Some(table.clone()),
             breaker: None,
             guards: Vec::new(),
@@ -534,7 +531,10 @@ mod tests {
         let sent = rpc.raw_transactions();
         assert_eq!(sent.len(), 1, "{err:#}");
         let stamped = update::stamped(&sent[0]);
-        assert_eq!(stamped.gas_limit, update::update_gas_limit(Some(&table)));
+        assert_eq!(
+            stamped.gas_limit,
+            update::update_gas_limit(Some(&table), false)
+        );
         assert!(stamped.gas_limit > update::UPDATE_GAS_LIMIT);
         assert_eq!(stamped.table, Some(table));
     }
@@ -566,6 +566,7 @@ mod tests {
             pricing: PricingSpec::for_tests("low", &[]),
             feeds: None,
             invert: false,
+            retail_delta: None,
             size_table: None,
             breaker: None,
             guards: Vec::new(),

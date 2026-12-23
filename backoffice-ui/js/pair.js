@@ -42,6 +42,15 @@ const SOURCE_FIELDS = [
       "half-spread being published, and no less than 0.0005",
   ],
   [
+    "retail_delta",
+    "0.0002",
+    "the half-spread retail flow pays in place of the spread everyone else pays, as a fraction " +
+      "of the price: a swap is retail when it comes through a Facilitator the PropAMM lists " +
+      "with an attestation signed by one of its retail signers. Never published above the " +
+      "spread itself. Blank is off: retail pays the same; needs a PropAMM that prices retail " +
+      "flow",
+  ],
+  [
     "size_charges",
     "10:0, 30:2, rest:5",
     "what a fill pays on top of the spread for its size, as percent:bps rows of the vault: up " +

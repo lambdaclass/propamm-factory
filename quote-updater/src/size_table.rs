@@ -18,8 +18,8 @@
 //!
 //! A pair may charge each side its own table (`size_charges_selling_base`,
 //! `size_charges_buying_base`): the update then also sets `FLAG_ASYM_TABLE`, and the second
-//! side's table follows the first's. One table covers takers selling token0, the other takers
-//! selling token1 ([`SizeCharges`]).
+//! side's table follows the first's, and the retail delta when there is one. One table covers
+//! takers selling token0, the other takers selling token1 ([`SizeCharges`]).
 
 use ethrex_common::U256;
 use eyre::{Result, WrapErr, ensure};
@@ -91,7 +91,7 @@ impl SizeCharges {
         let charges = SizeCharges {
             sides: [side0, side1],
         };
-        let words = charges.words().len();
+        let words = charges.word_count();
         ensure!(
             words <= MAX_WORDS,
             "the two sides' tables take {words} words together, more than the {MAX_WORDS} a \
@@ -107,32 +107,20 @@ impl SizeCharges {
         self.sides[0] != self.sides[1]
     }
 
-    /// The words the update's `ext` carries: the first table's, then, when the sides differ,
-    /// the second's.
-    pub(crate) fn words(&self) -> Vec<U256> {
-        let mut words = self.sides[0].words();
-        if self.asymmetric() {
-            words.extend(self.sides[1].words());
-        }
-        words
+    /// The words of the first table, and of the second, none when both sides pay one. An
+    /// update's `ext` carries the retail delta between them.
+    pub(crate) fn words(&self) -> [Vec<U256>; 2] {
+        let second = if self.asymmetric() {
+            self.sides[1].words()
+        } else {
+            Vec::new()
+        };
+        [self.sides[0].words(), second]
     }
 
-    /// The charges at the start of `words` as `PropAMM` reads them, two tables under
-    /// `asymmetric`, and the words they take; `None` for any this updater never publishes: a
-    /// table [`SizeTable::from_words`] refuses, two equal tables under `FLAG_ASYM_TABLE`, which
-    /// it publishes as one, or two past [`MAX_WORDS`].
-    pub(crate) fn from_words(words: &[U256], asymmetric: bool) -> Option<(SizeCharges, usize)> {
-        let (first, len) = SizeTable::from_words(words)?;
-        if !asymmetric {
-            return Some((SizeCharges::both(first), len));
-        }
-        let (second, more) = SizeTable::from_words(&words[len..])?;
-        (first != second && len + more <= MAX_WORDS).then_some((
-            SizeCharges {
-                sides: [first, second],
-            },
-            len + more,
-        ))
+    /// How many words the pair's tables take in an update.
+    pub(crate) fn word_count(&self) -> usize {
+        self.words().iter().map(Vec::len).sum()
     }
 
     /// The most any part of a fill pays on top of `delta`, on either side.
@@ -589,39 +577,25 @@ mod tests {
         SizeCharges::by_side(table(side0), table(side1)).unwrap()
     }
 
-    /// Two different tables ride one after the other, side 0's first, and read back only as
-    /// this updater publishes them: under `FLAG_ASYM_TABLE` and different. Two equal tables
-    /// are one table, published once.
+    /// Two different tables are published both, side 0's first; two equal tables are one table,
+    /// published once.
     #[test]
-    fn a_table_per_side_rides_side_zero_first_and_reads_back_only_as_published() {
+    fn a_table_per_side_is_published_side_zero_first() {
         let charges = by_side("10:0, 30:2, rest:5", "rest:3");
         assert!(charges.asymmetric());
-        let words = charges.words();
         assert_eq!(
-            words,
-            [table("10:0, 30:2, rest:5").words(), table("rest:3").words()].concat()
+            charges.words(),
+            [table("10:0, 30:2, rest:5").words(), table("rest:3").words()]
         );
-        assert_eq!(
-            SizeCharges::from_words(&words, true),
-            Some((charges.clone(), 2))
-        );
-        // Read as one table, the first is all there is, and the second word is left over.
-        assert_eq!(
-            SizeCharges::from_words(&words, false),
-            Some((SizeCharges::parse("10:0, 30:2, rest:5").unwrap(), 1))
-        );
-        assert_eq!(SizeCharges::from_words(&words[..1], true), None);
         // The other way round is another pair of tables.
         let swapped = by_side("rest:3", "10:0, 30:2, rest:5");
         assert_ne!(swapped, charges);
-        assert_eq!(swapped.words()[0], table("rest:3").words()[0]);
+        assert_eq!(swapped.words()[0], table("rest:3").words());
 
         let same = by_side("rest:3", "rest:3");
         assert!(!same.asymmetric());
         assert_eq!(same, SizeCharges::parse("rest:3").unwrap());
-        assert_eq!(same.words(), table("rest:3").words());
-        let twice = [table("rest:3").words(), table("rest:3").words()].concat();
-        assert_eq!(SizeCharges::from_words(&twice, true), None);
+        assert_eq!(same.words(), [table("rest:3").words(), Vec::new()]);
     }
 
     /// Both sides' tables fit three words together, like one table's eighteen rows.
@@ -633,19 +607,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        assert_eq!(by_side(&rows(6), &rows(12)).words().len(), 3);
-        assert_eq!(by_side(&rows(12), &rows(6)).words().len(), 3);
+        assert_eq!(by_side(&rows(6), &rows(12)).word_count(), 3);
+        assert_eq!(by_side(&rows(12), &rows(6)).word_count(), 3);
         let err = format!(
             "{:#}",
             SizeCharges::by_side(table(&rows(7)), table(&rows(12))).unwrap_err()
         );
         assert!(err.contains("take 4 words together"), "{err}");
         // Equal, they are one table: eighteen rows, three words.
-        assert_eq!(by_side(&rows(18), &rows(18)).words().len(), 3);
-
-        let four = [table(&rows(7)).words(), table(&rows(12)).words()].concat();
-        assert_eq!(four.len(), 4);
-        assert_eq!(SizeCharges::from_words(&four, true), None);
+        assert_eq!(by_side(&rows(18), &rows(18)).word_count(), 3);
     }
 
     /// The spread check holds `delta` below a unit beside either side's top charge, and the

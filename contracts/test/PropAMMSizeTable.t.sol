@@ -671,6 +671,23 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
     }
 
+    /// The same vector with a retail delta of 1 bp, its word between the two tables, byte for byte
+    /// as `quote-updater/src/update.rs` encodes it. Each side still prices from its own table.
+    function test_vectors_tablePerSideAndRetailDelta() public {
+        vm.roll(24_000_000);
+        uint256 header = 0x0000016e3600010e0001c6bf526340000000000000000056bc75e2d631000000;
+        uint256[] memory ext = new uint256[](3);
+        ext[0] = 0x000300000000000000000000000000000000000001f4493e0000c8186a000000;
+        ext[1] = 0x00000000000000000000000000000000000000000000000000005af3107a4000;
+        ext[2] = 0x000100000000000000000000000000000000000000000000000000000000012c;
+        _send(wethUsdt, header, ext);
+        (uint256 storedHeader, uint256[] memory stored) = amm.latestQuote(wethUsdt);
+        assertEq(storedHeader, header, "header");
+        assertEq(stored, ext, "ext");
+        assertEq(amm.quote(WETH, USDT, 8_000e18), _usdt(8_000, DELTA + 1e14));
+        assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
+    }
+
     /// Takers selling token0 (WETH here) pay the first table, takers selling token1 the second.
     function test_asym_eachSideReadsItsOwnTable() public {
         _publishBySide(DELTA, _steps(), _flat(300));
@@ -771,12 +788,11 @@ contract PropAMMSizeTableTest is Quotes {
     }
 
     /// `FLAG_ASYM_TABLE` adds a table to `FLAG_SIZE_TABLE`'s; alone it is a flag this
-    /// implementation cannot price. `0x04` is reserved and refused too.
+    /// implementation cannot price, beside a retail delta too.
     function test_asym_refusesASecondTableWithoutAFirst() public {
         uint256[] memory words = _tableWords(_steps());
         _expectFlagsRefused(FLAG_ASYM_TABLE, words);
-        _expectFlagsRefused(FLAG_SIZE_TABLE | 0x04, words);
-        _expectFlagsRefused(FLAG_SIZE_TABLE | 0x04 | FLAG_ASYM_TABLE, _concat(words, words));
+        _expectFlagsRefused(FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE, _concat(new uint256[](1), words));
     }
 
     /// The second table is checked as the first is: its count, its rows, its top charge with
@@ -839,19 +855,20 @@ contract PropAMMSizeTableTest is Quotes {
         assertEq(amm.quote(USDT, WETH, 12_800_000e6), _weth(8_000, DELTA + 3e14));
     }
 
-    /// Of every flags byte, the update takes exactly the wide `mid`, one table, and a table per
-    /// side beside one, in any mix with each other, and refuses the rest before reading `ext`.
+    /// Of every flags byte, the update takes exactly the wide `mid`, one table, the retail delta,
+    /// and a second table beside a first, in any mix with each other, and refuses the rest before
+    /// reading `ext`.
     function test_asym_takesExactlyTheFlagsItCanPrice() public {
         uint256 wideMid = uint256(type(uint128).max) + 1;
         uint256 table = _tableWords(_steps())[0];
         for (uint256 flags = 0; flags < 256; flags++) {
-            bool priced =
-                flags == 0x00 || flags == 0x01 || flags == 0x02 || flags == 0x03 || flags == 0x0a || flags == 0x0b;
-            uint256 n = (flags & 1) + (flags >> 1 & 1) + (flags >> 3 & 1);
+            bool priced = flags < 0x08 || flags == 0x0a || flags == 0x0b || flags == 0x0e || flags == 0x0f;
+            uint256 n = (flags & 1) + (flags >> 1 & 1) + (flags >> 2 & 1) + (flags >> 3 & 1);
             uint256[] memory ext = new uint256[](n);
             uint256 k = 0;
             if (flags & FLAG_WIDE_MID != 0) ext[k++] = wideMid;
             if (flags & FLAG_SIZE_TABLE != 0) ext[k++] = table;
+            if (flags & FLAG_RETAIL_DELTA != 0) ext[k++] = DELTA;
             if (flags & FLAG_ASYM_TABLE != 0) ext[k++] = table;
             uint256 header =
                 _header(vm.getBlockNumber(), UPDATE_VERSION, flags, DELTA, flags & FLAG_WIDE_MID != 0 ? 0 : MID);

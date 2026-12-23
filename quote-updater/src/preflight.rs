@@ -802,6 +802,7 @@ use eyre::Result;
 
 const IS_UPDATER_SIG: &str = "isUpdater(address)";
 const PAIR_VAULTS_SIG: &str = "pairVaults(uint256)";
+const RETAIL_SIGNERS_SIG: &str = "retailSigners(address)";
 const FILLS_SIG: &str = "fills(address,address)";
 const ERC20_SYMBOL_SIG: &str = "symbol()";
 const BALANCE_OF_SIG: &str = "balanceOf(address)";
@@ -1010,7 +1011,10 @@ pub async fn build_report(
                     updater,
                     balance.ok(),
                     base_fee,
-                    crate::update::update_gas_limit(spec.size_table.as_ref()),
+                    crate::update::update_gas_limit(
+                        spec.size_table.as_ref(),
+                        spec.retail_delta.is_some(),
+                    ),
                 );
                 row.runway = runway;
                 row.warnings.extend(warning);
@@ -1082,6 +1086,29 @@ pub async fn build_report(
                             balance,
                             spec.size_table.is_some(),
                         ));
+                    }
+                    // A retail delta travels under the header's `FLAG_RETAIL_DELTA`, which a
+                    // PropAMM without retail flow refuses, reverting every update. `retailSigners`
+                    // is what a PropAMM with retail flow keeps its venues' keys in, so its
+                    // answering is the sign.
+                    if spec.retail_delta.is_some() {
+                        let calldata = encode_calldata(
+                            RETAIL_SIGNERS_SIG,
+                            &[Value::Address(Address::zero())],
+                        )?;
+                        let answer = call_view(client, config.target, calldata, None, None)
+                            .await
+                            .ok();
+                        if decode_one("r(bool)", answer.as_deref()).is_none() {
+                            row.failures.push(format!(
+                                "this pair sets retail_delta, and retailSigners(0x0) on {:#x} \
+                                 did not answer: either the PropAMM does not price retail \
+                                 flow, and would refuse every update published with a retail \
+                                 delta (upgrade it, or remove retail_delta), or the call \
+                                 itself failed",
+                                config.target
+                            ));
+                        }
                     }
                 }
                 RegisteredPair::NotRegistered => row.failures.push(format!(
@@ -2082,6 +2109,7 @@ mod tests {
         for (name, flag) in [
             ("FLAG_WIDE_MID", crate::update::FLAG_WIDE_MID),
             ("FLAG_SIZE_TABLE", crate::update::FLAG_SIZE_TABLE),
+            ("FLAG_RETAIL_DELTA", crate::update::FLAG_RETAIL_DELTA),
             ("FLAG_ASYM_TABLE", crate::update::FLAG_ASYM_TABLE),
         ] {
             assert_eq!(
@@ -2089,17 +2117,18 @@ mod tests {
                 [format!("uint256 constant {name} = {flag:#04x};")]
             );
         }
-        // The mask the contract takes is these three and nothing more, as the updater's is.
+        // The mask the contract takes is these four and nothing more, as the updater's is.
         assert_eq!(
             declarations(source, "constant SUPPORTED_FLAGS"),
             [
-                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_ASYM_TABLE;"
+                "uint256 constant SUPPORTED_FLAGS = FLAG_WIDE_MID | FLAG_SIZE_TABLE | FLAG_RETAIL_DELTA | FLAG_ASYM_TABLE;"
             ]
         );
         assert_eq!(
             crate::update::SUPPORTED_FLAGS,
             crate::update::FLAG_WIDE_MID
                 | crate::update::FLAG_SIZE_TABLE
+                | crate::update::FLAG_RETAIL_DELTA
                 | crate::update::FLAG_ASYM_TABLE
         );
     }
@@ -2732,7 +2761,7 @@ mod tests {
         let (plain, _) = runway_row(updater, Some(balance), Some(base_fee), UPDATE_GAS_LIMIT);
         assert_eq!(plain, Some(1_000));
         let table = crate::size_table::SizeCharges::parse("10:0, rest:5").unwrap();
-        let limit = crate::update::update_gas_limit(Some(&table));
+        let limit = crate::update::update_gas_limit(Some(&table), false);
         let (with_table, _) = runway_row(updater, Some(balance), Some(base_fee), limit);
         assert_eq!(with_table, Some(balance.as_u64() / (limit * 1_000_000_000)),);
         assert!(with_table < plain);
