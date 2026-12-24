@@ -221,7 +221,18 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm test
           pnpm build
-          test -s dist/index.html
-          entry=$(sed -n 's/.*<script[^>]*type="module"[^>]*src="\([^"]*\)".*/\1/p' dist/index.html | head -n 1)
-          test -n "$entry"
-          test -s "dist/${entry#./}"
+          pnpm exec node --input-type=module -e '
+            import { readFileSync, statSync } from "node:fs";
+            import { resolve } from "node:path";
+            const html = readFileSync("dist/index.html", "utf8").replace(/<!--[\s\S]*?-->/g, "");
+            const tag = [...html.matchAll(/<script\b[^>]*>/gi)]
+              .map((m) => m[0])
+              .find((t) => /\btype="module"/i.test(t) && /\bsrc="[^"]+\.js"/i.test(t));
+            if (!tag) throw new Error("dist/index.html has no module .js script entry");
+            const src = tag.match(/\bsrc="([^"]+\.js)"/i)[1];
+            const dist = resolve("dist");
+            const entry = resolve(dist, src.replace(/^\.\//, ""));
+            if (!entry.startsWith(`${dist}/`) || !statSync(entry).isFile() || statSync(entry).size === 0) {
+              throw new Error(`missing or empty bundle: ${src}`);
+            }
+          '

@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node test.mjs"
+    "test": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./test.mjs --test-reporter-destination=stderr 'js/*.test.js'"
   },
   "devEngines": {
     "runtime": {
