@@ -34,6 +34,7 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
             .to_string(),
         ],
         keepalive: Keepalive::Text(json!({ "method": "ping" }).to_string()),
+        snapshot: None,
     }
 }
 

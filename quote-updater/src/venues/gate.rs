@@ -1,5 +1,8 @@
 //! Gate spot WebSocket v4: the `spot.book_ticker` channel, one frame per best bid/ask
 //! change, with an application-level `spot.ping`. Markets are `ETH_USDC`.
+//!
+//! The channel sends nothing on subscribe, only the next change, so the book as it stands
+//! is read once per connection from the REST `spot/tickers` on the same host.
 
 use std::time::SystemTime;
 
@@ -39,7 +42,53 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
             .to_string(),
         ],
         keepalive: Keepalive::Fresh(ping),
+        snapshot: snapshot_url(endpoint, symbol),
     }
+}
+
+/// The REST ticker for `symbol` on the host the socket is dialled at: `wss://host/ws/v4/`
+/// is `https://host/api/v4/spot/tickers`. Kept to the configured host so an endpoint
+/// override (a mock, a regional host) moves both. `None` for an endpoint that is not a
+/// URL, which the dial refuses on its own.
+fn snapshot_url(endpoint: &str, symbol: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(endpoint).ok()?;
+    let scheme = match url.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" => "http",
+        _ => return None,
+    };
+    url.set_scheme(scheme).ok()?;
+    url.set_path("/api/v4/spot/tickers");
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("currency_pair", symbol);
+    Some(url.into())
+}
+
+#[derive(Deserialize)]
+struct RestTicker {
+    highest_bid: Option<String>,
+    lowest_ask: Option<String>,
+}
+
+/// The REST `spot/tickers` body for one market: an array of one. A side the book does not
+/// have comes empty and is passed on as a zero price, which the shared book check rejects
+/// as one-sided.
+pub fn parse_snapshot(text: &str) -> Result<Quote> {
+    let tickers: Vec<RestTicker> = serde_json::from_str(text)
+        .map_err(|err| eyre!(err).wrap_err("not a gate tickers answer"))?;
+    let ticker = tickers
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre!("gate tickers answered no market"))?;
+    let side = |price: Option<String>| match price {
+        Some(price) if !price.is_empty() => price,
+        _ => "0".to_owned(),
+    };
+    Ok(Quote::Book {
+        bid: side(ticker.highest_bid),
+        ask: side(ticker.lowest_ask),
+    })
 }
 
 #[derive(Deserialize)]
@@ -97,6 +146,7 @@ mod tests {
             url,
             subscribe,
             keepalive,
+            snapshot,
         } = connection(DEFAULT_ENDPOINT, "ETH_USDC")
         else {
             panic!("streams")
@@ -113,6 +163,44 @@ mod tests {
             serde_json::from_str(&keepalive.frame().expect("gate pings in text")).unwrap();
         assert_eq!(ping["channel"], "spot.ping");
         assert!(ping["time"].as_u64().unwrap() > 1_700_000_000);
+        assert_eq!(
+            snapshot.as_deref(),
+            Some("https://api.gateio.ws/api/v4/spot/tickers?currency_pair=ETH_USDC")
+        );
+    }
+
+    /// The snapshot follows the socket's host, so an override moves both.
+    #[test]
+    fn the_snapshot_is_read_from_the_sockets_host() {
+        assert_eq!(
+            snapshot_url("ws://127.0.0.1:9000/ws/v4/", "ETH_USDC").as_deref(),
+            Some("http://127.0.0.1:9000/api/v4/spot/tickers?currency_pair=ETH_USDC")
+        );
+        assert_eq!(snapshot_url("not a url", "ETH_USDC"), None);
+    }
+
+    #[test]
+    fn reads_the_rest_ticker_as_the_book_as_it_stands() {
+        let body = r#"[{"currency_pair":"BTC_USDT","last":"19178","lowest_ask":"19179.38","highest_bid":"19177.79","base_volume":"1","quote_volume":"1"}]"#;
+        assert_eq!(
+            parse_snapshot(body).unwrap(),
+            Quote::Book {
+                bid: "19177.79".into(),
+                ask: "19179.38".into()
+            }
+        );
+        // A side the book does not have comes empty: a zero price, for the shared check.
+        let one_sided =
+            r#"[{"currency_pair":"BTC_USDT","lowest_ask":"","highest_bid":"19177.79"}]"#;
+        assert_eq!(
+            parse_snapshot(one_sided).unwrap(),
+            Quote::Book {
+                bid: "19177.79".into(),
+                ask: "0".into()
+            }
+        );
+        assert!(parse_snapshot("[]").is_err());
+        assert!(parse_snapshot(r#"{"label":"INVALID_CURRENCY_PAIR","message":"x"}"#).is_err());
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub fn connection(endpoint: &str, symbol: &str) -> Connection {
         // the `subscriptions` arm of `parse_stamped`.
         subscribe: vec![subscribe("ticker"), subscribe("heartbeats")],
         keepalive: Keepalive::Ping,
+        snapshot: None,
     }
 }
 
@@ -150,6 +151,7 @@ mod tests {
             url,
             subscribe,
             keepalive,
+            ..
         } = connection(DEFAULT_ENDPOINT, "ETH-USD")
         else {
             panic!("streams")
