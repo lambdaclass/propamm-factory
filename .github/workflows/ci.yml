@@ -205,3 +205,44 @@ jobs:
           cp deploy/alertmanager/slack-webhook.example deploy/alertmanager/slack-webhook
           docker compose -f deploy/compose.yaml config --quiet
       - run: docker compose -f deploy/compose.yaml build updater
+
+  backoffice-ui:
+    name: Backoffice UI (test / build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backoffice-ui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          set -euo pipefail
+          npm install -g "$(jq -r .packageManager package.json)"
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
+          pnpm exec node --input-type=module -e '
+            import { lstatSync, readFileSync } from "node:fs";
+            import { relative, resolve, sep } from "node:path";
+            const html = readFileSync("dist/index.html", "utf8")
+              .replace(/<!--[\s\S]*?-->/g, "")
+              .replace(/<template\b[\s\S]*?<\/template>/gi, "");
+            const tag = [...html.matchAll(/<script\b[^>]*>/gi)]
+              .map((m) => m[0])
+              .find((t) => /\s+type=(["\x27])module\1/i.test(t) && /\s+src=(["\x27])[^"\x27]+\.js\1/i.test(t));
+            if (!tag) throw new Error("dist/index.html has no module .js script entry");
+            const src = tag.match(/\s+src=(["\x27])([^"\x27]+\.js)\1/i)[2];
+            const dist = resolve("dist");
+            const entry = resolve(dist, src.replace(/^\.\//, ""));
+            const rel = relative(dist, entry);
+            if (!rel || rel.startsWith("..") || rel.startsWith(sep)) {
+              throw new Error(`bundle escapes dist/: ${src}`);
+            }
+            let cur = dist;
+            for (const part of rel.split(sep)) {
+              cur = resolve(cur, part);
+              if (lstatSync(cur).isSymbolicLink()) throw new Error(`symlink in dist/: ${cur}`);
+            }
+            const st = lstatSync(entry);
+            if (!st.isFile() || st.size === 0) throw new Error(`missing or empty bundle: ${src}`);
+          '
